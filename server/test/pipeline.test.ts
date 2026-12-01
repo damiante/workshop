@@ -442,6 +442,17 @@ describe('runner', () => {
     expect(getTicket(1)!.handoff).toBeNull();
   });
 
+  it('a command killed for memory fails the run only when the agent left no result', async () => {
+    const oom = (run: string[]) => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run, publish: [line({ before: 'aaa', after: 'aaa', ahead: 0 })] });
+      fake.env.wait = async () => ({ running: false, exitCode: 0, oomKilled: true });
+      return settle(go());
+    };
+    // It finished with a result: the run goes on to publish (and fails there, on a branch with no commits).
+    expect(await oom([result({ outcome: 'done', summary: 'Nothing to do.' })])).toMatchObject({ status: 'failed', error: expect.stringMatching(/without committing/) });
+    expect(await oom([])).toMatchObject({ status: 'failed', error: expect.stringMatching(/^Ran out of memory/) });
+  });
+
   const rescueBranch = 'workshop/1-x-unmerged-abc1234';
   const rescued = async () => {
     fake.env = new FakeEnv({
@@ -4612,6 +4623,31 @@ describe('implicit priority', () => {
     setPrioritised(getTicket(b)!, false);
     expect(buildQueue()[0].ticket.id).toBe(merge);
     expect(queued(1).prioritisedFor).toEqual([]);
+  });
+
+  it('starts the next run a size larger after one runs out of memory, for that ticket and agent only', () => {
+    const t = add(1, 43, [label.stage('design'), label.size('s')]);
+    const other = add(1, 44, [label.stage('design'), label.size('s')]);
+    expect(queued(t).size).toBe('standard');
+    const ran = (id: string, size: string, error: string | null, at: number) =>
+      run("INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model, billing, status, size, error, started_at, ended_at) VALUES (?, ?, 'design', 'normal', 1, 1, 'm', 'subscription', ?, ?, ?, ?, ?)", id, t, error ? 'failed' : 'succeeded', size, error, at, at);
+    try {
+      ran('oom1', 'small', 'Ran out of memory (limit 2 GB per small agent on Box).', 1);
+      expect(queued(t).size).toBe('standard'); // one above small is the usual size anyway
+      ran('oom2', 'standard', 'Ran out of memory (limit 4 GB per standard agent on Box).', 2);
+      expect(queued(t).size).toBe('large');
+      expect(queued(other).size).toBe('standard');
+      ran('oom3', 'large', 'Ran out of memory (limit 8 GB per large agent on Box).', 3);
+      expect(queued(t).size).toBe('large'); // nothing larger to move to
+      // Any other ending puts the ticket back on its usual size.
+      ran('other', 'large', 'Claude Code exited (code 1) without a result. See the run log.', 4);
+      expect(queued(t).size).toBe('standard');
+      ran('oom4', 'standard', 'Ran out of memory (limit 4 GB per standard agent on Box).', 5);
+      ran('ok', 'large', null, 6);
+      expect(queued(t).size).toBe('standard');
+    } finally {
+      run("DELETE FROM runs WHERE ticket_id = ?", t);
+    }
   });
 
   it('follows chains and blockers in other repositories, and goes ahead of higher-priority repositories', () => {

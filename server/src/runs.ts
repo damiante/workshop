@@ -56,6 +56,9 @@ export interface RunRow {
   publish_failing_since: number | null;
 }
 
+/** How the error of a run killed for memory starts. The scheduler reads it to start the next run a size larger. */
+export const OOM_ERROR = 'Ran out of memory';
+
 export const ACTIVE_STATUSES: RunStatus[] = ['starting', 'running', 'publishing', 'paused'];
 export const RUNNING_SQL = "status IN ('starting', 'running', 'publishing')";
 

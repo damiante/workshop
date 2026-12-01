@@ -9,7 +9,7 @@ import { publish } from '../events.ts';
 import { readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { slotsBySize, type DockerConfig } from '../providers/docker/index.ts';
 import { environmentOf, getConnection, hasSubscription, listConnections, modelsOf, setConnectionStatus } from '../providers/index.ts';
-import { appendLog, deleteLog, getRun, RUNNING_SQL, type RunRow } from '../runs.ts';
+import { appendLog, deleteLog, getRun, OOM_ERROR, RUNNING_SQL, type RunRow } from '../runs.ts';
 import { check } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
 import { getSettings } from '../settings.ts';
@@ -506,6 +506,18 @@ export function resumePaused(s: Settings, now: number) {
   }
 }
 
+/**
+ * The size for a ticket's next run of an agent: one above its last run's when that one ran out of memory,
+ * and never below the usual. Only the latest run counts, so each kill in a row moves up one more size and
+ * the first run that gets through puts the ticket back on its usual size.
+ */
+export function sizeAfterOom(ticketId: number, agent: AgentName, usual: AgentSize): AgentSize {
+  const last = one<{ size: AgentSize | null; error: string | null }>('SELECT size, error FROM runs WHERE ticket_id = ? AND agent = ? ORDER BY started_at DESC LIMIT 1', ticketId, agent);
+  if (!last?.error?.startsWith(OOM_ERROR)) return usual;
+  const next = Math.min(AGENT_SIZES.indexOf(last.size ?? 'standard') + 1, AGENT_SIZES.length - 1);
+  return AGENT_SIZES[Math.max(next, AGENT_SIZES.indexOf(usual))];
+}
+
 export interface Candidate {
   ticket: TicketRow;
   repo: RepoRow;
@@ -669,7 +681,7 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
       } else if (subs.some((c) => c.provider === conn!.provider)) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
       else blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
     }
-    const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
+    const size = sizeAfterOom(t.id, agent, agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui)));
     out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model, billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
   }
   // Hosts come last: a borrower leaves a larger pool to a larger ready candidate that could use it.

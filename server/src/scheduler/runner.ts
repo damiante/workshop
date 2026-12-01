@@ -12,7 +12,7 @@ import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
 import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
 import { collectAgentMedia, deleteMedia, fetchTicketImages, listMedia, mediaFiles, warn, type IssueImage } from '../media.ts';
-import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, type RunRow } from '../runs.ts';
+import { ACTIVE_STATUSES, OOM_ERROR, activity, appendLog, getRun, linesFrom, readLog, type RunRow } from '../runs.ts';
 import { getSettings } from '../settings.ts';
 import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
@@ -558,10 +558,14 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     await markRunning(ctx.ticket, false);
     return false;
   }
-  if (state.oomKilled) {
+  // Docker sets the flag when the kernel kills any process in the container, such as a test run or a build the
+  // agent started. An agent that went on to finish with a result did its work, so only a session without one failed.
+  const finished = Boolean(res && !res.isError && res.structured !== undefined);
+  if (state.oomKilled && finished) appendLog(r.id, { step: 'workshop', stream: 'stdout', text: 'A command the agent ran was killed for memory. The agent finished with a result, so the run goes on.' });
+  if (state.oomKilled && !finished) {
     raiseAlert('warning', 'container-killed', `${ctx.labels['workshop.ticket']}: the ${name} agent ran out of memory on ${ctx.host.name}.`, `run:${r.id}`);
     const size = r.size ?? 'standard';
-    throw new Error(`Ran out of memory (limit ${limitsFor(ctx.host.cfg, size).memoryGb ?? '?'} GB per ${size} agent on ${ctx.host.name}).`);
+    throw new Error(`${OOM_ERROR} (limit ${limitsFor(ctx.host.cfg, size).memoryGb ?? '?'} GB per ${size} agent on ${ctx.host.name}).`);
   }
   if (hitUsageLimit(claude)) {
     setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: claude.limit?.resetsAt ?? Date.now() + 3600_000, pause_reason: 'limit' });
