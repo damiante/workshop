@@ -29,7 +29,8 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
     setError(null);
     try {
       const { model, modelConnectionId, effort, billing, prompt, maxTurns, timeoutMin } = draft;
-      await api(`/agents/${agent.name}`, { method: 'PUT', body: { model, modelConnectionId, effort, billing, prompt, maxTurns, timeoutMin } });
+      // An agent whose connection was removed still shows its model; saving gives it a connection offering that model.
+      await api(`/agents/${agent.name}`, { method: 'PUT', body: { model, modelConnectionId: modelConnectionId ?? selected?.connectionId ?? null, effort, billing, prompt, maxTurns, timeoutMin } });
       setSaved(true);
     } catch (err) {
       setError((err as Error).message);
