@@ -4614,6 +4614,35 @@ describe('implicit priority', () => {
     expect(queued(1).prioritisedFor).toEqual([]);
   });
 
+  it('gives each repository one merge lane: a conflicted pull request waits while another is merged', () => {
+    const first = add(1, 40, [label.stage('merge'), label.size('s')]);
+    const second = add(1, 41, [label.stage('merge'), label.size('s')]);
+    const other = add(api, 42, [label.stage('merge'), label.size('s')]);
+    run("UPDATE tickets SET pr_status = 'conflict' WHERE id IN (?, ?, ?)", first, second, other);
+    expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
+    // The Merge agent is working on the first: the second in the same repository waits, another repository's doesn't.
+    run("INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model, billing, status, started_at) VALUES ('lane', ?, 'merge', 'normal', 1, 1, 'm', 'subscription', 'running', ?)", first, Date.now());
+    try {
+      expect(queued(second).blockedBy).toBe('Waits for #40 to merge first, so its conflicts are resolved once');
+      expect(queued(other).blockedBy).not.toMatch(/^Waits for/);
+      // It finished and its pull request is landing: the lane is still held.
+      run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = 'lane'", Date.now());
+      run("UPDATE tickets SET pr_status = 'blocked' WHERE id = ?", first);
+      expect(queued(second).blockedBy).toMatch(/^Waits for #40/);
+      // A pull request that never lands gives the lane up after a while, and so does one that conflicts again.
+      run("UPDATE runs SET ended_at = ? WHERE id = 'lane'", Date.now() - 31 * 60_000);
+      expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
+      run("UPDATE runs SET ended_at = ? WHERE id = 'lane'", Date.now());
+      run("UPDATE tickets SET pr_status = 'conflict' WHERE id = ?", first);
+      expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
+      // Merged: the ticket is closed and the lane is free.
+      run("UPDATE tickets SET pr_status = 'blocked', state = 'closed' WHERE id = ?", first);
+      expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
+    } finally {
+      run("DELETE FROM runs WHERE id = 'lane'");
+    }
+  });
+
   it('follows chains and blockers in other repositories, and goes ahead of higher-priority repositories', () => {
     add(api, 9, []); // the higher-priority Me/Api goes first
     expect(queued(1).after).toEqual(['Me/Api']);

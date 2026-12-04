@@ -612,6 +612,31 @@ const vcsConn = (r: RepoRow) => {
   }
 };
 
+/** How long a pull request the Merge agent has just fixed keeps its repository's merge lane while it lands (checks, the merge itself). */
+const LANDING_MS = 30 * 60_000;
+
+/**
+ * One merge lane per repository: Merge agents working side by side each rebase onto a default branch the others are
+ * about to change, so all but the first conflict again and run again. The lane is held by the ticket whose Merge
+ * agent is working, and then until its pull request lands (or for LANDING_MS, so a stuck one doesn't hold the rest).
+ */
+export function mergeLanes(now = Date.now()): Map<number, number> {
+  const rows = all<TicketRow & { run_status: string }>(
+    `SELECT t.*, r.status AS run_status FROM tickets t JOIN runs r ON r.ticket_id = t.id
+     WHERE t.state = 'open' AND r.id = (SELECT id FROM runs WHERE ticket_id = t.id AND agent = 'merge' ORDER BY started_at DESC LIMIT 1)
+       AND (r.status IN ('starting', 'running', 'publishing', 'paused') OR (r.status = 'succeeded' AND r.ended_at > ?))
+     ORDER BY r.started_at`,
+    now - LANDING_MS,
+  );
+  const out = new Map<number, number>();
+  for (const t of rows) {
+    if (parseLabels(labelsOf(t)).stage !== 'merge' || out.has(t.repo_id)) continue;
+    if (t.run_status === 'succeeded' && t.pr_status === 'conflict') continue; // it conflicts again: its turn is over
+    out.set(t.repo_id, t.number);
+  }
+  return out;
+}
+
 const unfinishedOn = (connectionId: number) => one<{ n: number }>('SELECT COUNT(*) AS n FROM runs WHERE model_connection_id = ? AND ended_at IS NULL', connectionId)!.n;
 
 /** Every ticket Workshop could work on next, in order, each with the reason it's waiting (if any). */
@@ -632,6 +657,7 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
   }
   const graph = priorityGraph();
   const active = activeRunIds();
+  const lanes = mergeLanes(now);
   const out: (Candidate & { priority: number; repoPriority: number; boosted: boolean })[] = [];
   for (const t of rows) {
     const repo = repos.get(t.repo_id)!;
@@ -648,6 +674,7 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
     const conn = getConnection(cls.model_connection_id);
     const name = AGENT_INFO[agent].label;
     let blockedBy = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
+    if (!blockedBy && step.kind === 'merge' && lanes.has(repo.id)) blockedBy = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
     if (!blockedBy && (!cls.model || !conn)) blockedBy = `Choose a model for ${name} on the Agents page`;
     if (!blockedBy && !modelsOf(conn!).billing().includes(cls.billing)) {
       blockedBy = `${conn!.name} has no ${cls.billing === 'api' ? 'API key' : 'subscription token'} for ${name}`;
