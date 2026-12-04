@@ -331,6 +331,8 @@ export const MIGRATIONS = [
     deletions INTEGER
   );
   `,
+  // Per-ticket run lookups (Needs you, the ticket list, ticket totals) scanned every run without it.
+  `CREATE INDEX runs_ticket ON runs (ticket_id, started_at);`,
 ];
 
 export let db: DatabaseSync;

@@ -1139,6 +1139,12 @@ describe('dismissing Needs you items', () => {
 });
 
 describe('Needs you in the overview', () => {
+  it("looks up a ticket's latest run by index, not by scanning every run", () => {
+    // A full scan per ticket made the overview, ticket list and ticket totals quadratic and pinned the CPU.
+    const plan = all<{ detail: string }>('EXPLAIN QUERY PLAN SELECT id FROM runs WHERE ticket_id = ? ORDER BY started_at DESC LIMIT 1', 1);
+    expect(plan.map((p) => p.detail).join('\n')).toContain('USING INDEX runs_ticket');
+  });
+
   it('lists each attention state with the same view as the ticket page', async () => {
     const { run, one } = await import('../src/db.ts');
     const id = one<{ id: number }>('SELECT id FROM tickets WHERE number = 4')!.id;
