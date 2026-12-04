@@ -4824,31 +4824,32 @@ describe('ticket order', () => {
     expect(numbers()[0]).toBe(3);
   });
 
-  it('offers a newer ticket that open tickets wait on before older ones', () => {
+  it('offers a newer ticket that open tickets wait on before older ones at the same step', () => {
     saveSettings({ ticketOrder: 'created-asc' });
     add(20, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z', '[]'); // older, blocks nothing
     add(21, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', '[]'); // newer, a fresh prerequisite
     expect(startable()).toEqual([3, 10, 11, 20, 21]);
     dependents(30, 5, '#21');
-    expect(startable()).toEqual([21, 3, 10, 11, 20]);
+    // Tickets further along (3, 10, 11 are implementing) still go first: the step outranks what waits on a ticket.
+    expect(startable()).toEqual([3, 10, 11, 21, 20]);
     expect(queueView().find((q) => q.ticket === 'me/app#21')?.unblocks).toBe(5);
     expect(queueView().find((q) => q.ticket === 'me/app#20')?.unblocks).toBe(0);
   });
 
   it('counts tickets that wait through others', () => {
     saveSettings({ ticketOrder: 'created-asc' });
-    add(20, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', '[]'); // newest, two wait on it
+    add(20, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z'); // newest, two wait on it
     add(21, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, ['#20']);
     add(22, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, ['#21']);
-    add(23, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z', '[]'); // oldest, one waits on it
+    add(23, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z'); // oldest, one waits on it
     add(24, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, ['#23']);
     expect(startable().slice(0, 2)).toEqual([20, 23]);
     expect(buildQueue().find((c) => c.ticket.number === 20)?.unblocks).toBe(2);
   });
 
   it('lets the ticket order decide between tickets that unblock the same amount', () => {
-    add(20, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z', '[]');
-    add(21, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', '[]');
+    add(20, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z');
+    add(21, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z');
     dependents(30, 1, '#20');
     dependents(31, 1, '#21');
     saveSettings({ ticketOrder: 'created-asc' });
@@ -4861,7 +4862,7 @@ describe('ticket order', () => {
     const app = one<{ vcs_connection_id: number; ticket_connection_id: number }>('SELECT * FROM repos WHERE id = 1')!;
     const lib = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (?, ?, 'Me/Lib', 'main', 'u', 1)", app.vcs_connection_id, app.ticket_connection_id).lastInsertRowid);
     try {
-      add(40, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', '[]', [], lib);
+      add(40, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', implement, [], lib);
       add(30, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, ['me/lib#40']);
       expect(startable()[0]).toBe(40);
       expect(queueView().find((q) => q.ticket === 'Me/Lib#40')?.unblocks).toBe(1);
@@ -4873,7 +4874,7 @@ describe('ticket order', () => {
   });
 
   it('still puts prioritised and pushed tickets first', () => {
-    add(21, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', '[]');
+    add(21, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z');
     dependents(30, 5, '#21');
     setPrioritised(getTicket(one<{ id: number }>('SELECT id FROM tickets WHERE number = 10')!.id)!, true);
     expect(startable().slice(0, 2)).toEqual([10, 21]);
