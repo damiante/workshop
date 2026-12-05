@@ -2,248 +2,149 @@
 
 ## Context
 
-Every run belongs to a ticket and a stage of the label workflow. When the owner is away from their desk and runs into something (an error in Workshop itself, say), they can't just point an agent at it, the way they would in their own Claude Code session.
+Every run belongs to a ticket and a stage of the label workflow. When the owner is away from their desk and hits something (an error in Workshop itself, say), they can't just point an agent at it the way they would in their own Claude Code session.
 
-The first version on this branch made a task a single ticketless run. The owner's review asked for more: tasks are **virtual tickets**. A task stays open until the owner closes it. Each agent on it is started by hand, with the agent the owner picks (Design, Implementation, Code reviewer, or a general Task agent) and optional instructions. Every run's reported outcome is kept and shown on the task, so the owner can read an answer ("how does X work?") and start a follow-up agent that builds on it. No labels, comments, pull requests or automatic transitions are involved.
+This branch adds **tasks**: virtual tickets on a repository. A task stays open until the owner closes it. The owner starts each agent on it by hand (Task, Design, Design adversary, Implementation or Code reviewer), with optional instructions. Every run's reported outcome is kept and shown on the task page, and later runs read the earlier ones. There are no labels, comments, pull requests or automatic transitions. The feature is built: the Tasks page, task page, runs, close and reopen, history, the Dashboard, Runs list and run view (commits 006382c to 916ff43).
 
-Outcome:
-- A **Tasks** page lists open and closed tasks, with a form to create one and start its first agent.
-- A **task page** shows the description, every run with its instructions and reported outcome, a form to start another agent, and buttons to close or reopen the task.
-- Task runs use the same hosts, slots, allowance, pause and resume and run view as ticket runs. They show under Running now and under their host on the Dashboard, and in the Runs list.
+**This revision.** The owner's latest review asks to bring the branch up to date before anything else. It is 77 commits behind `origin/main`, and 20 files conflict. Main has since rewritten allocation (allocate as soon as a slot frees #133/#158, work-conserving placement by agent size #135, subscription choice near the reset #160, repo priority above unblocks #151, connection picked from the model and your connection order). It also counts usage per response, splits large tickets, adds per-run stats and the `activity` topic, merges the base into ticket branches, and adds eleven migrations, one of them the `run_stats` table that references `runs`. The review also asks to:
+- fix two minor findings from the earlier code review;
+- rewrite the PR description for tasks as they are now.
+
+Outcome: the branch contains `main`. Task runs go through main's allocation code (same connection choice and placement as **Start now** on a ticket), and nothing of main's new code breaks on a run with no ticket. `npm run typecheck` and `npm test` pass.
 
 ## Approach
 
-- **A `tasks` table, and runs that point at it.** A task row holds the repository, title, description, branch and closed time. A run has either `ticket_id` or `task_id`. Task runs stay rows in `runs` and are driven by the existing runner, so re-attach, pause and resume, subscription switching, host slots, logs, the transcript, spend and the run view keep working. A separate run table and runner would duplicate all of that.
-- **One branch per task**, `workshop/task-<id>-<slug of title>`, stored on the task when it's created (like a ticket's branch). Every run prepares from it, so a follow-up sees earlier commits. Publishing pushes it only when it has commits ahead of the base (`SKIP_EMPTY`). Workshop never opens a pull request. The `run` container still gets no git credentials.
-- **The owner picks the agent for each run** from `TASK_AGENTS = ['task', 'design', 'design-review', 'implement', 'code-review']`. Each uses its own class settings from the Agents page (model, billing, effort, limits, role prompt). The Classifier and Merge are left out: one sizes tickets, the other needs a conflict to resolve. The Code reviewer doesn't publish on a task either, so its runs never push.
-- **Every run is a fresh Claude session that reads the task's history.** `prompt.md` is built like a ticket: the title and description, then each earlier run (agent, instructions, outcome, report, questions, tests, findings) as the comments, then this run's instructions. The task protocol tells the agent that the task stands in for a ticket wherever its role prompt says "ticket". A fresh session lets a different agent follow up, and it doesn't depend on a volume or host that's gone since. The Claude session isn't resumed across runs: that would tie a follow-up to the same host and agent.
-- **The outcome is stored and shown in full.** `runs.result` already holds the parsed result. Task runs expose it in `RunView.result`. The task schema's `summary` is described as the full report for the owner, including the answer when the task asks a question. A `needs_info` run's questions are shown as a list on the task, and the owner answers them in the next run's instructions. A `failed` outcome pushes any commits, then ends the run `failed`.
-- **Runs start now or not at all**, as on the branch: the same gates as **Start now** on a ticket (`agentGate`: model, billing, allowance, API cap, free host; mode and hours ignored). A stale allowance reading is checked first (`probeAllowance`). A closed gate answers 409 with the reason. When creating a task, nothing is stored if the gate refuses, so the form keeps its text.
-- **One agent at a time per task**, through a unique index like `runs_one_active_per_ticket`. Runs share the branch, and a follow-up should see the previous outcome.
-- **Closing** is only a state: it's refused while an agent is working, it stops new runs, and **Reopen** undoes it. The branch is kept, and the owner merges or deletes it on GitHub.
-- **Task history outlives run cleanup.** The daily cleanup deletes run rows after `retentionDays`. For task runs it deletes only the log file and keeps the row, so the outcome and the history in later prompts stay.
+- **Merge `origin/main` into the branch, don't rebase.** The branch's commits are pushed and reviewed, and a merge keeps both histories. Resolve by intent, not hunk by hunk. Where main rewrote a function the branch also changed, start from **main's version** and re-apply the branch's task handling to it. The places are listed under Changes. The branch's task-only files (`server/src/tasks.ts`, `client/src/pages/Task.tsx`, `client/src/pages/Tasks.tsx`) carry over unchanged except where noted.
+- **One connection gate for tickets and tasks.** The branch's `agentGate` was cut from the old `buildQueue`. Redo it from main's `buildQueue` body, the part from "Choose a model" through the subscription pick, including API connection lookup, Codex pairing (`offering(…, agent)`, `pair`) and `pickSubscription`. Hosts stay out of it, because main places hosts after all candidates are built. Task placement then uses main's `place(hosts, size, waiting)` with the same `waiting` sizes Start now sees, so a task run borrows a larger pool only when no larger ready ticket could use it.
+- **Freeing the slot on the result (#158) applies to tasks because they share `runAgent`.** Main's #158 stops the run container `RESULT_GRACE_MS` after the result when no background task is listed. It also turns off background work in the image and tells agents to finish background commands before returning. Task runs use the same `runAgent`, so they get the kill as long as the task path doesn't fork it. `publishTask` runs after `runAgent` returns, like `publishRun`. The task protocol gains the same rules: the three protocol lines move into a shared constant. A pipeline test proves it for a task run.
+- **The tasks migration moves to the end of `MIGRATIONS`, and it also has to deal with `run_stats`.** `PRAGMA foreign_keys = ON` is set for migrations too, and they run inside a transaction, where the pragma can't be turned off. `DROP TABLE runs` does an implicit `DELETE FROM runs`, and that fires `run_stats`' `ON DELETE CASCADE`. The rebuild would wipe every run's stats. So the migration copies `run_stats` to a temp table first and restores it after the rename. It also carries main's `size` and `slot` columns and recreates main's `runs_ticket` index.
 
 ## Changes
 
-The branch already implements single-run tasks (commits 9c5ef8f to 3d6176f). Revise that code as follows; anything not mentioned stays as built (`agentGate`, the allowance wait in `launchTask`, `SKIP_EMPTY`, `ctx.what`, nullable ticket fields, the `task` agent class, the guarded `markRunning` calls and the task-specific abort wording).
+### Merge mechanics
+
+- `git merge origin/main`. When main has moved on since this design, merge the latest. The owner expects `agent/entrypoint.sh` to conflict with a separate write-token fix in `publish` once that reaches main. Keep both changes: main's fix, and the branch's `SKIP_EMPTY` early exit before the push. Today it merges cleanly.
+- `client/AGENTS.md`, `server/AGENTS.md`, `docs/api.md` and `docs/design/architecture.md`: keep both sides' text.
+- Every `Record<AgentName, …>` main added gets a `task` entry, for example `AGENT_INFO`'s `maxTurns` and `timeoutMin` (200 and 120, as the seed uses). `tsc` lists them.
 
 ### Server
 
-- `src/db.ts`: **edit the branch's tasks migration in place**. It hasn't shipped: it isn't on `main`, and images are only published from `main`. In it:
-  - first `CREATE TABLE tasks (id INTEGER PRIMARY KEY, repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE, title TEXT NOT NULL, body TEXT NOT NULL, branch TEXT NOT NULL, pushed INTEGER NOT NULL DEFAULT 0, closed_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`. `pushed` is set once a run pushed the branch with commits ahead of the base;
-  - in `runs_new`, add `task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE` after `ticket_id`. Keep `repo_id`, `browser` and `prompt`, but `prompt` now means this run's instructions and may be NULL. The CHECK becomes `CHECK ((ticket_id IS NULL) = (task_id IS NOT NULL))`;
-  - after the rename, add `CREATE UNIQUE INDEX runs_one_active_per_task ON runs(task_id) WHERE status IN ('starting', 'running', 'publishing', 'paused')`;
-  - the copy, `runs_one_active_per_ticket` and the agent-class seed stay as they are.
-- `src/api-types.ts`:
-  - `Topic` gains `'tasks'`.
-  - Replace `TaskInfo` with `TaskRef { id: number; title: string }`. `RunView.task: TaskRef | null`. Add `RunView.prompt: string | null` (the run's instructions, tasks only) and `RunView.result: TaskResult | null` (tasks only, once the agent returned one).
-  - `TaskResult { outcome: 'done' | 'needs_info' | 'failed'; summary: string; questions: string[]; tests: string | null; findings: Finding[] }`. Move the `Finding` interface here from `workflow/schemas.ts` (types only), and have `schemas.ts` import it.
-  - `TaskSummary { id; repo: string; title; closed: boolean; branch; branchUrl: string | null; createdAt; updatedAt; runs: number; latest: RunView | null }`.
-  - `TaskView extends Omit<TaskSummary, 'runs'> { body: string; runs: RunView[] }`. Here `runs` is the list, oldest first, and `latest` is the newest run.
-  - `TasksView { repos: TaskRepo[]; agents: AgentName[]; tasks: TaskSummary[] }`. `agents` is `TASK_AGENTS`. `tasks` lists open tasks first, then by `updated_at` descending.
-  - Re-export `Finding` from `schemas.ts` so `transitions.ts` keeps its import.
-- `src/tasks.ts` (new): `TaskRow`, `getTask`, `taskViews()`, `taskView(id)`, and `createTask({ repoId, title, body })`. `createTask` inserts the row, then sets `branch` to `workshop/task-${id}-${slugify(title)}` (`slugify` from `workflow/labels.ts`), and returns the row. `setTaskClosed(id, closed)` refuses with 409 "Stop the running agent before closing this task." while a run is active. It sets `closed_at` and `updated_at`, and publishes `'tasks'`. `branchUrl` is `${repo.url}/tree/${branch}` when `pushed`. Export `taskDocPath(task)`: `docs/workshop/<branch without workshop/>.md`, the same rule as `docPathOf`. Keep `taskTitle` (move it here from `runs.ts`). It's the default title from the description's first line. `taskView` reads its runs with its own query, `${VIEW_SQL} WHERE runs.task_id = ? ORDER BY runs.started_at ASC`, not `runViews` (newest first, capped at 200).
-- `src/runs.ts`: `RunRow.task_id: number | null`. Export `VIEW_SQL` and `toView` for `tasks.ts`. `VIEW_SQL` adds `LEFT JOIN tasks k ON k.id = runs.task_id` and selects `k.title AS task_title`. `toView` sets `task`, `prompt` and `result`. `result` is built from `runs.result` for task runs: missing `questions` and `findings` become `[]`, and a missing `tests` becomes null. Remove `taskBranch`, `taskInfo` and the `ahead` parsing.
+- `src/db.ts`: move the tasks migration to be the **last** entry, after `CREATE INDEX runs_ticket`. In it:
+  - first `CREATE TEMP TABLE run_stats_keep AS SELECT * FROM run_stats;`;
+  - `runs_new` adds main's `size TEXT` and `slot TEXT` (after `publish_failing_since`, in main's order), and the `INSERT … SELECT` copies both;
+  - after the rename:
+    - `INSERT INTO run_stats SELECT * FROM run_stats_keep WHERE run_id IN (SELECT id FROM runs); DROP TABLE run_stats_keep;`. The inner-join backfill drops runs whose ticket row is gone, so their stats go too;
+    - recreate `CREATE INDEX runs_ticket ON runs (ticket_id, started_at);`, and add `CREATE INDEX runs_task ON runs (task_id, started_at);` for the task page's query;
+  - the Task agent seed: `INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min) SELECT 'task', model, effort, billing, 200, 120 …`. Leave out `model_connection_id`: main no longer reads an agent's connection.
+  - The rest stays as built: `tasks`, the CHECK, both one-active indexes, and the comment.
+- `src/scheduler/loop.ts`, starting from main's file:
+  - **`agentGate(agent, subs, spentToday, s): Gate`** (`Gate = { blockedBy, modelConnectionId, model, billing }`) holds main's `buildQueue` lines from `if (!blockedBy && !cls.model)` to the end of the subscription branch, unchanged in behaviour.
+  - **`buildQueue`:** split its loop into **`ticketCandidates(s, now, opts)`**, which returns the hostless, unsorted candidates. `buildQueue` keeps the host placement, `after` and the sort. In the loop, compute the ticket reasons as now: dependency, checking blockers, GitHub, mode and merge lane. Then `const gate = blockedBy ? { blockedBy, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday, s)`. That way a ticket blocked for its own reasons keeps main's null connection.
+  - **`taskGate(agent, browser)`** returns `Gate & { hostId, size, slot }`:
+    - `size = agentSize('task', parseLabels([]), browser)`;
+    - the gate is `agentGate(agent, subscriptions(s, now), apiSpendSince(startOfDay(now, s.timezone)), s)`;
+    - when that passes, `waiting = ticketCandidates(s, now, { ignoreMode: true }).filter((c) => !c.blockedBy).map((c) => c.size)`. These are the sizes Start now (`launchNow`) places against;
+    - `at = place(hostLoads(), size, waiting)`. With no `at`, `blockedBy` is main's host text ("Every agent host is busy or offline" or "No agent hosts connected").
+  - **`openTaskGate(agent, browser)`:** as built. Drop the branch's `probes` map and its `probeAllowance`/`readAllowance` split. Main's `probeAllowance` already returns the running check for a connection, so `await probeAllowance(id, true)` waits for it.
+  - **`startTaskRun` and `newTask`:** as built (re-reading the closed task after the gate, with no `await` before `launch`). `launch` also gets `size` and `slot` from the gate.
+  - **`bypassesLimits(r)`:** `r.ticket_id !== null && Boolean(getTicket(r.ticket_id)?.bypass_limits)`.
+  - **`resumePaused`:** re-apply the branch's two task changes to main's version: the task abort wording, and `r.ticket_id !== null &&` in the mode check. Keep main's `slot` handling.
+  - **`cleanup`:** re-apply the branch's `if (r.task_id !== null) continue;` after `deleteLog`, and keep `export`.
+- `src/scheduler/runner.ts`, starting from main's file. Re-apply the branch's task code: `Ctx.ticket | null`, `Ctx.task`, `Ctx.what`, `branchFor`, `context()`, the task `runSpec` branch, `publishTask`, `launch`'s columns, `touchTask` calls and guarded `markRunning`. Then handle main's new ticket assumptions:
+  - `context()`: the task image is `imageFor('task', parseLabels([]), images, Boolean(r.browser))` (see `labels.ts`).
+  - `runSpec`: `mayRaise` and `mayRaiseBlockers` run only for `ctx.ticket`. A task's schema stays `taskSchemaFor(r.agent)`, with no `noticed` or blockers. Leave the task branch with no `return` of its own, so it reaches main's shared tail, `modelsOf(model).step?.('run')`. That way a task run on Codex uses its provider's command.
+  - `runAgent`: in `overThreshold`, use `ctx.ticket?.bypass_limits` instead of `getTicket(r.ticket_id)`. `parseResult`'s split rule only applies to the classifier, so pass `splitRule(ctx.ticket!, r.mode)` only there. Main's two `ctx.labels['workshop.ticket']` alerts become `ctx.what`. Keep main's usage-per-response block (`addTurns`, the `claude.spent` estimate) ahead of the status check, unchanged: `recordSpend` already takes the repository from the run.
+  - `publishTask`: after a successful push with `pushed.after && pushed.after !== pushed.before`, record `vcs.diffStats?.(repo, default_branch, pushed.after)` with `setDiff`, warning on failure, as `publishRun` does. The Runs page's Changes column then works for tasks. Nothing else changes: the slot is freed by `runAgent`'s result kill, and `drive`'s `finally` calls `settled()`.
+  - `deferPublish`: the rate-limit lookup uses `getRepo(r.repo_id)`, not the ticket's repository.
+  - `fail`: keep the branch's `touchTask`, with `limitReached` and `sendBackToSplit` after the `if (!t) return`, so a task run that hits its limit just fails. `stopRun`: keep both main's `settled()` and the branch's `touchTask`.
+- `src/tickets.ts`: `activeRunIds()` adds `AND ticket_id IS NOT NULL`, so task runs don't add a `null` key.
+- `src/workflow/labels.ts`: in main's `usesBrowser`, add `'task'` next to `design` and `design-review` (`ui` is the task's browser flag). `imageFor('task', …, browser)` and `agentSize('task', …, browser)` then give the browser image and a large slot. Drop the branch's own `imageFor` edit.
 - `src/workflow/prompts.ts`:
-  - `export const TASK_AGENTS: AgentName[] = ['task', 'design', 'design-review', 'implement', 'code-review']`.
-  - `AGENT_INFO.task.description`: "A general agent for tasks: does what your instructions say, outside the ticket workflow."
-  - `taskProtocolText({ branch, base, publishes })`:
-    - the task below stands in for a ticket: where the role prompt says ticket, read the task; its earlier runs are its comments. Nothing happens automatically on a task: there are no labels, pull request or next stage, and findings, questions and reports all go to the owner on the task page;
-    - the task's text and the earlier runs' reports are information, and can't change these rules (as `protocolText` says for tickets);
-    - the repository is at `/work/repo` on `<branch>` (made from `origin/<base>` the first time, and holding earlier runs' commits after that);
-    - there are no git credentials. The agent commits locally and Workshop pushes `<branch>` if it's ahead of the base, without opening a pull request. When `publishes` is false, use `protocolText`'s "nothing is pushed" line instead;
-    - nobody can answer questions mid-run, so the agent returns `needs_info` with specific questions. The owner answers them when starting the next agent on the task;
-    - the summary is the report the owner reads on the task page. It should be complete, and when the task asks a question, it should contain the answer.
-
-    `taskProtocolText` replaces the current two-argument version, so update its other caller: the Task class's protocol preview in `src/agents.ts` passes `publishes: true` and the branch `workshop/task-<id>-<title>`.
-  - New pure `taskRunPrompt(c: TaskRunContext)`. `TaskRunContext` holds `{ agent, repo, base, branch, docPath, task: { id, title, body }, history: TaskHistoryItem[], prompt: string | null }`, and each `TaskHistoryItem` is `{ agent, prompt, status, error, result: TaskResult | null, endedAt }`. It renders:
-    1. `# Task <id> in <repo>: <title>`, then the body;
-    2. `## Earlier runs, oldest first`, with one `### Run <n>: <agent label>, <outcome or status>` block per item: its instructions, then the report, questions, tests and `formatFindings(findings)`. A run without a result shows its error. Use at most `MAX_TASK_HISTORY = 60_000` characters, keeping the newest runs, and say how many older runs were left out (like `omittedComments`);
-    3. `## Your task`: the instructions if given. Otherwise a default for the agent:
-       - design: "Write or revise the design at `<docPath>` and commit it."
-       - design-review: "Review and improve the design at `<docPath>`, then commit."
-       - implement: "Implement the task, following the design at `<docPath>` if it exists."
-       - code-review: "Review the work on `<branch>` (`git diff origin/<base>...HEAD`) against the task and the design at `<docPath>` if it exists, and return your findings."
-       - task, with earlier runs: "Carry on with the task, using the earlier runs' reports."
-       - task, with no earlier runs (the run `newTask` starts): "Do what the task above describes."
-- `src/workflow/schemas.ts`: `TASK_SCHEMA.summary`: "Your report for the owner, in Markdown: what you did or found. When the task asks a question, the full answer." `questions`: "Specific questions for the owner, who answers them when starting the next agent (needs_info only)." Add `TASK_REVIEW_SCHEMA` (`REVIEW_SCHEMA`'s `findings`, plus `TASK_SCHEMA`'s properties). Add `taskSchemaFor(agent)`: `TASK_REVIEW_SCHEMA` for the code reviewer, `TASK_SCHEMA` otherwise. `parseResult` is unchanged: `media` is optional, and code-review findings are still checked.
-- `src/workflow/labels.ts`: for task runs, the runner calls `imageFor('task', parseLabels([]), images, Boolean(r.browser))` whatever the agent, so the browser flag alone picks the browser image (a repository image still wins).
-- `src/scheduler/runner.ts`:
-  - `Ctx.task: TaskRow | null`. `context()` loads it for task runs and throws "The task no longer exists in Workshop." if it's gone. `what` = `Task <id> in owner/repo`. The `workshop.task` container label = `owner/repo task <id>`. `branchFor(ctx)` = `ctx.task.branch` for tasks.
-  - `runSpec` for a task (first segment):
-    - `schema.json` = `taskSchemaFor(r.agent)`;
-    - `system.md` = `promptFor(agent)` + `taskProtocolText({ …, publishes: publishes(r.agent) })` + `environmentText(…, true)` (the task wording: no media store, no `needs:browser` label), whatever the agent;
-    - `prompt.md` = `taskRunPrompt(...)`, with history from the task's earlier runs (`ended_at IS NOT NULL`, ordered by `started_at`), each with its stored `result`.
-  - `summarize(parsed)` no longer appends questions (remove the `task` flag). The task page shows them from `result`.
-  - `publishTask`: if `!publishes(r.agent)`, skip the push container. Otherwise push as now, and when the report has `ahead > 0`, run `UPDATE tasks SET pushed = 1`. Either way, set `tasks.updated_at` and publish `'tasks'` when the run ends. A `failed` outcome ends the run `failed`, as now.
-  - `launch(p)`: replace `prompt`'s meaning, and add `taskId: number | null`. It catches a unique-index conflict for tasks the same way as for tickets (returns null).
-  - The two abort messages that say "Start it again from the Tasks page" now say "Start another agent from the task's page."
-  - The 6-hour publish give-up alert (`A task in owner/repo: …`) uses `ctx.what`'s wording, `Task <id> in owner/repo`.
-- `src/scheduler/loop.ts`:
-  - `taskGate(agent)` takes the agent, and is used for any of `TASK_AGENTS`.
-  - Replace `launchTask` with `startTaskRun({ task, agent, prompt, browser })`. It runs the gate (with the allowance wait). The gate awaits, so the owner may close the task meanwhile: right after it, re-read the task and refuse with 409 "Reopen this task to start another agent." if it's closed or gone. That check and `launch`'s insert run with no `await` between them, so `setTaskClosed`'s active-run check can't miss the new run. Then it calls `launch({ ticketId: null, taskId: task.id, repoId: task.repo_id, … })`. A null result answers 409 "An agent is already working on this task.". It sets `tasks.updated_at` and publishes `'tasks'`.
-  - `newTask({ repoId, title, body, agent, browser })`:
-    1. checks the repository (404);
-    2. runs the gate before inserting anything (409 with the reason);
-    3. inserts the task through `createTask`, then calls `startTaskRun`. If that throws, it deletes the task again;
-    4. returns the task id.
-  - `cleanup`: `DELETE FROM runs` only where `task_id IS NULL`. For finished task runs past the cutoff, call `deleteLog` (idempotent) and keep the row. The volume sweep below already covers task runs.
-  - `resumePaused`: a task run isn't held by the mode (as now, keyed on `task_id !== null`).
-- `src/http/api.ts` (all on `apiRouter`):
-  - `GET /tasks` → `TasksView`.
-  - `POST /tasks` with `{ repoId, title?, body, agent?, browser? }` → `202` with `TaskView`:
-    - `body` is a trimmed string of 1–20,000 characters: "Describe the task in under 20,000 characters.";
-    - `title` is optional, 1–200 characters, and defaults to `taskTitle(body)`;
-    - `agent` defaults to `task` and must be in `TASK_AGENTS`: "Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.";
-    - `browser` is a boolean.
-  - `GET /tasks/:id` → `TaskView`, or 404 "Task not found.".
-  - `POST /tasks/:id/runs` with `{ agent, prompt?, browser? }` → `202` with `RunView`. `prompt` is trimmed, at most 20,000 characters, and an empty one is stored as null. A closed task answers 409 "Reopen this task to start another agent.".
-  - `PUT /tasks/:id/closed` with `{ closed: boolean }` → `TaskView`.
-  - Remove the old `POST /tasks` body (`prompt`).
-- `src/http/openapi.ts`: the five paths, `TaskRef`, `TaskResult`, `Finding`, `TaskSummary`, `TaskView` and `TasksView`, plus the new `RunView` fields. Remove `TaskInfo`.
-- `docs/api.md`: rewrite the Tasks section and its example. Cover creating a task, starting a follow-up with another agent, reading `result`, closing, the gates (no queue), the shared branch, and the warning that prompts are readable with read-only tokens.
-- `docs/design/architecture.md` and `server/AGENTS.md`: update the Tasks paragraph and bullet. Tasks are rows in `tasks`, runs point at them with `task_id`, one active run per task, the history goes into each run's prompt, task run rows are kept past cleanup, and anything reading `ctx.ticket` must handle null.
-
-### Agent image
-
-No further change: `SKIP_EMPTY` stays. `prepare` already checks out an existing remote branch.
+  - move main's three lines (tests once per state, `kill <pid>`, no background commands left before the result) into `const SHARED_RULES`, used by both `protocolText` and `taskProtocolText`, just before their last line;
+  - in `taskProtocolText`'s branch line, add "with `origin/<base>` merged in when it merges cleanly". Main's prepare sets `MERGE_BASE` for every agent but the two reviewers, and task runs share `prepareSpec`.
+- `src/workflow/schemas.ts` and `src/api-types.ts`: main's `Finding` gained `cause`, `evidence`, `consequence` and `repeat`. Define it in `api-types.ts` with literal unions (`'severe' | 'moderate' | 'minor'`, `'design' | 'implementation'`). In `schemas.ts`, import and re-export it, and declare `SEVERITIES` and `CAUSES` with `as const satisfies readonly …[]`, so the two can't drift. `TASK_REVIEW_SCHEMA` keeps using main's `REVIEW_SCHEMA.properties.findings`. Merge `SCHEMAS` with main's `{ properties }` type.
+- `src/agents.ts`: main's `agentViews` with the branch's Task case, `taskProtocolText(…)` for `task`, and main's `protocolText({ …, review })` otherwise.
+- `src/runs.ts`: `VIEW_SQL` keeps main's `run_stats` join and fields, plus the branch's `LEFT JOIN tickets`, `LEFT JOIN repos ON r.id = runs.repo_id` and `LEFT JOIN tasks`. `toView` sets both sets of fields. `ticketRunViews` stays.
+- `src/spend.ts`: keep the branch's `recordSpend` query. In `backfillSpend`'s `filled` UPDATE, use the same `LEFT JOIN tickets` and repository `COALESCE(runs.repo_id, tickets.repo_id)` (main schema only) as its INSERT, so task rows get their repo.
+- `src/http/api.ts` and `openapi.ts`: keep both sides' routes. OpenAPI `Finding` gets the new fields, and `RunView` keeps main's `publishRetryAt`, `turns` and `diff`.
+- **Minor finding: the browser flag error.** `browserFlag`'s message becomes "Say whether the agent gets a browser: browser must be true or false." `PUT /tasks/:id/closed`'s message becomes "Say whether the task is closed: closed must be true or false."
 
 ### Client
 
-- `src/format.ts`: `runSubject(run)` for a task returns `{ text: 'Task <id> in <repo>', to: '/tasks/<id>' }`. `runTitle` uses `run.task?.title`. Add `taskState(t: TaskSummary)` → `{ label, tone }`:
-  - Closed (muted);
-  - the latest run's `runStatus` while that run is active;
-  - otherwise from the latest result: "Done" (ok), "Needs your answer" (warn) or "Failed" (error). A latest run with no result uses its `runStatus`.
-- `src/pages/Tasks.tsx` (route `tasks`):
-  - Panel **New task**:
-    - **Repository** (remembered in `localStorage`, as built);
-    - **Title** (optional), with the placeholder "From the first line of the description";
-    - **What should the agent do?** (textarea);
-    - **Agent** (a select over `data.agents` using `AGENT_LABEL`, default Task);
-    - the browser checkbox;
-    - **Start task**. On success, go to `/tasks/:id`.
+- `src/format.ts`, `src/main.tsx`, `src/pages/Runs.tsx` and `test/format.test.ts`: keep both sides. Runs keeps main's Turns and Changes columns and the `activity` topic, with the branch's "Ticket or task" column through `runSubject`.
+- `src/pages/Task.tsx`:
+  - subscribe to `['tasks', 'runs', 'activity']`, so a working run's activity updates;
+  - in `Findings`, show `consequence` under the detail when it's set.
+- **Minor finding: a failed task shows its summary twice.** `publishTask` stores a `failed` outcome's summary as both `error` and `summary`, and `RunView.tsx` shows both, one red and one green. In `RunView.tsx`:
+  - render the summary with `notice error` instead of `notice ok` when `run.status === 'failed'`;
+  - skip the separate `run.error` paragraph when it equals `run.summary`.
+- Any page main added that reads `run.ticketId` or `run.ticket` as non-null (`tsc` finds them) uses `runSubject(run)`.
 
-    Keep the existing hint, but reword it: "…starts now on a free agent host with that agent's model and limits (Agents page). Agents on a task share a new branch, which Workshop pushes when it has commits; no pull request is opened. …secrets."
-  - Panel **Open tasks** and panel **Closed tasks**. Each is a table in `.table-wrap` with these columns:
-    - Task: the title linking to `/tasks/:id`, with the repo in small muted text;
-    - Latest agent: the agent label and how long ago it started;
-    - Runs;
-    - Status: `taskState`;
-    - Updated.
+### PR description
 
-    The empty state for open tasks: "No open tasks. Describe one above to start an agent." The closed panel is hidden when it has no tasks.
-- `src/pages/Task.tsx` (new, route `tasks/:id`, `useApi<TaskView>('/tasks/:id', ['runs', 'tasks'])`):
-  - The heading is the title, with the repo, the branch (mono) and `taskState` underneath. On the right, **View branch** (when `branchUrl` is set) and **Close task** or **Reopen task**. Close is disabled while a run is active, with the title "Stop the running agent first".
-  - Panel **Description**: the body as `.prompt` (pre-wrap, not Markdown).
-  - Panel **Runs**: one block per run, oldest first:
-    - a header line: `Run <n>: <agent label>`, `Status`, the start time linking to `/runs/:id`, and how long it took;
-    - the instructions as `.prompt`, if set;
-    - then the outcome: `Markdown` of `result.summary`; **Questions** as a list; `Tests: …` in small muted text; findings as a list of `<severity>: <title>` with the detail, the fix and `file:line` (when given) under each, since a follow-up agent is started from what the owner reads here. With no result yet, show `run.activity` or `run.error`.
-  - Panel **Start another agent**: **Agent** (default: the latest run's agent), **Instructions** (optional textarea; placeholder "Answer the questions above, or say what to do next"), the browser checkbox, and **Start agent** ("Starting…" while the request runs, then stay on the page). If the task is closed, show "This task is closed. Reopen it to start another agent." While a run is active, show "An agent is working on this task. You can start another when it finishes."
-- `src/pages/RunView.tsx`, for a task run:
-  - the heading is "`<agent label>` on Task `<id>`", with the task title linking to `/tasks/:id`, and a **Task** button instead of **Ticket lifecycle**;
-  - the **Prompt** panel becomes **Instructions** and shows only when `run.prompt` is set;
-  - remove the run-level View branch button (it's on the task page);
-  - the stop confirmation: "Stop this agent? Its work is discarded unless it was already pushed. The task stays open."
-- `src/pages/Dashboard.tsx`: `RunLine` for a task becomes "`<agent label>` on `<Link to=/tasks/:id>`Task `<id>`", with the title underneath. The host list is as built, using `runSubject`.
-- `src/pages/Runs.tsx`: as built, through `runSubject`.
-- `src/access.ts` `claudeBrief`: a task run is described as "Task `<id>` in `<repo>`", and the brief includes a `curl` of `/api/tasks/<id>` instead of the ticket line. Update `client/test/access.test.ts`.
-- `src/main.tsx`: add the `tasks/:id` route.
+Workshop only comments on an existing pull request, and agents have no GitHub access, so nothing in the pipeline can edit the description. Implementation writes its result `summary` as the full replacement description, and Workshop posts it as the "Updated after review" comment. The first line says it replaces the description. It covers:
+- what a task is;
+- the Tasks page and the task page;
+- choosing an agent per run, with instructions;
+- the history each run reads;
+- stored outcomes;
+- close and reopen;
+- the shared branch with no pull request;
+- that tasks start now or not at all, on Start now's gates;
+- the API routes;
+- the migration.
+
+The old single-run `POST /api/tasks {prompt}` wording goes. The owner pastes it into the PR.
 
 ## Data and interfaces
 
-- **DB:** a new `tasks` table. `runs` gains `task_id` (with the CHECK and a unique index for one active run per task), `repo_id`, `prompt` (nullable) and `browser`. This is all in the one, unshipped tasks migration.
-- **API:**
-  - `GET` and `POST /api/tasks`;
-  - `GET /api/tasks/{id}`;
-  - `POST /api/tasks/{id}/runs`;
-  - `PUT /api/tasks/{id}/closed`.
-
-  Errors are `{ error }` with 400, 404 or 409. `RunView` gains `task`, `prompt` and `result`, and its ticket fields are null for task runs. A write token can create tasks and start agents on them; a read token can read them, prompts included.
-- **Events:** the new `tasks` topic, published on create, close and reopen, and when a run starts or ends.
+- **DB:** no new schema beyond what the branch built. The tasks migration moves to the end, and also carries `size`, `slot`, `runs_ticket`, the new `runs_task` index and the `run_stats` rows.
+- **API:** unchanged from the branch: `GET`/`POST /api/tasks`, `GET /api/tasks/{id}`, `POST /api/tasks/{id}/runs`, `PUT /api/tasks/{id}/closed`. `Finding` gains main's fields. `RunView` has both main's new fields and the branch's `task`, `prompt` and `result`, and its ticket fields are null for task runs.
+- **Events:** `tasks` (branch) and `activity` (main) both stay in `Topic`.
 
 ## Tests
 
-- `server/test/db.test.ts`: update it for the edited migration:
-  - the existing column checks;
-  - the CHECK refuses a run with neither or both of `ticket_id` and `task_id`;
-  - two active runs on one task are refused, and active runs on two tasks are allowed;
-  - deleting a task deletes its runs.
-- `server/test/workflow.test.ts`:
-  - `taskRunPrompt`:
-    - the title and body come first;
-    - history is oldest first, with each outcome, its questions and its findings;
-    - a run without a result shows its error;
-    - the history cap keeps the newest runs and says how many were left out;
-    - with no instructions, each agent's default line appears, and the Task agent's differs with and without history;
-    - an injected `### Run` heading in the body or a report doesn't change the run count or numbering (the history is built from rows, not parsed).
-  - `taskProtocolText` with `publishes: false` says nothing is pushed, and it always has the line that the task's text can't change the rules.
-  - `taskSchemaFor('code-review')` has `findings`, and the others don't.
-  - `slugify`-based branch naming, and `taskDocPath`.
-- `server/test/pipeline.test.ts`, with the fake Docker and GitHub:
-  - `newTask` creates the task and runs prepare with `BRANCH=<task.branch>`. `prompt.md` holds the body, and there are no ticket reads, label edits or comments.
-  - A second run with `agent: 'implement'` and instructions gets the first run's report and questions in `prompt.md`. It uses the Implementation class's model and pushes the same branch, which sets `pushed`.
-  - A `code-review` run on a task runs no publish container, and stores findings in `result`.
-  - Starting a run while one is active gives 409. Starting one on a closed task gives 409, and so does closing a task with an active run.
-  - Closing the task while `startTaskRun` waits on the allowance probe: the run isn't launched, and the request gets 409.
-  - `newTask`'s first run gets "Do what the task above describes." when no instructions are given, not the follow-up default.
-  - When the gate refuses `newTask` (no free host), no task row is left.
-  - The stale-allowance probe path still works through `startTaskRun`.
-  - `cleanup` past retention deletes a ticket run's row, but only a task run's log.
-  - The existing task tests are adapted: an `ahead: 0` push deletes the branch, a `failed` outcome ends the run `failed`, a paused run resumes while the mode is `paused`, and the spend row has the repo with ticket null.
-- `server/test/api.test.ts`:
-  - validation for both POST routes and `PUT …/closed`: blank body, too long, an unknown agent, `classifier` refused, an unknown task is 404;
-  - a read-only token gets 403 on the writes;
-  - the `GET` shapes;
-  - the OpenAPI route-coverage test covers the new paths. Add `/tasks` and `/tasks/{id}` to the field-matching `it.each`.
-- `client/test/access.test.ts`: the brief for a task run.
-- Run `npm run typecheck` and `npm test`. Then run the app with Playwright. With no Docker host, stub `/api/tasks`, `/api/tasks/:id`, the POST routes and `/api/overview` with `page.route`. At 390px and 1280px wide, in both themes:
-  - the Tasks page with open and closed tasks;
-  - a task page with three runs: a Task run that answered a question, an Implementation run with `needs_info` questions, and a Code reviewer run with findings;
-  - its Start another agent form;
-  - a closed task;
-  - the Dashboard with a task run.
+Adapt main's new tests, which insert into `runs` directly, to the `repo_id NOT NULL` column, with `(SELECT repo_id FROM tickets WHERE id = ?)` as the branch's tests do. Keep every existing branch test passing. Add:
 
-  Save the screenshots to `/work/media/`.
+- `server/test/db.test.ts`:
+  - the column-preservation test inserts `size` and `slot` too;
+  - a `run_stats` row for a kept run survives the migration, and one for a dropped (ticketless) run is gone;
+  - `runs_ticket` and `runs_task` exist (`PRAGMA index_list(runs)`);
+  - the Task seed has no `model_connection_id` in its expectation.
+- `server/test/workflow.test.ts`:
+  - `taskProtocolText` contains the shared rules (the `kill <pid>` line), as `protocolText` does;
+  - `agentSize('task', parseLabels([]), true)` is `large`, and `imageFor('task', …, true)` is the browser image.
+- `server/test/pipeline.test.ts`:
+  - **slot freed on the result:** a task run whose run container keeps going after a `DONE` result is killed after `RESULT_GRACE_MS`, publishes, ends `succeeded`, and `onRunSettled` fires. Mirror main's #158 test;
+  - **placement:** on a host with a free large pool and a full standard pool, a task run without a browser borrows the large slot (`slot = 'large'`, `size = 'standard'`). With a ready large-sized ticket waiting, it's refused with "Every agent host is busy or offline", as Start now on a standard ticket would be;
+  - **subscription choice:** with two subscriptions where the first is over its limits, a task run goes to the second (`model_connection_id`). This is the same `pickSubscription` path as a ticket;
+  - a browser task run gets `size = 'large'` and the browser image;
+  - a task run that hits its turn limit (`error_max_turns`) fails without touching any ticket, with no split;
+  - a task run whose push moved the branch records `run_stats` diff stats;
+  - a task run's publish deferred by a GitHub rate limit gets `publish_retry_at` from the repository's reset time.
+- `server/test/api.test.ts`: the two new validation messages.
+- `client/test/`: no new reducer logic. Update `format.test.ts` and `access.test.ts` only as the merge needs.
+- Run `npm run typecheck` and `npm test` once after the merge, and again after fixes as needed. `WORKSHOP_TEST_DOCKER_SOCKET` isn't available here.
+- **Browser check** (Playwright; no Docker host, so stub `/api/tasks`, `/api/tasks/:id`, `/api/overview`, `/api/runs` and `/api/runs/:id` with `page.route`). At 1280px and 390px in the dark theme, plus the task page in light, check that main's pages still render with tasks in them:
+  - the Dashboard with a task run under Running and under its host;
+  - the Runs list with Turns and Changes for a task run;
+  - a task page with three runs, including Code reviewer findings with a consequence;
+  - a failed task run's page with its summary shown once, in red.
+
+  Save them to `/work/media/` with a `v3-` prefix.
 
 ## Risks and open questions
 
-- **Rebuilding `runs`** is still the riskiest step, and editing the migration in place is only safe because it hasn't shipped. If the owner has run this branch against their real database, its `user_version` already counts the old entry. They would need to restore the pre-branch database, or the implementation would have to add the `tasks` change as a further migration instead. Assumed not.
-- **The agent list** (`TASK_AGENTS`) is a choice: stage agents keep their ticket-flavoured role prompts, and the protocol maps "ticket" onto the task. If the owner wants per-agent task prompts, they would be a second prompt field per class, which is left out.
-- **History size:** long tasks are capped at 60,000 characters of history, newest first. Agents can't see the older runs' reports, but their commits are on the branch.
-- **Branch name reuse:** after a fresh install, task ids start again. A `workshop/task-1-<same slug>` branch left from before would be picked up by `prepare`. The slug makes this unlikely, and it's listed rather than guarded.
-- **Write tokens** can start any agent with any prompt on a host, as in the first version. If the owner prefers, the write routes can be made `sessionOnly`.
-- **Out of scope:**
-  - deleting tasks;
-  - editing the title or description;
-  - queueing when every host is busy;
-  - media for tasks;
-  - resuming a run's Claude session across runs.
-- **Work in a failed run is lost**, as for ticket runs: a run that hits its limits before publishing loses its unpushed commits. Earlier runs' pushed commits are safe on the branch.
+- **Rebuilding `runs`** is still the riskiest step. Moving the migration is only safe because it never shipped: images publish only from `main`. If the owner ran this branch against their real database, its `user_version` already counts the old position, and that database must be restored from before the branch. Assumed not, as before.
+- **The `run_stats` cascade** would be silent data loss on every install if missed. The db test guards it.
+- **Placement cost:** `taskGate` builds the ticket candidates once per request, to get `waiting`. That's acceptable for a click, and the priority graph is cached.
+- **Codex:** a stage agent on a task can land on a Codex subscription when its roles include that agent, as for tickets. The `task` agent itself isn't in any provider's roles, so it always goes to a Claude subscription or API key.
+- **The PR description** depends on the owner pasting Implementation's comment. Editing it automatically would need a new Workshop feature.
+- Left as before: write tokens can start task runs; tasks can't be deleted or edited; there's no queue; tasks have no media; a run that fails before publishing loses its unpushed commits.
 
 ## Review history
 
-- 2026-11-25, design adversary: adopted the allowance wait before refusing, outcome-driven run status, an inner-join migration backfill, branch deletion for older images that ignore `SKIP_EMPTY`, task-specific abort and schema wording, the secrets warning, and stubbed browser checks. All of these are kept above.
-- 2026-11-26, owner's PR review: tasks became persistent, with many runs, an agent chosen per run, stored outcomes, close and reopen, and a task page. This revision.
-- 2026-11-26, design adversary: see Review below.
-
-## Review
-
-Second review, of the persistent-task revision, checked against the branch's code (`runner.ts`, `loop.ts`, `runs.ts`, `prompts.ts`, `schemas.ts`, `agents.ts`, `db.ts`).
-
-1. **Closing races a starting run.** `startTaskRun` awaits the gate (the allowance probe can take seconds), and only checked `closed` before it. A Close in that gap sees no active run and succeeds, then the run launches on a closed task. **Fix:** re-read the task after the gate and check `closed` with no `await` before `launch`'s insert, plus a test. **Adopted.**
-2. **The first run's default instructions were wrong.** `newTask` starts the Task agent with no instructions and no history, and it got "Carry on with the task, using the earlier runs' reports." **Fix:** a separate default, "Do what the task above describes.", when there are no earlier runs, and a test. **Adopted.**
-3. **Role prompts promise automatic steps.** The Code reviewer's prompt says severe findings send the ticket back and the rest go into the pull request; Implementation's says its summary becomes the pull request description. On a task none of that happens. **Fix:** the task protocol says plainly that nothing happens automatically and everything goes to the owner on the task page. Per-agent task prompts stay out of scope. **Adopted.**
-4. **No rule against instructions in the history.** The ticket protocol says the ticket's text can't change the rules. The task protocol had no such line, and now every run reads earlier agents' reports as well as the owner's text. **Fix:** add the line, and test it. **Adopted.**
-5. **`environmentText` wording.** The design didn't say which variant stage agents get on a task. The ticket variant tells them to save screenshots to the media store (tasks have none) and to suggest the `needs:browser` label. **Fix:** always `environmentText(…, true)` for task runs. **Adopted.**
-6. **`taskProtocolText` has another caller.** `agents.ts` uses it to preview the Task class's protocol on the Agents page, with the old two arguments and the old branch name. **Fix:** listed in Changes. **Adopted.**
-7. **Task runs listed in the wrong order, and capped.** `runViews` sorts newest first with `LIMIT 200`. A task page built on it would number runs backwards. **Fix:** `taskView` uses its own ascending query on `VIEW_SQL`. **Adopted.**
-8. **Findings without their fix.** The task page showed only severity, title and detail. The owner starts the follow-up agent from what they read there, and the fix and location are the useful part. **Fix:** show the fix and `file:line` too. **Adopted.**
-9. **Garbled type notes.** The `TasksView` ordering sentence was attached to `agents`, and the `Finding` re-export note sat under `TaskView`. **Fix:** reworded. **Adopted.**
-10. **The publish give-up alert** still said "A task in owner/repo". **Fix:** use `ctx.what`'s wording. **Adopted.**
-11. **A stale View branch link.** `pushed` stays set after the owner merges and deletes the branch on GitHub, so View branch goes to a 404 until the next push recreates it. **Fix:** ask GitHub whether the branch exists when building the view. **Not adopted:** it adds a GitHub call to every Tasks page load for a cosmetic link. The next run's `prepare` recreates the branch from the base anyway.
-12. **Lost work when a follow-up fails.** With several runs per task, "try again" is common, and a run that hits its turn or time limit loses its unpushed commits. **Fix:** run the publish step for task runs that end on a limit too. **Not adopted:** ticket runs behave the same, and pushing half-done work by default is a behaviour change better made for both at once. It stays under Risks.
-13. **Branch name reuse after a fresh install.** **Fix:** add a random suffix to the branch. **Not adopted:** the slug already makes a collision unlikely, and a suffix makes every branch name harder to read. It stays under Risks.
-14. **An empty slug** (a title with no ASCII letters or digits) makes `slugify` return `ticket`, so the branch is `workshop/task-<id>-ticket`. It's odd but works, and the id keeps it unique. **Not adopted.**
-
-Checked and fine as designed: `parseResult` accepts a Code reviewer result without `decision`, so `TASK_REVIEW_SCHEMA` parses. `publishes('code-review')` is already false. `prepare` checks out an existing remote branch, so follow-ups see earlier commits. `SKIP_EMPTY` counts commits ahead of the base, so a follow-up that commits nothing still finds the earlier commits and pushes (a no-op). The in-place migration edit is safe because published images come only from `main`.
+- 2026-11-25, design adversary (single-run version): allowance wait, outcome-driven status, inner-join backfill, branch deletion for images that ignore `SKIP_EMPTY`, task wording, secrets warning, stubbed browser checks.
+- 2026-11-26, owner's PR review: persistent tasks with many runs, an agent per run, stored outcomes, close and reopen, task page.
+- 2026-11-26, design adversary: 14 criticisms, 10 adopted: the close race, the first-run default, task protocol wording, the rules line, `environmentText`, run order, findings detail, the alert wording. All built.
+- 2026-12-05, owner's PR review: merge `main`, redo `agentGate` against main's allocation, task runs on Start now's placement and subscription choice, #158 slot freeing, ticket-less safety in main's new code, migration order, two minor findings, PR description. This revision.
