@@ -73,6 +73,8 @@ type ViewRow = RunRow & { turns: number | null; files: number | null; additions:
 
 /** Latest activity of running agents; in memory only, as it changes every few seconds. */
 export const activity = new Map<string, string>();
+/** What each running agent is working on, in a sentence from a small model (scheduler/narrate.ts); in memory only. */
+export const doing = new Map<string, { text: string; at: number }>();
 
 function toView(r: ViewRow): RunView {
   return {
@@ -91,6 +93,8 @@ function toView(r: ViewRow): RunView {
     step: r.step,
     summary: r.summary,
     activity: activity.get(r.id) ?? null,
+    doing: doing.get(r.id)?.text ?? null,
+    doingAt: doing.get(r.id)?.at ?? null,
     error: r.error,
     inputTokens: r.input_tokens,
     outputTokens: r.output_tokens,

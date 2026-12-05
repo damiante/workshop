@@ -150,9 +150,9 @@ export class CodexProvider implements ModelProvider {
   }
 
   /** The agent image's entrypoint only knows Claude Code, so a Codex step brings its own. */
-  step(kind: 'run' | 'probe'): StepOverride {
+  step(kind: 'run' | 'probe' | 'ask'): StepOverride {
     const install = `[ -x "$CODEX_BIN" ] || npm install --silent --no-audit --no-fund --prefix /codex/cli @openai/codex@${CODEX_VERSION} >&2`;
-    const go = kind === 'run' ? 'cd /work/repo && exec node /tmp/codex-run.mjs' : 'exec node /tmp/codex-run.mjs probe';
+    const go = kind === 'run' ? 'cd /work/repo && exec node /tmp/codex-run.mjs' : `cd /tmp && exec node /tmp/codex-run.mjs ${kind}`;
     return {
       entrypoint: ['bash', '-c'],
       // The adapter is passed in the environment: a probe has no volume to put a file on.
@@ -160,5 +160,11 @@ export class CodexProvider implements ModelProvider {
       env: { CODEX_ADAPTER: ADAPTER },
       mounts: [{ volume: this.cfg.volume?.trim() || DEFAULT_VOLUME, target: '/codex' }],
     };
+  }
+
+  /** One Codex turn that may only read, on the model set in place of Haiku. */
+  ask(_billing: Billing, system: string, prompt: string): StepOverride {
+    const step = this.step('ask');
+    return { ...step, env: { ...this.launchEnv(), ...step.env, MODEL: this.cfg.small?.trim() || DEFAULT_CLASS.small, SYSTEM: system, PROMPT: prompt } };
   }
 }

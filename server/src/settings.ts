@@ -18,6 +18,7 @@ export const DEFAULT_SETTINGS: Settings = {
   retentionDays: 30,
   raiseAlertPerHour: 10,
   splitTickets: true,
+  summaries: false,
 };
 
 export function getSettings(): Settings {

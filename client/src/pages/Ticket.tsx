@@ -116,6 +116,7 @@ export function Ticket() {
                     <span>{r.model}</span>
                     <span>on {r.environment ?? 'a removed host'}</span>
                   </div>
+                  {r.doing && <span className="small">{r.doing}</span>}
                   {r.activity && <span className="mono muted">{r.activity}</span>}
                   {r.summary && <Markdown text={r.summary} />}
                   {r.error && <span style={{ color: 'var(--error-text)', overflowWrap: 'anywhere' }}>{r.error}</span>}

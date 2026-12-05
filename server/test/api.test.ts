@@ -107,6 +107,9 @@ describe('authenticated API', () => {
     expect(ok.body.splitTickets).toBe(true);
     expect((await request(app).put('/api/settings').set('cookie', cookie).send({ splitTickets: 'no' })).status).toBe(400);
     expect((await request(app).put('/api/settings').set('cookie', cookie).send({ splitTickets: false })).body.splitTickets).toBe(false);
+    expect(ok.body.summaries).toBe(false);
+    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ summaries: 'yes' })).status).toBe(400);
+    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ summaries: true })).body.summaries).toBe(true);
   });
 
   it('treats a prompt equal to the default as not customised', async () => {

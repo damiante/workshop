@@ -163,6 +163,10 @@ apiRouter.put('/settings', (req, res) => {
     check(typeof b.splitTickets === 'boolean', 'Say whether to break large tickets down.');
     patch.splitTickets = b.splitTickets;
   }
+  if (b.summaries !== undefined) {
+    check(typeof b.summaries === 'boolean', 'Say whether to summarise what agents are working on.');
+    patch.summaries = b.summaries;
+  }
   if (b.authors !== undefined) {
     check(Array.isArray(b.authors) && b.authors.every((a: unknown) => typeof a === 'string'), 'Authors must be a list of GitHub usernames.');
     const authors = [...new Set<string>(b.authors.map((a: string) => a.trim().replace(/^@/, '')).filter(Boolean))];

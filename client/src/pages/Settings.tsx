@@ -307,6 +307,10 @@ export function SettingsPage() {
             <input type="checkbox" checked={draft.splitTickets} onChange={(e) => set({ splitTickets: e.target.checked })} />
             Break large tickets into smaller ones
           </label>
+          <label className="row" style={{ gap: 4 }} title="A small model reads each running agent's latest steps every two minutes and writes one sentence on what it is doing, shown on the dashboard, the ticket and the run. It uses a little of the subscription the agents run on.">
+            <input type="checkbox" checked={draft.summaries} onChange={(e) => set({ summaries: e.target.checked })} />
+            Say what each running agent is working on
+          </label>
           <NumberField label="Alert when agents open more tickets per hour than" value={draft.raiseAlertPerHour} min={1} max={1000} onChange={(n) => set({ raiseAlertPerHour: n })} />
         </div>
       </Panel>

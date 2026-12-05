@@ -20,6 +20,7 @@ import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics,
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, resume, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
+import { narrate } from './narrate.ts';
 
 const TICK_MS = 60_000;
 /** How long Refresh waits for its allowance checks: a check gives up after 120 s of output, plus time to start it. */
@@ -266,6 +267,7 @@ export async function tick() {
     await allocatePass();
     void syncPass(); // GitHub runs on its own: a long sync never holds allocation back
     probeIdle(Date.now());
+    void narrate();
     // Every repository, so the alert clears once the hour has passed, even after raising was turned off.
     for (const repo of all<RepoRow>('SELECT * FROM repos')) checkRaiseRate(repo);
     const now = Date.now();

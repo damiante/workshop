@@ -1,6 +1,7 @@
 // Runs inside the agent container, in place of Claude Code: it runs one Codex session and prints what
 // Workshop's runner already reads, Claude Code's stream-json. So the runner, the run page and the summaries
-// treat a Codex run like any other. `probe` only reports the plan's usage.
+// treat a Codex run like any other. `probe` only reports the plan's usage; `ask` answers one question
+// ($SYSTEM, then $PROMPT) in a session that may only read, and prints the answer as the result.
 //
 // Codex differs in four ways this file covers: its output schema must list every property as required (the
 // optional ones become nullable, and nulls are dropped from the result); it names its own session, kept in
@@ -238,8 +239,45 @@ async function probe() {
   return usage.ok ? 0 : 1;
 }
 
+/** The answer in Codex's output (`exec --json`, one event a line): its last message, and any errors. */
+export function answerOf(output) {
+  let text = '';
+  const errors = [];
+  for (const line of String(output).split('\n')) {
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (e.type === 'item.completed' && e.item?.type === 'agent_message') text = e.item.text ?? '';
+    else if (e.type === 'error' || e.type === 'turn.failed') {
+      const message = String(e.message ?? e.error?.message ?? '').slice(0, 1000);
+      if (message && !errors.includes(message)) errors.push(message);
+    }
+  }
+  return { text, errors };
+}
+
+async function ask() {
+  const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'read-only', '-c', 'model_reasoning_effort="low"'];
+  if (process.env.MODEL) args.push('-m', process.env.MODEL);
+  args.push('-');
+  const child = spawn(CODEX, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  child.stdin.end(`${process.env.SYSTEM ?? ''}\n\n${process.env.PROMPT ?? ''}`);
+  child.stderr.on('data', (d) => process.stderr.write(d));
+  let output = '';
+  child.stdout.on('data', (d) => (output += d));
+  const code = await new Promise((resolve) => child.on('close', resolve));
+  const { text, errors } = answerOf(output);
+  const ok = code === 0 && !errors.length && Boolean(text.trim());
+  if (!ok && !errors.length) errors.push(`Codex exited with code ${code} and no answer.`);
+  out({ type: 'result', subtype: ok ? 'success' : 'error_during_execution', is_error: !ok, result: text, errors: ok ? [] : errors, num_turns: 1 });
+  return ok ? 0 : 1;
+}
+
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop())) {
-  (process.argv[2] === 'probe' ? probe() : run()).then(
+  (process.argv[2] === 'probe' ? probe() : process.argv[2] === 'ask' ? ask() : run()).then(
     (code) => process.exit(code),
     (err) => {
       out({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: [String(err?.message ?? err)], num_turns: 0 });
