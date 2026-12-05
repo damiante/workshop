@@ -28,9 +28,8 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
     e.preventDefault();
     setError(null);
     try {
-      const { model, modelConnectionId, effort, billing, prompt, maxTurns, timeoutMin } = draft;
-      // An agent whose connection was removed still shows its model; saving gives it a connection offering that model.
-      await api(`/agents/${agent.name}`, { method: 'PUT', body: { model, modelConnectionId: modelConnectionId ?? selected?.connectionId ?? null, effort, billing, prompt, maxTurns, timeoutMin } });
+      const { model, effort, billing, prompt, maxTurns, timeoutMin } = draft;
+      await api(`/agents/${agent.name}`, { method: 'PUT', body: { model, effort, billing, prompt, maxTurns, timeoutMin } });
       setSaved(true);
     } catch (err) {
       setError((err as Error).message);
@@ -56,7 +55,7 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
               value={selected ? key(selected) : ''}
               onChange={(e) => {
                 const m = models.find((x) => key(x) === e.target.value);
-                set({ model: m?.id ?? null, modelConnectionId: m?.connectionId ?? null });
+                set({ model: m?.id ?? null });
               }}
             >
               <option value="">Choose a model</option>
@@ -88,7 +87,7 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
             </div>
             {selected && !selected.billing.includes(draft.billing) && (
               <span className="help error-text">
-                {selected.connectionName} has no {draft.billing === 'api' ? 'API key' : 'subscription token'}.
+                No connection offering this model has {draft.billing === 'api' ? 'an API key' : 'a subscription token'}.
               </span>
             )}
             {draft.billing === 'subscription' && <span className="help">Uses the first subscription in your order on the Connections page that isn't over your limits.</span>}

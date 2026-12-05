@@ -441,20 +441,26 @@ function subscriptions(s: Settings, now: number, ignoreLimits = false) {
 }
 
 /**
- * The subscriptions that can take a run of `agent` set to `model` on `provider`. One of that provider counts when it
- * offers the model (the agent's own connection, `own`, always does). One that pairs models (Codex) counts for the
- * agents it takes, while it has room: it is passed over when full, so the run goes to the next in your order.
+ * The subscriptions that can take a run of `agent` set to `model`, in your order. One counts when it offers the model.
+ * One that pairs models (Codex) counts for the agents it takes, while it has room: it is passed over when full, so
+ * the run goes to the next in your order.
  */
-const offering = (pool: ReturnType<typeof subscriptions>, provider: string, model: string, own?: number, agent?: AgentName) =>
-  pool.filter((c) => (c.pair ? Boolean(agent && c.roles?.includes(agent)) && !c.full : c.provider === provider && (c.id === own || c.models.includes(model))));
+const offering = (pool: ReturnType<typeof subscriptions>, model: string, agent?: AgentName) =>
+  pool.filter((c) => (c.pair ? Boolean(agent && c.roles?.includes(agent)) && !c.full : c.models.includes(model)));
+
+/** The first connection in your order with an API key that offers the model, paused or not: pausing only manages subscriptions. */
+const apiConnectionFor = (model: string) =>
+  listConnections('model').find((c) => {
+    const p = modelsOf(c);
+    return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
+  }) ?? null;
 
 /**
  * Where a subscription run on a paused connection can carry on: the subscription the queue would pick for
  * its model, even one held back by your limits (the run then waits there). Null when none offers the model.
  */
 function moveTarget(r: RunRow, s: Settings, now: number) {
-  const conn = getConnection(r.model_connection_id);
-  return conn ? pickSubscription(offering(subscriptions(s, now, bypassesLimits(r)), conn.provider, r.model)) : null;
+  return pickSubscription(offering(subscriptions(s, now, bypassesLimits(r)), r.model));
 }
 
 /** You let this run's ticket past your subscription limits. */
@@ -671,30 +677,29 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
     const prioritisedFor = graph.prioritisedFor(t, repo).map((r) => r.ref);
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
     const cls = getAgent(agent);
-    const conn = getConnection(cls.model_connection_id);
     const name = AGENT_INFO[agent].label;
     let blockedBy = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!blockedBy && step.kind === 'merge' && lanes.has(repo.id)) blockedBy = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
-    if (!blockedBy && (!cls.model || !conn)) blockedBy = `Choose a model for ${name} on the Agents page`;
-    if (!blockedBy && !modelsOf(conn!).billing().includes(cls.billing)) {
-      blockedBy = `${conn!.name} has no ${cls.billing === 'api' ? 'API key' : 'subscription token'} for ${name}`;
-    }
-    let useConnection = conn;
+    if (!blockedBy && !cls.model) blockedBy = `Choose a model for ${name} on the Agents page`;
+    // The agent names only a model: the connection is the first in your order that can run it.
+    let useConnection: { id: number } | null = null;
     let model = cls.model;
     const billing = cls.billing;
-    // API-billed agents use their connection's key, paused or not: pausing only manages subscriptions.
-    if (!blockedBy && cls.billing === 'api') blockedBy = apiCapBlock(spentToday, s);
-    else if (!blockedBy) {
+    if (!blockedBy && cls.billing === 'api') {
+      useConnection = apiConnectionFor(cls.model!);
+      blockedBy = useConnection ? apiCapBlock(spentToday, s) : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
+    } else if (!blockedBy) {
       // Your subscriptions in your order, whoever provides them: the first that can take this run does, on its
       // own model of the same class as the agent's.
       const subs = t.bypass_limits ? bypassPool : pool;
-      const pick = pickSubscription(offering(subs, conn!.provider, cls.model!, conn!.id, agent));
+      const pick = pickSubscription(offering(subs, cls.model!, agent));
       if (pick) {
-        useConnection = getConnection(pick.id);
+        useConnection = { id: pick.id };
         blockedBy = pick.block;
         model = subs.find((c) => c.id === pick.id)?.pair?.(cls.model) ?? cls.model;
-      } else if (subs.some((c) => c.provider === conn!.provider)) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
-      else blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
+      } else if (subs.length) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
+      else if (listConnections('model').some((c) => modelsOf(c).billing().includes('subscription'))) blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
+      else blockedBy = `No connection has a subscription token for ${name}. Add one on the Connections page`;
     }
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
     out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model, billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });

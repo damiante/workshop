@@ -8,7 +8,6 @@ import { AGENT_INFO, AGENT_NAMES, DEFAULT_PROMPTS, protocolText, publishes } fro
 export interface AgentRow {
   name: AgentName;
   model: string | null;
-  model_connection_id: number | null;
   effort: string | null;
   billing: Billing;
   prompt: string | null;
@@ -49,7 +48,6 @@ export function agentViews(): AgentClassView[] {
       label: AGENT_INFO[name].label,
       description: AGENT_INFO[name].description,
       model: row.model,
-      modelConnectionId: row.model_connection_id,
       effort: row.effort,
       billing: row.billing,
       prompt: promptFor(row),
@@ -73,9 +71,8 @@ export function updateAgent(name: AgentName, patch: Partial<Omit<AgentClassView,
   const base = prompt === null ? null : prompt !== row.prompt ? DEFAULT_PROMPTS[name] : row.prompt_base;
   if (base !== row.prompt_base) clearAlert('prompt-default', name);
   run(
-    'UPDATE agent_classes SET model = ?, model_connection_id = ?, effort = ?, billing = ?, prompt = ?, prompt_base = ?, max_turns = ?, timeout_min = ? WHERE name = ?',
+    'UPDATE agent_classes SET model = ?, effort = ?, billing = ?, prompt = ?, prompt_base = ?, max_turns = ?, timeout_min = ? WHERE name = ?',
     patch.model !== undefined ? patch.model : row.model,
-    patch.modelConnectionId !== undefined ? patch.modelConnectionId : row.model_connection_id,
     patch.effort !== undefined ? patch.effort : row.effort,
     patch.billing ?? row.billing,
     prompt,
@@ -104,9 +101,9 @@ export function checkPromptDefaults() {
   }
 }
 
-export function suggestModels(connectionId: number) {
+export function suggestModels() {
   for (const name of AGENT_NAMES) {
-    run('UPDATE agent_classes SET model = ?, model_connection_id = ? WHERE name = ? AND model IS NULL', SUGGESTED_MODELS[name], connectionId, name);
+    run('UPDATE agent_classes SET model = ? WHERE name = ? AND model IS NULL', SUGGESTED_MODELS[name], name);
   }
   publish('agents');
 }

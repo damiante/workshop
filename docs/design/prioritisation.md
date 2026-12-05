@@ -50,12 +50,14 @@ flowchart TD
     G4b -- no --> G5
     G4 -- yes --> G5{"Merge agent step and the<br/>repo's merge lane is taken?"}
     G5 -- yes --> H5["Waits for #n to merge first"]
-    G5 -- no --> G6{Agent has a model and a<br/>connection with that billing?}
-    G6 -- no --> H6[Choose a model ... /<br/>has no API key ...]
+    G5 -- no --> G6{Agent has a model?}
+    G6 -- no --> H6[Choose a model ...]
     G6 -- yes --> G7{Billing}
-    G7 -- API --> G8{Today's API spend<br/>under the daily cap?}
+    G7 -- API --> G7b{"First connection in your order<br/>with an API key offering the model?"}
+    G7b -- none --> H7[No connection with an API key offers ...]
+    G7b -- found --> G8{Today's API spend<br/>under the daily cap?}
     G8 -- no --> H8[API spend reached the cap]
-    G7 -- subscription --> G9{"First subscription in your order that isn't<br/>blocked (5-hour / weekly / burndown limits,<br/>reported limit, stale reading).<br/>Ignore usage limits skips your own limits"}
+    G7 -- subscription --> G9{"First subscription in your order offering<br/>the model that isn't blocked (5-hour / weekly / burndown limits,<br/>reported limit, stale reading).<br/>Ignore usage limits skips your own limits"}
     G9 -- none free --> H9[That subscription's reason]
     G8 -- yes --> G10
     G9 -- picked --> G10{"A healthy, available host with a<br/>free slot for the agent's size?"}

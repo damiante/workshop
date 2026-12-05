@@ -192,10 +192,6 @@ apiRouter.put('/agents/:name', (req, res) => {
     check(b.model === null || (typeof b.model === 'string' && /^[\w.\-:]+$/.test(b.model)), 'Choose a model.');
     patch.model = b.model;
   }
-  if ('modelConnectionId' in b) {
-    check(b.modelConnectionId === null || getConnection(Number(b.modelConnectionId))?.kind === 'model', 'Choose a Claude connection.');
-    patch.modelConnectionId = b.modelConnectionId === null ? null : Number(b.modelConnectionId);
-  }
   if ('effort' in b) {
     check(b.effort === null || EFFORTS.includes(b.effort), `Effort must be one of ${EFFORTS.join(', ')}.`);
     patch.effort = b.effort;
@@ -229,14 +225,13 @@ apiRouter.get('/models', (_req, res) => {
   const pairing = conns.map((c) => ({ c, provider: modelsOf(c) })).find((x) => x.provider.model && !x.c.paused)?.provider;
   const short = (id: string) => (pairing!.models().find((m) => m.id === id)?.label ?? id).replace(/\s*\(.*\)$/, '');
   const options = new Map<string, ModelOption>();
-  // A working connection first, so the one an agent is saved with is one that can run it.
-  for (const c of [...conns].sort((a, b) => Number(a.paused || a.status === 'error') - Number(b.paused || b.status === 'error'))) {
+  for (const c of conns) {
     const provider = modelsOf(c);
     if (provider.model) continue;
     for (const m of provider.models()) {
       const seen = options.get(m.id);
       if (seen) seen.billing = [...new Set([...seen.billing, ...provider.billing()])];
-      else options.set(m.id, { connectionId: c.id, connectionName: c.name, id: m.id, label: pairing ? `${m.label} / ${short(pairing.model!(m.id))}` : m.label, billing: provider.billing() });
+      else options.set(m.id, { id: m.id, label: pairing ? `${m.label} / ${short(pairing.model!(m.id))}` : m.label, billing: provider.billing() });
     }
   }
   res.json([...options.values()]);

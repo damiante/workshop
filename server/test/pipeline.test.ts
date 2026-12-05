@@ -7,6 +7,8 @@ import type { StepSpec } from '../src/providers/types.ts';
 
 // The providers are replaced with fakes; everything else (DB, runner, transitions) is real.
 // `modelsFor`, when set, gives each connection its own models provider (its token and model list).
+/** What the fake Claude connection offers: agents name a model, and a connection must offer it to run it. */
+const OFFERED = ['claude-sonnet-5-5', 'claude-opus-5-5'].map((id) => ({ id, label: id }));
 const fake = vi.hoisted(() => ({ env: null as any, vcs: null as any, tickets: null as any, models: null as any, modelsFor: null as ((c: any) => any) | null }));
 vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -112,7 +114,7 @@ beforeEach(() => {
   cancelKicks(); // a kick left by the last test would allocate (and move paused runs) in this one
   run("UPDATE tickets SET labels = ?, failures = 0, pr_number = NULL, blocked_by = '[]', push = NULL, push_stage = NULL, branch = NULL, state = 'open', pr_status = NULL, rescue = NULL, handoff = NULL, rework = NULL, follow_ups = NULL, prioritised = 0, bypass_limits = 0 WHERE id = 1", JSON.stringify([label.size('s'), label.stage('implement')]));
   run('DELETE FROM runs');
-  fake.models = { launchEnv: () => ({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-test' }), billing: () => ['subscription'], models: () => [] };
+  fake.models = { launchEnv: () => ({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-test' }), billing: () => ['subscription'], models: () => OFFERED };
   fake.modelsFor = null;
   fake.tickets = {
     selfLogin: () => 'bot[bot]',
@@ -2047,7 +2049,7 @@ describe('breaking large tickets down', () => {
     expect(getTicket(1)!.failures).toBe(0);
     expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('the Classifier will break it into smaller ones next'));
     expect(fake.tickets.setLabels).not.toHaveBeenCalledWith(expect.anything(), 3, [label.failed], []);
-    updateAgent('classifier', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+    updateAgent('classifier', { model: 'claude-sonnet-5-5' });
     expect(buildQueue().find((c) => c.ticket.id === 1)).toMatchObject({ agent: 'classifier', mode: 'normal' });
 
     // The Classifier is then told it has to split, and an accept is refused.
@@ -2260,8 +2262,7 @@ describe('launchNow', () => {
     recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
     setConnectionStatus(ids.env, 'ok');
     fake.env = new FakeEnv(script());
-    fake.models.models = () => [];
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+    updateAgent('implement', { model: 'claude-sonnet-5-5' });
     const id = launchNow(1);
     expect(getRun(id)).toMatchObject({ ticket_id: 1, agent: 'implement' });
     expect(() => launchNow(1)).toThrow("An agent is already working on this ticket.");
@@ -2290,7 +2291,7 @@ describe('agent sizes', () => {
     saveSettings({ mode: 'always' });
     setConnectionStatus(ids.env, 'ok');
     recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+    updateAgent('implement', { model: 'claude-sonnet-5-5' });
     fake.env = done();
   });
   afterEach(() => configure({}));
@@ -2357,7 +2358,7 @@ describe('agent sizes', () => {
       Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, ?, 'More', '', 'u', 'me', 'open', ?, '2026-10-14T00:00:00Z')", number, JSON.stringify(labels)).lastInsertRowid);
 
     beforeEach(() => {
-      updateAgent('classifier', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+      updateAgent('classifier', { model: 'claude-sonnet-5-5' });
       configure({ smallSlots: 1 });
       // Not ready itself: it only owns the runs that fill slots.
       other = ticket(9, [label.failed]);
@@ -2436,8 +2437,7 @@ describe('allocation', () => {
     saveSettings({ mode: 'always' });
     setConnectionStatus(ids.env, 'ok');
     recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model, billing: 'subscription' });
-    fake.models.models = () => [];
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
     fake.tickets.listChanged = async () => [];
     fake.env = new FakeEnv(script());
     for (const n of [20, 21, 22]) {
@@ -2722,7 +2722,7 @@ describe('subscription order', () => {
     saveSettings({ mode: 'always' });
     setConnectionStatus(ids.env, 'ok');
     fake.env = new FakeEnv({});
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model, billing: 'subscription' });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
     second = createConnection('model', 'anthropic', 'Claude 2', {}, { oauthToken: 'sk-ant-oat01-two' });
     fake.models.models = () => [{ id: 'claude-sonnet-5-5', label: 'Sonnet' }];
   });
@@ -2777,8 +2777,9 @@ describe('subscription order', () => {
     setConnectionPaused(second, true);
     expect(pick().blockedBy).toBe('Every Claude subscription is paused. Resume one on the Connections page');
     setConnectionPaused(ids.model, false);
-    // The agent's own connection counts as offering its model.
-    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    // No connection is the agent's own: one that doesn't offer the model never runs it.
+    expect(pick().blockedBy).toBe("No Claude subscription that isn't paused offers claude-sonnet-5-5. Resume one on the Connections page");
+    fake.models.models = () => [{ id: 'claude-sonnet-5-5', label: 'Sonnet' }];
 
     fake.models.billing = () => ['subscription', 'api'];
     updateAgent('implement', { billing: 'api' });
@@ -2788,6 +2789,33 @@ describe('subscription order', () => {
     setConnectionPaused(second, false);
     updateAgent('implement', { billing: 'subscription' });
     fake.models.billing = () => ['subscription'];
+  });
+
+  it('picks the connection from the model alone: your order decides, for subscriptions and API keys', () => {
+    reading(ids.model, 10);
+    reading(second, 10);
+    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    reorderConnections([second, ids.model]);
+    expect(pick()).toMatchObject({ modelConnectionId: second, blockedBy: null });
+    // A model only the lower one offers goes to it.
+    fake.modelsFor = (c: { id: number }) => ({ ...fake.models, models: () => (c.id === second ? [] : [{ id: 'claude-sonnet-5-5', label: 'Sonnet' }]) });
+    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    fake.modelsFor = null;
+    // API keys follow the same order.
+    fake.models.billing = () => ['subscription', 'api'];
+    updateAgent('implement', { billing: 'api' });
+    expect(pick()).toMatchObject({ modelConnectionId: second, blockedBy: null });
+    reorderConnections([ids.model, second]);
+    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    // Removing a connection leaves nothing to repair: the next one in your order runs the agent.
+    fake.models.billing = () => ['subscription'];
+    updateAgent('implement', { billing: 'subscription' });
+    const first = createConnection('model', 'anthropic', 'Claude 3', {}, { oauthToken: 'sk-ant-oat01-three' });
+    reading(first, 10);
+    reorderConnections([first, ids.model, second]);
+    expect(pick()).toMatchObject({ modelConnectionId: first, blockedBy: null });
+    run('DELETE FROM connections WHERE id = ?', first);
+    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
   });
 
   it('uses a subscription with unknown usage in its place', () => {
@@ -2862,7 +2890,7 @@ describe('moving off a paused subscription', () => {
       billing: () => [...(c.secret.oauthToken ? ['subscription'] : []), ...(c.secret.apiKey ? ['api'] : [])],
       models: () => (offers[c.id] ?? ['claude-sonnet-5-5']).map((id) => ({ id, label: id })),
     });
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model, billing: 'subscription' });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
     reading(ids.model, 10);
     reading(second, 10);
   });
@@ -4385,7 +4413,7 @@ describe('repository priority', () => {
     saveSettings({ mode: 'always' });
     setConnectionStatus(ids.env, 'ok');
     recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
-    for (const agent of ['classifier', 'implement'] as const) updateAgent(agent, { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+    for (const agent of ['classifier', 'implement'] as const) updateAgent(agent, { model: 'claude-sonnet-5-5' });
     configure({ smallSlots: 1 });
     const app = one<{ vcs_connection_id: number; ticket_connection_id: number }>('SELECT * FROM repos WHERE id = 1')!;
     api = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled, priority) VALUES (?, ?, 'me/api', 'main', 'u', 1, 1)", app.vcs_connection_id, app.ticket_connection_id).lastInsertRowid);
@@ -4682,7 +4710,7 @@ describe('ignoring usage limits', () => {
     saveSettings({ mode: 'always' });
     setConnectionStatus(ids.env, 'ok');
     fake.env = new FakeEnv({});
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model, billing: 'subscription' });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
     run('DELETE FROM allowance_samples');
     other = Number(
       run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 9, 'Other', '', 'u', 'me', 'open', ?, '2026-10-12T00:00:00Z')", JSON.stringify([label.size('s'), label.stage('implement')])).lastInsertRowid,
@@ -5283,7 +5311,7 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     run('DELETE FROM allowance_samples');
     setConnectionStatus(ids.env, 'ok');
     saveSettings({ mode: 'always' });
-    updateAgent('code-review', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+    updateAgent('code-review', { model: 'claude-sonnet-5-5' });
     recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
     codex = createConnection('model', 'openai', 'Codex', { standard: 'gpt-test', roles: 'code-review' }, {});
     setConnectionStatus(codex, 'ok');
@@ -5306,7 +5334,7 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: ids.model, model: 'claude-sonnet-5-5' }); // Claude is first
     first(codex);
     expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: codex, model: 'gpt-test', billing: 'subscription', blockedBy: null });
-    updateAgent('code-review', { model: 'claude-opus-5-5', modelConnectionId: ids.model });
+    updateAgent('code-review', { model: 'claude-opus-5-5' });
     expect(candidate()).toMatchObject({ modelConnectionId: codex, model: 'gpt-6.2-astra' });
     setLabels(label.size('m'), label.stage('design'));
     expect(candidate().modelConnectionId).not.toBe(codex); // not an agent it takes

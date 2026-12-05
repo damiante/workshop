@@ -300,7 +300,6 @@ const schemas: Record<string, Schema> = {
     label: str,
     description: str,
     model: nullable(str),
-    modelConnectionId: nullable(int),
     effort: nullable(str),
     billing: ref('Billing'),
     prompt: str,
@@ -312,7 +311,7 @@ const schemas: Record<string, Schema> = {
     maxTurns: int,
     timeoutMin: int,
   }),
-  ModelOption: object({ connectionId: int, connectionName: str, id: str, label: str, billing: array(ref('Billing')) }),
+  ModelOption: object({ id: str, label: str, billing: array(ref('Billing')) }),
   LogEntry: object({ step: enumOf('prepare', 'run', 'publish', 'workshop'), stream: enumOf('stdout', 'stderr'), text: str, container: str }, ['step', 'stream', 'text']),
 };
 
@@ -404,7 +403,7 @@ const paths: Record<string, Record<string, Op>> = {
       errors: [400, 403, 404],
     },
   },
-  '/models': { get: { summary: 'Models each Claude connection offers.', ok: array(ref('ModelOption')) } },
+  '/models': { get: { summary: 'Models your connections offer, once each, with the billing some connection has for them.', ok: array(ref('ModelOption')) } },
   '/dependencies': { get: { summary: 'Every "blocked by" link Workshop knows of, open and closed, as one graph per enabled repository.', ok: array(ref('DependencyGraph')) } },
   '/tickets': { get: { summary: 'Tickets Workshop knows about.', query: { closed: 'Send 1 to include closed tickets.' }, ok: array(ref('TicketView')) } },
   '/tickets/{id}/launch': {

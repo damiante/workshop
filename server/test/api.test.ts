@@ -933,24 +933,6 @@ describe('AI model order', () => {
   });
 });
 
-describe('removing an AI model connection', () => {
-  it('moves agents on it to another Claude connection offering the same model', async () => {
-    const { run, one } = await import('../src/db.ts');
-    const add = (name: string) =>
-      Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('model', 'anthropic', ?, '{}', '', 'ok', 0, 0)", name).lastInsertRowid);
-    const keep = add('Keep');
-    const gone = add('Gone');
-    const before = one<{ model: string | null; model_connection_id: number | null }>("SELECT model, model_connection_id FROM agent_classes WHERE name = 'design-review'")!;
-    run("UPDATE agent_classes SET model = 'claude-opus-5-5', model_connection_id = ? WHERE name = 'design-review'", gone);
-
-    expect((await request(app).delete(`/api/connections/${gone}`).set('cookie', cookie)).status).toBe(200);
-    expect(one<{ model_connection_id: number }>("SELECT model_connection_id FROM agent_classes WHERE name = 'design-review'")!.model_connection_id).toBe(keep);
-
-    run("UPDATE agent_classes SET model = ?, model_connection_id = ? WHERE name = 'design-review'", before.model, before.model_connection_id);
-    run('DELETE FROM connections WHERE id = ?', keep);
-  });
-});
-
 describe('pausing an AI model connection', () => {
   it('pauses and resumes a Claude connection, keeping its settings', async () => {
     const { run, one } = await import('../src/db.ts');

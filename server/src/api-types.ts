@@ -118,7 +118,6 @@ export interface AgentClassView {
   label: string;
   description: string;
   model: string | null;
-  modelConnectionId: number | null;
   effort: string | null;
   billing: Billing;
   prompt: string;
@@ -135,8 +134,6 @@ export interface AgentClassView {
 }
 
 export interface ModelOption {
-  connectionId: number;
-  connectionName: string;
   id: string;
   label: string;
   billing: Billing[];

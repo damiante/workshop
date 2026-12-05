@@ -166,7 +166,7 @@ connectionsRouter.post('/connections', async (req, res) => {
   const { config, secret } = splitValues(info, values ?? {});
   if (info.id === 'github') config.installations = [];
   const id = createConnection(info.kind, info.id, String(name || info.name).trim(), config, secret);
-  if (info.id === 'anthropic') suggestModels(id);
+  if (info.id === 'anthropic') suggestModels();
   const test = await testConnection(getConnection(id)!);
   if (info.id === 'github') enrolGitHub(id);
   res.json({ connection: toView(getConnection(id)!), test });
@@ -214,15 +214,7 @@ connectionsRouter.delete('/connections/:id', (req, res) => {
     id,
   );
   check(!busy, 'An agent run is using this connection. Stop it first.', 409);
-  // Agents pick a model by name, so hand them to another connection offering it instead of leaving them with none.
-  const gone = getConnection(id);
-  const others = listConnections('model').filter((c) => c.id !== id && c.provider === gone?.provider);
-  for (const a of all<{ name: string; model: string | null }>('SELECT name, model FROM agent_classes WHERE model_connection_id = ?', id)) {
-    const to = others.find((c) => modelsOf(c).models().some((m) => m.id === a.model));
-    if (to) run('UPDATE agent_classes SET model_connection_id = ? WHERE name = ?', to.id, a.name);
-  }
   run('DELETE FROM connections WHERE id = ?', id);
-  publish('agents');
   forgetProbe(id);
   publish('connections');
   publish('repos');
