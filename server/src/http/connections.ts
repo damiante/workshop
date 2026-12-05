@@ -137,7 +137,7 @@ async function testConnection(c: Connection): Promise<TestResult> {
   }
 }
 
-const reposList = () => all<RepoRow>('SELECT * FROM repos ORDER BY full_name').map(repoView);
+const reposList = () => all<RepoRow>('SELECT * FROM repos ORDER BY enabled DESC, priority DESC, full_name').map(repoView);
 
 /** Redirects from GitHub land in the browser, so failures go back to the Connections page as a message. */
 const backWithError = (res: Response, err: unknown) => res.redirect(`/connections?error=${encodeURIComponent((err as Error).message)}`);
