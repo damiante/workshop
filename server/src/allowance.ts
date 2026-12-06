@@ -1,8 +1,8 @@
-import type { AllowanceView, Burndown, BurndownWeek, Limits, UsageWindow } from './api-types.ts';
+import type { AllowanceView, ApiCapView, Burndown, BurndownWeek, Limits, UsageWindow } from './api-types.ts';
 import { burndownCeiling, heldHours, learnRates, nextMargin, SAME_WINDOW_MS, WEEK_HOURS, type Rates, type Reading } from './burndown.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
-import { getConnection, hasSubscription, listConnections, setBurndownMargin } from './providers/index.ts';
+import { getConnection, hasApiKey, hasSubscription, listConnections, setBurndownMargin } from './providers/index.ts';
 import { getSettings } from './settings.ts';
 
 /** What a new connection starts with, and what a run judges by when its connection is gone. */
@@ -240,7 +240,13 @@ export function recordLimit(connectionId: number, resetsAt: number) {
   publish('allowance');
 }
 
-export function apiSpendSince(since: number): number {
-  return one<{ total: number | null }>("SELECT SUM(cost_usd) AS total FROM runs WHERE billing = 'api' AND started_at >= ?", since)?.total ?? 0;
+export function apiSpendSince(since: number, connectionId?: number): number {
+  if (connectionId === undefined) return one<{ total: number | null }>("SELECT SUM(cost_usd) AS total FROM runs WHERE billing = 'api' AND started_at >= ?", since)?.total ?? 0;
+  return one<{ total: number | null }>("SELECT SUM(cost_usd) AS total FROM runs WHERE billing = 'api' AND started_at >= ? AND model_connection_id = ?", since, connectionId)?.total ?? 0;
+}
+
+/** Every API key's limits in your order, with what its runs spent since `since`. */
+export function apiCapViews(since: number): ApiCapView[] {
+  return listConnections('model').filter(hasApiKey).map((c) => ({ connectionId: c.id, connectionName: c.name, caps: c.apiCaps, spentTodayUsd: apiSpendSince(since, c.id) }));
 }
 

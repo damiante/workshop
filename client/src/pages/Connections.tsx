@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
-import type { AllowanceView, ConnectionKind, ConnectionView, FieldDef, Installation, Limits, ProviderInfo, RepoView, ReworkOn, TestResult, Usage } from '../../../server/src/api-types.ts';
+import type { AllowanceView, ApiCapView, ConnectionKind, ConnectionView, FieldDef, Installation, Limits, ProviderInfo, RepoView, ReworkOn, TestResult, Usage } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
+import { money } from '../format.ts';
 import { repoChanges, type RepoDraft } from '../repo-settings.ts';
 
 const SECTIONS: { kind: ConnectionKind; title: string; blurb: string }[] = [
@@ -172,11 +173,11 @@ function Installations({ connection }: { connection: ConnectionView }) {
   );
 }
 
-function LimitField({ label, help, value, onChange }: { label: string; help: string; value: number; onChange: (n: number) => void }) {
+function LimitField({ label, help, value, max = 100, step = 1, onChange }: { label: string; help: string; value: number; max?: number; step?: number; onChange: (n: number) => void }) {
   return (
     <label className="field">
       <span>{label}</span>
-      <input type="number" min={0} max={100} step={1} value={value} onChange={(e) => onChange(Number(e.target.value))} required />
+      <input type="number" min={0} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} required />
       <span className="help">{help}</span>
     </label>
   );
@@ -210,7 +211,7 @@ function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
   };
   return (
     <form className="stack" style={{ gap: 8 }} onSubmit={save}>
-      <strong className="small">Usage limits</strong>
+      <strong className="small">Subscription limits</strong>
       <div className="fields">
         <LimitField
           label="5-hour limit (%)"
@@ -236,6 +237,54 @@ function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
           {current.burndown && current.weekly < target && ` Your weekly limit of ${current.weekly}% stops it first.`}
         </span>
       </div>
+      <ErrorNote error={error} />
+      <div className="row">
+        <button disabled={!draft || saving}>{saving ? 'Saving…' : 'Save limits'}</button>
+        {saved && <span className="small muted">Saved.</span>}
+      </div>
+    </form>
+  );
+}
+
+/** One API key's spend limits: per run, and per day. */
+function ApiLimits({ caps: v }: { caps: ApiCapView }) {
+  const [draft, setDraft] = useState<ApiCapView['caps'] | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const current = draft ?? v.caps;
+  const edit = (patch: Partial<ApiCapView['caps']>) => {
+    setDraft({ ...current, ...patch });
+    setSaved(false);
+  };
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await api(`/usage/api-caps/${v.connectionId}`, { method: 'PUT', body: current });
+      setDraft(null);
+      setSaved(true);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <form className="stack" style={{ gap: 8 }} onSubmit={save}>
+      <strong className="small">API billing limits</strong>
+      <div className="fields">
+        <LimitField label="Limit per run (USD)" help="A run on this key stops when it has spent this much." value={current.perRunUsd} max={1000} step={0.5} onChange={(n) => edit({ perRunUsd: n })} />
+        <LimitField
+          label="Limit per day (USD)"
+          help="API-billed agents stop starting on this key once today's runs reach this. The next key in your order takes over."
+          value={current.dailyUsd}
+          max={10000}
+          onChange={(n) => edit({ dailyUsd: n })}
+        />
+      </div>
+      <span className="small muted">Spent today: {money(v.spentTodayUsd)}.</span>
       <ErrorNote error={error} />
       <div className="row">
         <button disabled={!draft || saving}>{saving ? 'Saving…' : 'Save limits'}</button>
@@ -539,6 +588,19 @@ function Repos() {
   );
 }
 
+/** The limits that apply to a Claude connection: a subscription's, an API key's, or both. */
+function ModelLimits({ usage, id }: { usage: Usage; id: number }) {
+  const allowance = usage.allowance.find((a) => a.connectionId === id);
+  const caps = usage.apiCaps.find((a) => a.connectionId === id);
+  if (!allowance && !caps) return null;
+  return (
+    <>
+      {allowance && <UsageLimits allowance={allowance} />}
+      {caps && <ApiLimits caps={caps} />}
+    </>
+  );
+}
+
 export function Connections() {
   const { data: providers } = useApi<ProviderInfo[]>('/providers');
   const { data: connections, error } = useApi<ConnectionView[]>('/connections', ['connections']);
@@ -596,8 +658,8 @@ export function Connections() {
                     extra={
                       c.provider === 'github' && c.config.auth !== 'token' ? (
                         <Installations connection={c} />
-                      ) : c.kind === 'model' && usage.data?.allowance.some((a) => a.connectionId === c.id) ? (
-                        <UsageLimits allowance={usage.data.allowance.find((a) => a.connectionId === c.id)!} />
+                      ) : c.kind === 'model' && usage.data ? (
+                        <ModelLimits usage={usage.data} id={c.id} />
                       ) : undefined
                     }
                   />

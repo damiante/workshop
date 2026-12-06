@@ -333,6 +333,15 @@ export const MIGRATIONS = [
   `,
   // Per-ticket run lookups (Needs you, the ticket list, ticket totals) scanned every run without it.
   `CREATE INDEX runs_ticket ON runs (ticket_id, started_at);`,
+  `
+  -- API billing caps per Claude connection (were global settings).
+  ALTER TABLE connections ADD COLUMN api_run_cap_usd REAL NOT NULL DEFAULT 5;
+  ALTER TABLE connections ADD COLUMN api_daily_cap_usd REAL NOT NULL DEFAULT 20;
+  UPDATE connections SET
+    api_run_cap_usd = COALESCE((SELECT json_extract(value, '$.apiRunCapUsd') FROM settings WHERE key = 'settings'), 5),
+    api_daily_cap_usd = COALESCE((SELECT json_extract(value, '$.apiDailyCapUsd') FROM settings WHERE key = 'settings'), 20);
+  UPDATE settings SET value = json_remove(value, '$.apiRunCapUsd', '$.apiDailyCapUsd') WHERE key = 'settings';
+  `,
 ];
 
 export let db: DatabaseSync;

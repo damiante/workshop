@@ -1,5 +1,4 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { Link } from 'react-router';
 import type { ApiTokenView, NewApiToken, Settings, TicketOrder } from '../../../server/src/api-types.ts';
 import { TOKEN_LIFETIMES } from '../access.ts';
 import { api, useApi, useNow } from '../api.ts';
@@ -208,15 +207,6 @@ export function SettingsPage() {
             </label>
           </div>
         </div>
-      </Panel>
-      <Panel title="API billing">
-        <div className="panel-body fields">
-          <NumberField label="Limit per run (USD)" value={draft.apiRunCapUsd} min={0} max={1000} step={0.5} onChange={(n) => set({ apiRunCapUsd: n })} />
-          <NumberField label="Limit per day (USD)" help="Agents on API billing stop starting once today's runs reach this." value={draft.apiDailyCapUsd} min={0} max={10000} step={1} onChange={(n) => set({ apiDailyCapUsd: n })} />
-        </div>
-        <p className="panel-body small muted" style={{ paddingTop: 0 }}>
-          See usage and projections on the <Link to="/usage">Usage page</Link>.
-        </p>
       </Panel>
       <Panel title="Tickets">
         <div className="panel-body fields">

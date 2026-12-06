@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AllowanceView, Limits, Settings } from '../src/api-types.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
-import { allowanceBlock, clockTopics, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
+import { allowanceBlock, apiCapBlock, clockTopics, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
 
 const s = (over: Partial<Settings> = {}): Settings => ({ ...DEFAULT_SETTINGS, timezone: 'Australia/Melbourne', ...over });
 // 2026-10-13 is a Tuesday. Melbourne is UTC+11 (daylight time) on that date.
@@ -408,5 +408,13 @@ describe('waitingCounts', () => {
 
   it('gives nothing without links', () => {
     expect(waitingCounts([node('r#a'), node('r#b')]).size).toBe(0);
+  });
+});
+
+describe('apiCapBlock', () => {
+  it("passes while the key's spend today is under its daily limit, and names the key and its limit at or over it", () => {
+    expect(apiCapBlock(4.99, 5, 'Key A')).toBeNull();
+    expect(apiCapBlock(5, 5, 'Key A')).toBe("Key A's API spend today $5.00 reached its $5 daily limit");
+    expect(apiCapBlock(7.5, 5, 'Key A')).toBe("Key A's API spend today $7.50 reached its $5 daily limit");
   });
 });

@@ -452,12 +452,19 @@ function subscriptions(s: Settings, now: number, ignoreLimits = false) {
 const offering = (pool: ReturnType<typeof subscriptions>, model: string, agent?: AgentName) =>
   pool.filter((c) => (c.pair ? Boolean(agent && c.roles?.includes(agent)) && !c.full : c.models.includes(model)));
 
-/** The first connection in your order with an API key that offers the model, paused or not: pausing only manages subscriptions. */
-const apiConnectionFor = (model: string) =>
-  listConnections('model').find((c) => {
-    const p = modelsOf(c);
-    return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
-  }) ?? null;
+/**
+ * The first connection in your order with an API key that offers the model and is under its own daily limit, paused
+ * or not: pausing only manages subscriptions. When every one is over, the first one's reason.
+ */
+const apiConnectionFor = (model: string, spentToday: (id: number) => number) =>
+  pickSubscription(
+    listConnections('model')
+      .filter((c) => {
+        const p = modelsOf(c);
+        return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
+      })
+      .map((c) => ({ id: c.id, block: apiCapBlock(spentToday(c.id), c.apiCaps.dailyUsd, c.name), failing: false })),
+  );
 
 /**
  * Where a subscription run on a paused connection can carry on: the subscription the queue would pick for
@@ -653,7 +660,9 @@ const unfinishedOn = (connectionId: number) => one<{ n: number }>('SELECT COUNT(
 export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: { ignoreMode?: boolean } = {}): Candidate[] {
   const hosts = hostLoads();
   const modeReason = opts.ignoreMode ? null : modeBlock(s, new Date(now));
-  const spentToday = apiSpendSince(startOfDay(now, s.timezone));
+  const dayStart = startOfDay(now, s.timezone);
+  const spent = new Map<number, number>();
+  const spentToday = (id: number) => spent.get(id) ?? spent.set(id, apiSpendSince(dayStart, id)).get(id)!;
   const repos = new Map(all<RepoRow>('SELECT * FROM repos').map((r) => [r.id, r]));
   const rows = all<TicketRow>(`${openTicketsSql} ORDER BY ${ORDER_SQL[s.ticketOrder] ?? ORDER_SQL['updated-asc']}, t.id`);
   const pool = subscriptions(s, now);
@@ -690,8 +699,9 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
     let model = cls.model;
     const billing = cls.billing;
     if (!blockedBy && cls.billing === 'api') {
-      useConnection = apiConnectionFor(cls.model!);
-      blockedBy = useConnection ? apiCapBlock(spentToday, s) : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
+      const pick = apiConnectionFor(cls.model!, spentToday);
+      useConnection = pick ? { id: pick.id } : null;
+      blockedBy = pick ? pick.block : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
     } else if (!blockedBy) {
       // Your subscriptions in your order, whoever provides them: the first that can take this run does, on its
       // own model of the same class as the agent's.

@@ -24,7 +24,7 @@ const { allowanceBlock } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
 const { initCrypto } = await import('../src/crypto.ts');
 const { all, initDb, one, run } = await import('../src/db.ts');
-const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
+const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setApiCaps, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
 const { bus, publish } = await import('../src/events.ts');
 const { activity, appendLog, getRun, readLog, runView } = await import('../src/runs.ts');
 const { sweepMedia } = await import('../src/media.ts');
@@ -670,6 +670,19 @@ describe('runner', () => {
       const id = launch({ ticketId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'api' })!;
       expect((await settle(id)).status).toBe('succeeded');
       expect(state.killedAt).toBe(-1);
+    });
+
+    it("gives an API-billed run its connection's per-run budget", async () => {
+      setApiCaps(ids.model, { perRunUsd: 2.5, dailyUsd: 20 });
+      try {
+        const { env } = killable([DONE]);
+        fake.env = env;
+        const id = launch({ ticketId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'api' })!;
+        await settle(id);
+        expect(env.spec('run')!.env).toMatchObject({ MAX_BUDGET_USD: '2.5' });
+      } finally {
+        setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 20 });
+      }
     });
 
     it('stops anyway after the grace period when a tool call stays open', async () => {
@@ -2816,6 +2829,51 @@ describe('subscription order', () => {
     expect(pick()).toMatchObject({ modelConnectionId: first, blockedBy: null });
     run('DELETE FROM connections WHERE id = ?', first);
     expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+  });
+
+  describe('API keys and their daily limits', () => {
+    const spend = (conn: number, usd: number) =>
+      run(
+        "INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, cost_usd, started_at) VALUES (?, 1, 'implement', 'normal', 1, ?, ?, 'm', 'api', 'succeeded', ?, ?)",
+        `spend-${conn}-${usd}`,
+        ids.env,
+        conn,
+        usd,
+        Date.now(),
+      );
+    beforeEach(() => {
+      fake.models.billing = () => ['subscription', 'api'];
+      updateAgent('implement', { billing: 'api' });
+      setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 10 });
+      setApiCaps(second, { perRunUsd: 5, dailyUsd: 10 });
+    });
+    afterEach(() => {
+      run("DELETE FROM runs WHERE id LIKE 'spend-%'");
+      fake.models.billing = () => ['subscription'];
+      updateAgent('implement', { billing: 'subscription' });
+    });
+
+    it('uses the first key while it is under its own limit', () => {
+      spend(second, 50); // another key's spend doesn't count against the first
+      expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    });
+
+    it('moves on to the next key once the first reaches its limit', () => {
+      spend(ids.model, 10);
+      expect(pick()).toMatchObject({ modelConnectionId: second, blockedBy: null });
+    });
+
+    it('gives the first key\'s reason when every key is over its limit', () => {
+      spend(ids.model, 12);
+      spend(second, 11);
+      expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: "Claude's API spend today $12.00 reached its $10 daily limit" });
+    });
+
+    it('holds every key with a limit of nothing', () => {
+      setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 0 });
+      setApiCaps(second, { perRunUsd: 5, dailyUsd: 0 });
+      expect(pick().blockedBy).toMatch(/daily limit$/);
+    });
   });
 
   it('uses a subscription with unknown usage in its place', () => {

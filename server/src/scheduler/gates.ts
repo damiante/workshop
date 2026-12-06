@@ -113,8 +113,8 @@ export function pickSubscription(pool: { id: number; block: string | null; faili
   return pool[0] ? { id: pool[0].id, block: pool[0].block } : null;
 }
 
-export function apiCapBlock(spentTodayUsd: number, s: Settings): string | null {
-  return spentTodayUsd >= s.apiDailyCapUsd ? `API spend today $${spentTodayUsd.toFixed(2)} reached the $${s.apiDailyCapUsd} daily cap` : null;
+export function apiCapBlock(spentTodayUsd: number, dailyCapUsd: number, name: string): string | null {
+  return spentTodayUsd >= dailyCapUsd ? `${name}'s API spend today $${spentTodayUsd.toFixed(2)} reached its $${dailyCapUsd} daily limit` : null;
 }
 
 export interface HostLoad {
