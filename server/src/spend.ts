@@ -20,7 +20,7 @@ import { getConnection } from './providers/index.ts';
 import type { RunRow } from './runs.ts';
 import { startOfDay } from './scheduler/gates.ts';
 import { getSettings } from './settings.ts';
-import { getRepo, isAllowedAuthor, labelsOf, openTicketsSql, ticketInScope, type TicketRow } from './tickets.ts';
+import { getRepo, isAllowedTicket, labelsOf, openTicketsSql, ticketInScope, type TicketRow } from './tickets.ts';
 import { parseLabels } from './workflow/labels.ts';
 
 /** Adds one `claude` invocation's result to the ledger and to the run's own totals (a resumed run sums its invocations). */
@@ -339,7 +339,7 @@ function backlog(
 ): BacklogProjection {
   const open = all<TicketRow>(openTicketsSql).flatMap((t) => {
     const repo = getRepo(t.repo_id)!;
-    if (!isAllowedAuthor(t.author) || !ticketInScope(t, repo)) return [];
+    if (!isAllowedTicket(t) || !ticketInScope(t, repo)) return [];
     const state = parseLabels(labelsOf(t));
     if (state.needsInfo || state.skip || state.failed || state.stage === 'pr-review') return [];
     return [state];

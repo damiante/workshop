@@ -15,6 +15,24 @@ export interface LabelDef {
   description: string;
 }
 
+/** An open pull request, as listed. */
+export interface RemotePullRequest {
+  number: number;
+  nodeId?: string;
+  title: string;
+  body: string;
+  author: string;
+  url: string;
+  labels: string[];
+  updatedAt: string;
+  createdAt?: string;
+  headRef: string;
+  /** The fork's full name; null for a branch in the same repository; undefined when the fork was deleted. */
+  headRepo: string | null | undefined;
+  headSha: string;
+  maintainerCanModify: boolean;
+}
+
 export interface RemoteTicket {
   number: number;
   nodeId?: string;
@@ -149,6 +167,10 @@ export interface VcsHost {
   /** Missing branches are ignored. */
   deleteBranch(repo: RepoRef, branch: string): Promise<void>;
   pullRequestState(repo: RepoRef, number: number, reviewers: string[]): Promise<PullRequestState>;
+  /** Open pull requests, every page. */
+  listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]>;
+  /** Who approved `headSha`: the latest approving or changes-requested review of it by one of `reviewers`, when that's an approval. A comment review never counts. */
+  approvedBy(repo: RepoRef, number: number, headSha: string, reviewers: string[]): Promise<string | null>;
   reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]>;
   requestReview(repo: RepoRef, number: number, login: string): Promise<void>;
   /** Merge the base branch into the PR branch server-side (no conflicts). */

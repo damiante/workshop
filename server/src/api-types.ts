@@ -161,6 +161,12 @@ export interface TicketView {
   title: string;
   url: string;
   author: string;
+  /** 'pr' for a pull request from someone else that you approved. */
+  kind: 'issue' | 'pr';
+  /** The fork's full name; null for a branch in the same repository and for an issue. */
+  headRepo: string | null;
+  /** The commit you approved, for a pull request; null otherwise. */
+  approvedSha: string | null;
   state: 'open' | 'closed';
   labels: string[];
   size: Size | null;

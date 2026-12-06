@@ -13,10 +13,10 @@ import { appendLog, deleteLog, getRun, RUNNING_SQL, type RunRow } from '../runs.
 import { check } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
 import { getSettings } from '../settings.ts';
-import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedAuthor, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
+import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO } from '../workflow/prompts.ts';
-import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, withinHours, type ClockState, type HostLoad } from './gates.ts';
+import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, localTime, modeBlock, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, withinHours, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, resume, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
@@ -395,7 +395,7 @@ async function syncRepos(due: RepoRow[], track: boolean) {
 export function settleManual() {
   for (const t of all<TicketRow>('SELECT * FROM tickets WHERE push IS NOT NULL')) {
     const repo = getRepo(t.repo_id);
-    if (!repo?.enabled || !isAllowedAuthor(t.author) || !inScope(repo.selection, labelsOf(t)) || pushEnded(t.push!, t.push_stage, labelsOf(t), t.state === 'open')) setPush(t, null);
+    if (!repo?.enabled || !isAllowedTicket(t) || !ticketInScope(t, repo) || pushEnded(t.push!, t.push_stage, labelsOf(t), t.state === 'open')) setPush(t, null);
   }
   for (const t of all<TicketRow>("SELECT * FROM tickets WHERE prioritised = 1 AND state = 'closed'")) setPrioritised(t, false);
   for (const t of all<TicketRow>("SELECT * FROM tickets WHERE bypass_limits = 1 AND state = 'closed'")) setBypassLimits(t, false);
@@ -405,8 +405,10 @@ export function settleManual() {
 export async function mergeApproved(pushedOnly: boolean) {
   for (const t of all<TicketRow>(openTicketsSql)) {
     if (pushedOnly && !t.push) continue;
+    // Guard until "Merge outside pull requests through the API": outside pull requests are tracked, not merged or worked on.
+    if (t.kind === 'pr') continue;
     const repo = getRepo(t.repo_id)!;
-    if (!isAllowedAuthor(t.author) || !ticketInScope(t, repo) || nextStep(parseLabels(labelsOf(t)), true)?.kind !== 'merge' || activeRunId(t.id)) continue;
+    if (!isAllowedTicket(t) || !ticketInScope(t, repo) || nextStep(parseLabels(labelsOf(t)), true)?.kind !== 'merge' || activeRunId(t.id)) continue;
     if (blockersOf(t).length) continue; // an approved pull request waits for its blockers too
     // Only the Merge agent can help a known conflict; it clears the status when it finishes. The review sync still
     // notices the pull request being merged or closed meanwhile.
@@ -671,10 +673,13 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
   const out: (Candidate & { priority: number; repoPriority: number; boosted: boolean })[] = [];
   for (const t of rows) {
     const repo = repos.get(t.repo_id)!;
-    if (!isAllowedAuthor(t.author) || !ticketInScope(t, repo) || active.has(t.id)) continue;
+    if (!isAllowedTicket(t) || !ticketInScope(t, repo) || active.has(t.id)) continue;
     const step = nextStep(parseLabels(labelsOf(t)), true);
     if (!step) continue;
-    if (step.kind === 'merge' && t.pr_status !== 'conflict') continue; // merged through the API, no agent needed
+    // Guard until "Merge outside pull requests through the API": outside pull requests are tracked, not merged or worked on.
+    // They stay in the queue, blocked, so they show as waiting.
+    const outside = t.kind === 'pr';
+    if (step.kind === 'merge' && t.pr_status !== 'conflict' && !outside) continue; // merged through the API, no agent needed
     const agent: AgentName = step.kind === 'merge' ? 'merge' : step.agent;
     const mode = step.kind === 'merge' ? 'normal' : step.mode;
     // A ticket a prioritised ticket waits on goes first as if you'd prioritised it too.
@@ -682,7 +687,7 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
     const cls = getAgent(agent);
     const name = AGENT_INFO[agent].label;
-    let blockedBy = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
+    let blockedBy = (outside ? "Workshop doesn't merge pull requests from other people yet" : null) ?? dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!blockedBy && step.kind === 'merge' && lanes.has(repo.id)) blockedBy = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
     if (!blockedBy && !cls.model) blockedBy = `Choose a model for ${name} on the Agents page`;
     // The agent names only a model: the connection is the first in your order that can run it.
