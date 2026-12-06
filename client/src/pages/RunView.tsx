@@ -68,6 +68,7 @@ function RunProgress({ run, t, now }: { run: Run; t: Transcript; now: number }) 
           {t.toolCalls}
           {t.toolErrors > 0 && `, ${t.toolErrors} failed`}
         </Row>
+        {run.doing && <Row label="Working on">{run.doing}</Row>}
         {run.activity && (
           <Row label="Now">
             <span className="mono">{run.activity}</span>

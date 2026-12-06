@@ -1,6 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { Billing, ProviderInfo, UsageWindow } from '../../api-types.ts';
-import type { ModelInfo, ModelProvider } from '../types.ts';
+import type { ModelInfo, ModelProvider, StepOverride } from '../types.ts';
 
 export interface AnthropicConfig {
   /** Comma-separated extra model IDs. */
@@ -11,6 +11,9 @@ export interface AnthropicSecret {
   oauthToken?: string;
   apiKey?: string;
 }
+
+/** The model a one-off question goes to. */
+export const SMALLEST_MODEL = 'claude-haiku-5-5';
 
 export const KNOWN_MODELS: ModelInfo[] = [
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
@@ -63,6 +66,16 @@ export class AnthropicProvider implements ModelProvider {
     if (this.secret.oauthToken) modes.push('subscription');
     if (this.secret.apiKey) modes.push('api');
     return modes;
+  }
+
+  /** One turn of Claude Code with no tools, on the smallest Claude model. */
+  ask(billing: Billing, system: string, prompt: string): StepOverride {
+    return {
+      entrypoint: ['bash', '-c'],
+      cmd: ['cd /tmp && exec claude -p --model "$MODEL" --system-prompt "$SYSTEM" --tools "" --max-turns 1 --output-format stream-json --verbose --no-session-persistence "$PROMPT"'],
+      env: { ...this.launchEnv(billing), MODEL: SMALLEST_MODEL, SYSTEM: system, PROMPT: prompt },
+      mounts: [],
+    };
   }
 
   launchEnv(billing: Billing): Record<string, string> {

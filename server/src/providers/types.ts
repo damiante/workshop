@@ -262,4 +262,9 @@ export interface ModelProvider {
   roles?(): AgentName[];
   /** The model such a run uses, given the agent's own. */
   model?(own?: string | null): string;
+  /**
+   * How to put one question, with no tools, to its smallest model in a throwaway container: the command, with its
+   * credential in the environment. The reply comes back as the `result` of Claude Code's stream-json.
+   */
+  ask(billing: Billing, system: string, prompt: string): StepOverride;
 }

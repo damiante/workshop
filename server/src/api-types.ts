@@ -26,6 +26,8 @@ export interface Settings {
   raiseAlertPerHour: number;
   /** Whether the Classifier breaks a ticket it would size L or XL into smaller tickets. Off: every ticket is worked on whole. */
   splitTickets: boolean;
+  /** Whether a small model writes a sentence on what each running agent is working on. Uses a little of a subscription every two minutes while agents run. */
+  summaries: boolean;
 }
 
 export type ConnectionKind = 'vcs' | 'tickets' | 'environment' | 'model';
@@ -248,6 +250,10 @@ export interface RunView {
   summary: string | null;
   /** The latest thing a running agent did, e.g. "Bash: npm test". */
   activity: string | null;
+  /** What a running agent is working on, in a sentence a small model wrote from its latest steps; null until one is written. */
+  doing: string | null;
+  /** When that sentence was written (epoch ms). */
+  doingAt: number | null;
   error: string | null;
   inputTokens: number | null;
   outputTokens: number | null;

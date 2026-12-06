@@ -38,6 +38,7 @@ const schemas: Record<string, Schema> = {
     retentionDays: int,
     raiseAlertPerHour: int,
     splitTickets: bool,
+    summaries: bool,
   }),
   HostSchedule: object({
     days: { ...array(int), description: 'Days new agents may start, 0 (Sunday) to 6.' },
@@ -183,6 +184,8 @@ const schemas: Record<string, Schema> = {
     step: nullable(str),
     summary: nullable(str),
     activity: nullable(str),
+    doing: nullable(str),
+    doingAt: nullable(int),
     error: nullable(str),
     inputTokens: nullable(int),
     outputTokens: nullable(int),
