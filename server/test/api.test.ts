@@ -298,11 +298,11 @@ describe('API tokens', () => {
     }
   });
 
-  it('sweeps tokens a week after they expire', async () => {
+  it('sweeps tokens a day after they expire', async () => {
     const ids = [];
-    for (const [name, ago] of [['Old', 8], ['Recent', 1], ['Endless', null]] as const) {
+    for (const [name, ago] of [['Old', 25], ['Recent', 23], ['Endless', null]] as const) {
       const id = (await create({ name, scope: 'read', expiresInMinutes: ago === null ? null : 60 })).body.view.id as number;
-      if (ago !== null) run('UPDATE api_tokens SET expires_at = ? WHERE id = ?', Date.now() - ago * 86400_000, id);
+      if (ago !== null) run('UPDATE api_tokens SET expires_at = ? WHERE id = ?', Date.now() - ago * 3600_000, id);
       ids.push(id);
     }
     sweepExpiredTokens();
