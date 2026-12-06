@@ -1,6 +1,6 @@
 // Types shared with the client (imported type-only). Keep this file free of runtime imports.
 
-export type Topic = 'runs' | 'tickets' | 'alerts' | 'connections' | 'settings' | 'allowance' | 'repos' | 'agents' | 'tokens' | 'media' | 'activity' | 'sync';
+export type Topic = 'runs' | 'tickets' | 'alerts' | 'connections' | 'settings' | 'allowance' | 'repos' | 'agents' | 'tokens' | 'media' | 'activity' | 'sync' | 'tasks';
 
 export type Mode = 'paused' | 'scheduled' | 'always';
 
@@ -102,12 +102,17 @@ export interface RepoView {
   pushToDefault: boolean;
   /** The lowest code review severity that sends a ticket back to design or implementation. */
   reworkOn: ReworkOn;
+  /** Whose tickets this repository works on. Your ticket authors (Settings) and Workshop's App always count. */
+  authors: RepoAuthors;
+  selectedAuthors: string[];
 }
+
+export type RepoAuthors = 'yours' | 'selected' | 'any';
 
 /** The lowest code review severity that sends a ticket back for rework. */
 export type ReworkOn = 'severe' | 'moderate' | 'minor';
 
-export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'code-review' | 'merge';
+export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'code-review' | 'merge' | 'task';
 export type Billing = 'subscription' | 'api';
 /** How big a container an agent gets. A host may keep separate slots and limits for small and large ones. */
 export type AgentSize = 'small' | 'standard' | 'large';
@@ -234,10 +239,22 @@ export type RunStatus = 'starting' | 'running' | 'publishing' | 'paused' | 'succ
 
 export interface RunView {
   id: string;
-  ticketId: number;
-  ticket: string;
-  ticketTitle: string;
-  ticketUrl: string;
+  /** The ticket fields are null for a task run (an agent you started on a task, outside the ticket workflow). */
+  ticketId: number | null;
+  /** owner/repo#12 */
+  ticket: string | null;
+  ticketTitle: string | null;
+  ticketUrl: string | null;
+  /** The repository's full name, owner/repo. */
+  repo: string;
+  /** The agent host's connection id. */
+  environmentId: number | null;
+  /** The task a task run belongs to; null for ticket runs. */
+  task: TaskRef | null;
+  /** A task run's instructions, as you wrote them; null for ticket runs and task runs without any. */
+  prompt: string | null;
+  /** A task run's reported outcome, once the agent returned one; null for ticket runs. */
+  result: TaskResult | null;
   agent: AgentName;
   mode: 'normal' | 'delta';
   attempt: number;
@@ -309,6 +326,81 @@ export interface TicketTotals {
   lastEndedAt: number | null;
   /** The ticket's branch against the default branch after its last push; null when nothing was pushed. */
   diff: DiffStats | null;
+}
+
+export interface TaskRef {
+  id: number;
+  title: string;
+}
+
+/** One problem the Code reviewer found. */
+export interface Finding {
+  severity: 'severe' | 'moderate' | 'minor';
+  cause: 'design' | 'implementation';
+  title: string;
+  detail: string;
+  /** How the reviewer checked it. */
+  evidence: string;
+  fix: string;
+  /** The specific input or situation and what goes wrong. Severe and moderate findings without one count as minor. Older stored findings have none. */
+  consequence?: string;
+  file?: string;
+  line?: number;
+  /** A finding an earlier review this round sent the ticket back for, and it still holds. */
+  repeat?: boolean;
+}
+
+/** What an agent on a task reported when it finished. */
+export interface TaskResult {
+  outcome: 'done' | 'needs_info' | 'failed';
+  /** The agent's report, in Markdown. When the task asked a question, it holds the answer. */
+  summary: string;
+  /** Questions for you (needs_info); answer them when you start the next agent. */
+  questions: string[];
+  tests: string | null;
+  /** The Code reviewer's findings; empty for other agents. */
+  findings: Finding[];
+}
+
+export interface TaskSummary {
+  id: number;
+  /** owner/repo */
+  repo: string;
+  title: string;
+  closed: boolean;
+  /** The branch every agent on the task shares, workshop/task-<id>-<title>. */
+  branch: string;
+  /** Set once Workshop pushed the branch with commits on it. */
+  branchUrl: string | null;
+  createdAt: number;
+  updatedAt: number;
+  /** How many agents have run on the task. */
+  runs: number;
+  /** The newest run, if any. */
+  latest: RunView | null;
+}
+
+export interface TaskView extends Omit<TaskSummary, 'runs'> {
+  /** The description, as you wrote it. */
+  body: string;
+  /** Every run on the task, oldest first. */
+  runs: RunView[];
+  /** The agents you can start on a task. */
+  agents: AgentName[];
+}
+
+export interface TaskRepo {
+  id: number;
+  fullName: string;
+}
+
+export interface TasksView {
+  /** Every repository Workshop can see, enabled ones first. */
+  repos: TaskRepo[];
+  /** The agents you can start on a task. */
+  agents: AgentName[];
+  /** Open tasks first, then by when they last changed, newest first. */
+  tasks: TaskSummary[];
 }
 
 export type PauseReason = 'limit' | 'threshold' | 'manual' | 'connection';
@@ -403,12 +495,26 @@ export interface BurndownWeek {
   marginAfter: number;
 }
 
+export interface HostSchedule {
+  /** 0 = Sunday. */
+  days: number[];
+  /** 'HH:MM'. Same start and end means all day; start after end spans midnight. */
+  start: string;
+  end: string;
+  /** null means the instance's time zone. */
+  timezone: string | null;
+}
+
 export interface HostView {
   id: number;
   name: string;
   status: ConnectionStatus;
   /** False when switched off for new agents; running agents carry on. */
   available: boolean;
+  /** When new agents may start on this host; null means any time. */
+  schedule: HostSchedule | null;
+  /** Whether the schedule lets new agents start now; true with no schedule. Separate from `available`. */
+  inSchedule: boolean;
   slots: number;
   busy: number;
   /** Slots by agent size, when the host keeps separate ones for small or large agents; null when every agent shares one pool. `borrowed` counts slots in that pool held by smaller agents that borrowed them. */

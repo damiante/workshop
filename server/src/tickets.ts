@@ -1,4 +1,4 @@
-import type { DependencyGraph, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
+import type { DependencyGraph, RepoAuthors, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
 import { getConnection, ticketsOf, vcsOf } from './providers/index.ts';
@@ -26,6 +26,8 @@ export interface RepoRow {
   raise_tickets: number;
   push_to_default: number;
   rework_on: ReworkOn;
+  authors: RepoAuthors;
+  selected_authors: string;
   merge_warning: string | null;
 }
 
@@ -297,6 +299,8 @@ export function repoView(r: RepoRow): RepoView {
     raiseTickets: Boolean(r.raise_tickets),
     pushToDefault: Boolean(r.push_to_default),
     reworkOn: r.rework_on,
+    authors: r.authors,
+    selectedAuthors: JSON.parse(r.selected_authors) as string[],
   };
 }
 
@@ -312,17 +316,19 @@ export function sourceFor(repo: RepoRow) {
   return ticketsOf(conn);
 }
 
-/** Whether Workshop works on tickets by `login`: the authors you allow, plus Workshop's own GitHub App, which opens tickets like Set up agent image. */
-export function isAllowedAuthor(login: string) {
+/** Whether Workshop works on tickets by `login` in `repo`: the authors you allow, anyone when the repository says so, the people it selects, and Workshop's own GitHub App, which opens tickets like Set up agent image. */
+export function isAllowedAuthor(login: string, repo: Pick<RepoRow, 'authors' | 'selected_authors'>) {
   const l = login.toLowerCase();
   if (getSettings().authors.some((a) => a.toLowerCase() === l)) return true;
+  if (repo.authors === 'any') return true;
+  if (repo.authors === 'selected' && (JSON.parse(repo.selected_authors) as string[]).some((a) => a.toLowerCase() === l)) return true;
   const apps = all<{ config: string }>("SELECT config FROM connections WHERE kind = 'vcs' AND provider = 'github'");
   return apps.some((c) => `${(JSON.parse(c.config) as { slug?: string }).slug}[bot]`.toLowerCase() === l);
 }
 
 /** Like `isAllowedAuthor`, for a stored ticket: a pull request from someone else is allowed by who approved it, not who wrote it. */
-export function isAllowedTicket(t: TicketRow) {
-  return t.kind === 'pr' ? t.approved_sha !== null && isAllowedAuthor(t.approved_by ?? '') : isAllowedAuthor(t.author);
+export function isAllowedTicket(t: TicketRow, repo: Pick<RepoRow, 'authors' | 'selected_authors'>) {
+  return t.kind === 'pr' ? t.approved_sha !== null && isAllowedAuthor(t.approved_by ?? '', repo) : isAllowedAuthor(t.author, repo);
 }
 
 export function activeRunId(ticketId: number) {
@@ -331,7 +337,7 @@ export function activeRunId(ticketId: number) {
 
 /** Every ticket's active run id in one query, for code that would otherwise call `activeRunId` per ticket. */
 export function activeRunIds(): Map<number, string> {
-  const rows = all<{ ticket_id: number; id: string }>("SELECT ticket_id, id FROM runs WHERE status IN ('starting', 'running', 'publishing', 'paused')");
+  const rows = all<{ ticket_id: number; id: string }>("SELECT ticket_id, id FROM runs WHERE ticket_id IS NOT NULL AND status IN ('starting', 'running', 'publishing', 'paused')");
   return new Map(rows.map((r) => [r.ticket_id, r.id]));
 }
 

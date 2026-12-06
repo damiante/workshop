@@ -351,3 +351,23 @@ describe('GitHub outside pull requests', () => {
     expect(await gh([review('COMMENTED')], 'token').app.approvedBy(repo, 1, 'aaa', ['me'])).toBeNull();
   });
 });
+
+describe('GitHub contributors and users', () => {
+  function gh(request: (route: string) => Promise<unknown>) {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(request) });
+    return app;
+  }
+
+  it('lists people, not bots, and nothing for an empty repository', async () => {
+    const data = [{ login: 'alice', type: 'User' }, { login: 'dependabot[bot]', type: 'Bot' }];
+    await expect(gh(async () => ({ data })).contributors(repo)).resolves.toEqual(['alice']);
+    await expect(gh(async () => ({ data: '' })).contributors(repo)).resolves.toEqual([]);
+  });
+
+  it("finds a user by GitHub's spelling, null on 404, and rethrows other errors", async () => {
+    await expect(gh(async () => ({ data: { login: 'Octocat' } })).findUser(repo, 'octocat')).resolves.toBe('Octocat');
+    await expect(gh(async () => Promise.reject(Object.assign(new Error('Not Found'), { status: 404 }))).findUser(repo, 'ghost')).resolves.toBeNull();
+    await expect(gh(async () => Promise.reject(Object.assign(new Error('down'), { status: 500 }))).findUser(repo, 'x')).rejects.toThrow('down');
+  });
+});
