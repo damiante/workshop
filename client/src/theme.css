@@ -15,6 +15,12 @@
   --error: #a0503f;
   /* Status colours above are for dots; text needs more contrast against the surfaces. */
   --error-text: #d9917f;
+  /* Chart series, in order; see the Usage page. */
+  --series-1: #c99a6b;
+  --series-2: #7d6a58;
+  --series-3: #b0a89c;
+  --series-4: #8c5a36;
+  --series-other: #ddd3c4;
   --font: 'IBM Plex Sans', system-ui, sans-serif;
   --mono: 'IBM Plex Mono', ui-monospace, monospace;
   --radius: 4px;
@@ -33,6 +39,11 @@
     --accent: #7e5232;
     --on-accent: #f6f4f1;
     --error-text: #9a4535;
+    --series-1: #8a5a30;
+    --series-2: #9c948a;
+    --series-3: #4f3a28;
+    --series-4: #b08a63;
+    --series-other: #cdc7be;
     color-scheme: light;
   }
 }
@@ -47,6 +58,11 @@
   --accent: #7e5232;
   --on-accent: #f6f4f1;
   --error-text: #9a4535;
+  --series-1: #8a5a30;
+  --series-2: #9c948a;
+  --series-3: #4f3a28;
+  --series-4: #b08a63;
+  --series-other: #cdc7be;
   color-scheme: light;
 }
 
@@ -363,6 +379,19 @@ thead th {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
+/* A sortable column's heading: a button that looks like the other headings. */
+.spend-table button.sort {
+  font-weight: inherit;
+  font-size: inherit;
+  border: 0;
+  background: none;
+  padding: 0;
+  color: inherit;
+  white-space: nowrap;
+}
+.spend-table button.sort:hover {
+  text-decoration: underline;
+}
 /* Too narrow for shared widths: let each table fit its own content. */
 @media (max-width: 760px) {
   .spend-table {
@@ -496,6 +525,18 @@ input[type='checkbox'] {
 .error-text {
   color: var(--error-text);
 }
+.diff {
+  white-space: pre-wrap;
+  margin: 6px 0 0;
+}
+.diff .added {
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--text);
+}
+.diff .removed {
+  background: color-mix(in srgb, var(--error) 18%, transparent);
+  color: var(--text);
+}
 
 /* Status indicator: a dot that always sits next to words */
 
@@ -585,6 +626,48 @@ input[type='checkbox'] {
   bottom: -4px;
   width: 2px;
   background: var(--text);
+}
+.meter-mark.burndown {
+  width: 0;
+  background: none;
+  border-left: 2px dotted var(--text);
+}
+
+/* Sync now and Refresh: what the sync is doing, next to the button */
+.sync-control {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: 100%;
+}
+.sync-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.sync-row .meter {
+  min-width: 14rem;
+  grid-template-columns: auto 100px;
+}
+.sync-row .meter > span:last-child:empty {
+  display: none;
+}
+.sync-control .notice {
+  margin: 0;
+}
+@media (max-width: 760px) {
+  .sync-control,
+  .sync-row {
+    align-items: flex-start;
+    justify-content: flex-start;
+  }
+  .sync-row .meter {
+    min-width: 0;
+    grid-template-columns: 1fr 80px;
+  }
 }
 
 /* Run progress: label, bar and figures in aligned columns */
@@ -990,5 +1073,256 @@ a.turn-no:hover {
 @media (max-width: 760px) {
   .repo-settings {
     align-items: flex-start;
+  }
+}
+
+/* Dependencies page graph: scrolls sideways inside its panel, never the page. */
+
+.graph-wrap {
+  overflow-x: auto;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+}
+.graph-wrap svg {
+  display: block;
+}
+.graph-box {
+  fill: var(--raised);
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.graph-node:hover .graph-box {
+  stroke: var(--muted);
+}
+.graph-node:focus {
+  outline: none;
+}
+.graph-node:focus-visible .graph-box {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+/* Closed tickets recede, but their text stays --muted, which meets AA on the panel. */
+.graph-node.closed .graph-box {
+  fill: var(--surface);
+  stroke-dasharray: 4 3;
+}
+.graph-node.closed .graph-title,
+.graph-node.closed .graph-ref {
+  fill: var(--muted);
+}
+.graph-ref {
+  font-family: var(--mono);
+  font-size: 12px;
+  fill: var(--muted);
+}
+.graph-title {
+  font-size: 13px;
+  font-weight: 600;
+  fill: var(--text);
+}
+.graph-status {
+  font-size: 12px;
+  fill: var(--muted);
+}
+.graph-dot {
+  fill: var(--muted);
+}
+.graph-dot.ok {
+  fill: var(--ok);
+}
+.graph-dot.attention {
+  fill: var(--attention);
+}
+.graph-dot.error {
+  fill: var(--error);
+}
+.graph-dot.running {
+  fill: var(--ok);
+  animation: pulse 2.4s ease-in-out infinite;
+}
+.graph-edge {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+}
+.graph-edge.done {
+  stroke: var(--line);
+}
+/* A link that closes a loop runs backwards, so it's dashed to set it apart. */
+.graph-edge.cycle {
+  stroke-dasharray: 5 4;
+}
+.graph-arrow {
+  fill: var(--muted);
+}
+.graph-arrow.done {
+  fill: var(--line);
+}
+
+/* Usage page charts */
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.filters .field {
+  min-width: 150px;
+}
+/* Sub-headings sit closer to what follows than to the section before. */
+.projections-section h3:not(:first-child) {
+  margin-top: 8px;
+}
+.projections-section h3 + * {
+  margin-top: -8px;
+}
+/* A table cell's second figure, e.g. tokens under a cost. */
+.cell-sub {
+  display: block;
+}
+.projections {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chart {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+.chart svg {
+  display: block;
+  touch-action: pan-y;
+}
+.chart-axis {
+  font-size: 12px;
+  fill: var(--muted);
+}
+/* A halo in the panel colour keeps labels readable over the lines. */
+.chart-label {
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+.chart-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.chart-mark {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+.chart-line {
+  fill: none;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.chart-cross {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+.chart-dot {
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+.chart-tip {
+  position: absolute;
+  top: 0;
+  z-index: 1;
+  min-width: 160px;
+  max-width: 260px;
+  padding: 8px 10px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+.legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  flex: none;
+}
+.bars {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(60px, 1fr) max-content;
+  gap: 6px 12px;
+  align-items: center;
+}
+.bars li {
+  display: contents;
+}
+.bar-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}
+.bar-track {
+  height: 12px;
+}
+.bar-fill {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  background: var(--series-1);
+}
+.bar-value {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.project-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  gap: 16px 24px;
+}
+.project-charts h3 {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* On a phone the name sits above its bar, so long repository names don't squeeze the bar. */
+@media (max-width: 760px) {
+  .bars {
+    grid-template-columns: minmax(60px, 1fr) max-content;
+    gap: 2px 12px;
+  }
+  .bar-name {
+    grid-column: 1 / -1;
+    max-width: none;
+    margin-top: 4px;
   }
 }

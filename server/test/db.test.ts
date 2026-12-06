@@ -30,23 +30,37 @@ describe('the tasks migration', () => {
     db.prepare(
       `INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, log_since, resumes, exit_code, result, summary, error,
          input_tokens, output_tokens, cost_usd, resets_at, started_at, ended_at, image, pause_reason, pause_requested_at, switched_from, max_turns, timeout_min, step_started_at,
-         publish_state, publish_retries, publish_retry_at, publish_failing_since)
+         publish_state, publish_retries, publish_retry_at, publish_failing_since, size, slot)
        VALUES ('old', 9, 'implement', 'delta', 2, NULL, 2, 'm', 'api', 'succeeded', 'publish', 'c1', 'v1', 'ls', 1, 0, '{}', 'sum', 'err',
-         10, 20, 0.5, 7, 100, 200, 'img', 'limit', 8, 2, 300, 60, 150, '{"done":[]}', 3, 400, 350)`,
+         10, 20, 0.5, 7, 100, 200, 'img', 'limit', 8, 2, 300, 60, 150, '{"done":[]}', 3, 400, 350, 'large', 'large')`,
     ).run();
     db.exec("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES ('active', 9, 'design', 1, 'm', 'subscription', 'running', 1)");
+    db.exec("INSERT INTO run_stats (run_id, turns, files, additions, deletions) VALUES ('old', 12, 3, 40, 5), ('active', 1, NULL, NULL, NULL)");
     const old = db.prepare("SELECT * FROM runs WHERE id = 'old'").get();
     apply(db);
     expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0 });
     expect(db.prepare("SELECT repo_id FROM runs WHERE id = 'active'").get()).toEqual({ repo_id: 5 });
+    // Dropping the old runs table cascades into run_stats; the migration puts the rows back.
+    expect(db.prepare('SELECT run_id, turns, files FROM run_stats ORDER BY run_id').all()).toEqual([
+      { run_id: 'active', turns: 1, files: null },
+      { run_id: 'old', turns: 12, files: 3 },
+    ]);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'run_stats_keep'").get()).toBeUndefined();
     expect(db.prepare("SELECT model, model_connection_id, effort, billing, max_turns, timeout_min FROM agent_classes WHERE name = 'task'").get()).toEqual({
       model: 'claude-sonnet-5-5',
-      model_connection_id: 2,
+      model_connection_id: null,
       effort: 'high',
       billing: 'api',
       max_turns: 200,
       timeout_min: 120,
     });
+  });
+
+  it('keeps the ticket index and adds one for the task page', () => {
+    const db = before();
+    apply(db);
+    const indexes = (db.prepare('PRAGMA index_list(runs)').all() as { name: string }[]).map((i) => i.name);
+    expect(indexes).toEqual(expect.arrayContaining(['runs_ticket', 'runs_task', 'runs_one_active_per_ticket', 'runs_one_active_per_task']));
   });
 
   it('allows one active run per ticket and per task, and needs exactly one of them', () => {
@@ -74,12 +88,14 @@ describe('the tasks migration', () => {
     expect(db.prepare('SELECT COUNT(*) AS n FROM runs').get()).toEqual({ n: 0 });
   });
 
-  it('drops a run whose ticket row is gone instead of failing', () => {
+  it('drops a run whose ticket row is gone, with its stats, instead of failing', () => {
     const db = before();
     db.exec('PRAGMA foreign_keys = OFF');
     db.exec("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES ('orphan', 999, 'design', 1, 'm', 'subscription', 'failed', 1)");
+    db.exec("INSERT INTO run_stats (run_id, turns) VALUES ('orphan', 4)");
     db.exec('PRAGMA foreign_keys = ON');
     apply(db);
     expect(db.prepare('SELECT COUNT(*) AS n FROM runs').get()).toEqual({ n: 0 });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM run_stats').get()).toEqual({ n: 0 });
   });
 });

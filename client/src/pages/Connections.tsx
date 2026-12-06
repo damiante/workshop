@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
-import type { ConnectionKind, ConnectionView, FieldDef, Installation, ProviderInfo, RepoView, TestResult } from '../../../server/src/api-types.ts';
+import type { ConnectionKind, ConnectionView, FieldDef, Installation, ProviderInfo, RepoView, ReworkOn, TestResult } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
 import { repoChanges, type RepoDraft } from '../repo-settings.ts';
@@ -172,7 +172,7 @@ function Installations({ connection }: { connection: ConnectionView }) {
   );
 }
 
-function ConnectionItem(props: { c: ConnectionView; provider: ProviderInfo; onEdit: () => void; extra?: ReactNode; rank?: number; onMove?: (by: -1 | 1) => Promise<unknown>; last?: boolean }) {
+export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInfo; onEdit: () => void; extra?: ReactNode; rank?: number; onMove?: (by: -1 | 1) => Promise<unknown>; last?: boolean }) {
   const { c, provider, onEdit, extra, rank, onMove, last } = props;
   const [test, setTest] = useState<TestResult | null>(null);
   const [busy, setBusy] = useState(false);
@@ -217,6 +217,7 @@ function ConnectionItem(props: { c: ConnectionView; provider: ProviderInfo; onEd
         </strong>
         <Status tone={c.status === 'ok' ? 'ok' : c.status === 'error' ? 'error' : 'idle'}>{c.status === 'ok' ? 'Working' : c.status === 'error' ? 'Not working' : 'Not checked yet'}</Status>
       </div>
+      {isHost && <span className="small muted">Host ID <code>{c.id}</code></span>}
       {isHost && !available && <span className="small muted">Switched off: no new agents start here. Running agents carry on.</span>}
       {c.kind === 'model' && c.paused && (
         <span className="small muted">Paused: subscription agents use your other subscriptions, and running ones move over after their current step. API-billed agents still use its API key. Its settings are kept.</span>
@@ -278,7 +279,10 @@ function GitHubSetup({ onExisting }: { onExisting: () => void }) {
   };
   return (
     <div className="panel-body stack">
-      <p>Pull requests and comments come from Workshop's own bot, so you can review its work on GitHub and get notified when it asks a question.</p>
+      <p>
+        Pull requests and comments come from Workshop's own bot, so you can review its work on GitHub and get notified when it asks a question. With a personal access token they come from you
+        instead, and you merge its pull requests yourself.
+      </p>
       <ol className="small" style={{ margin: 0, paddingLeft: 20 }}>
         <li>Create the App: GitHub shows a pre-filled page. Click Create GitHub App.</li>
         <li>Install it on your account and any organisations, choosing which repositories it can see.</li>
@@ -290,7 +294,7 @@ function GitHubSetup({ onExisting }: { onExisting: () => void }) {
           Create the GitHub App
         </button>
         <button className="link" onClick={onExisting}>
-          Use an existing App instead
+          Use an existing App or a personal access token instead
         </button>
       </div>
     </div>
@@ -303,7 +307,7 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
     setEnabling(enabled);
     onChange(repo.id, { enabled }).finally(() => setEnabling(null));
   };
-  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview });
+  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, raiseTickets: repo.raiseTickets, pushToDefault: repo.pushToDefault, reworkOn: repo.reworkOn });
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
   const changes = repoChanges(repo, draft);
@@ -327,7 +331,8 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
         <span>{repo.fullName}</span>
         {repo.private && <span className="tag">Private</span>}
         {repo.priority !== 0 && <span className="tag">Priority {repo.priority}</span>}
-        {repo.mergeWithoutReview && <span className="tag">Merges without review</span>}
+        {repo.mergeWithoutReview && !repo.pushToDefault && <span className="tag">Merges without review</span>}
+        {repo.pushToDefault && <span className="tag">Pushes to {repo.defaultBranch}</span>}
         {enabling !== null && <span className="spinner" role="status" aria-label={enabling ? 'Turning on' : 'Turning off'} />}
       </label>
       {repo.enabled && enabling === null && (
@@ -348,6 +353,16 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
                 <option value="nominated">Only nominated tickets</option>
               </select>
             </label>
+            <label className="row small" title="The lowest code review severity that sends a ticket back to design or implementation. Workshop sends it back at most 3 times per review round.">
+              <span className="muted" style={{ whiteSpace: 'nowrap' }}>
+                Send back for rework on
+              </span>
+              <select style={{ width: 'auto' }} value={draft.reworkOn} onChange={(e) => setDraft({ ...draft, reworkOn: e.target.value as ReworkOn })}>
+                <option value="severe">Severe findings only</option>
+                <option value="moderate">Moderate and severe findings</option>
+                <option value="minor">All findings</option>
+              </select>
+            </label>
             <label className="row small">
               <span className="muted">Priority</span>
               <input type="number" step={1} min={-100} max={100} style={{ width: 80 }} value={draft.priority} onChange={(e) => setDraft({ ...draft, priority: e.target.value })} />
@@ -355,6 +370,14 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
             <label className="row small">
               <input type="checkbox" checked={draft.mergeWithoutReview} onChange={(e) => setDraft({ ...draft, mergeWithoutReview: e.target.checked })} />
               <span className="muted">Merge without review</span>
+            </label>
+            <label className="row small" title="When an agent comes across a problem outside its ticket, or work its ticket needs first, Workshop opens a ticket for it.">
+              <input type="checkbox" checked={draft.raiseTickets} onChange={(e) => setDraft({ ...draft, raiseTickets: e.target.checked })} />
+              <span className="muted">Agents open tickets for what they notice</span>
+            </label>
+            <label className="row small" title="Reviewed work goes on the default branch as one commit. No pull request is opened and nothing waits for you.">
+              <input type="checkbox" checked={draft.pushToDefault} onChange={(e) => setDraft({ ...draft, pushToDefault: e.target.checked })} />
+              <span className="muted">Push to {repo.defaultBranch}, no pull request</span>
             </label>
             <label className="row small">
               <span className="muted">Image</span>
@@ -426,7 +449,7 @@ function Repos() {
       }
     >
       <div className="panel-body stack">
-        <p className="small muted">Workshop only works on repositories you turn on. Turning one on creates its workshop/ labels on GitHub. A new repository only works on tickets you nominate with the workshop/nominated label. Switch it to all open tickets when you're ready. Repositories with a higher priority go first: a lower one waits until every open ticket in the higher ones has been classified. For a repository set to nominated tickets, add the workshop/nominated label to the tickets you want worked on. Set up agent image opens a ticket asking an agent to add .workshop/Dockerfile if the repository needs more tools than the standard image has. Once you merge it, Workshop builds that image and later runs use it. Merge without review merges each pull request as soon as GitHub allows it, without waiting for your approval. Make CI a required status check first.</p>
+        <p className="small muted">Workshop only works on repositories you turn on. Turning one on creates its workshop/ labels on GitHub. A new repository only works on tickets you nominate with the workshop/nominated label. Switch it to all open tickets when you're ready. Repositories with a higher priority go first. A lower one still gets any free agent slot the higher ones have nothing ready for. For a repository set to nominated tickets, add the workshop/nominated label to the tickets you want worked on. Set up agent image opens a ticket asking an agent to add .workshop/Dockerfile if the repository needs more tools than the standard image has. Once you merge it, Workshop builds that image and later runs use it. Merge without review merges each pull request as soon as GitHub allows it, without waiting for your approval. Make CI a required status check first.</p>
         <input type="search" placeholder="Search repositories" aria-label="Search repositories" value={query} onChange={(e) => setQuery(e.target.value)} />
         <ErrorNote error={actionError ?? error} />
       </div>
@@ -496,7 +519,7 @@ export function Connections() {
                     {...(section.kind === 'model' && items.length > 1 ? { rank: i, last: i === items.length - 1, onMove: (by: -1 | 1) => move(items, i, by) } : {})}
                     provider={providerFor(c.provider)}
                     onEdit={() => setEditing({ provider: providerFor(c.provider), connection: c })}
-                    extra={c.provider === 'github' ? <Installations connection={c} /> : undefined}
+                    extra={c.provider === 'github' && c.config.auth !== 'token' ? <Installations connection={c} /> : undefined}
                   />
                 ))}
               </ul>

@@ -1,21 +1,22 @@
+import { ticketTotals } from '../ticket-totals.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
-import { agentViews, updateAgent } from '../agents.ts';
-import { allowanceOf, allowanceViews, apiSpendSince } from '../allowance.ts';
-import type { AgentClassView, AgentName, AlertView, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, TicketStatePatch, Usage } from '../api-types.ts';
+import { acceptDefault, agentViews, updateAgent } from '../agents.ts';
+import { allowanceOf, allowanceViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
+import type { AgentClassView, AgentName, AlertView, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
-import { getConnection, listConnections, modelsOf, setLimits } from '../providers/index.ts';
+import { getConnection, hasSubscription, listConnections, modelsOf, setBurndown, setLimits } from '../providers/index.ts';
 import { ACTIVE_STATUSES, getRun, logBus, readLog, runView, runViews, ticketRunViews } from '../runs.ts';
-import { pushRefusal, withinHours } from '../scheduler/gates.ts';
-import { hostViews, kick, launchNow, MAX_TASK_PROMPT, newTask, queueView, refreshNow, resumeNow, startOfDay, startTaskRun, syncSoon, TASK_AGENT_ERROR } from '../scheduler/loop.ts';
+import { pushRefusal, startOfDay, withinHours } from '../scheduler/gates.ts';
+import { hostViews, kick, launchNow, MAX_TASK_PROMPT, newTask, queueView, refreshNow, resumeNow, startTaskRun, syncProgress, syncSoon, TASK_AGENT_ERROR } from '../scheduler/loop.ts';
 import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
-import { lifetimeSpend } from '../spend.ts';
+import { lifetimeSpend, USAGE_RANGES, usageHistory } from '../spend.ts';
 import { getTask, setTaskClosed, taskTitle, taskView, taskViews } from '../tasks.ts';
-import { activeRunId, editLabels, getRepo, getTicket, isAllowedAuthor, labelsOf, listTicketViews, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
+import { activeRunId, dependencyGraphs, editLabels, getRepo, getTicket, isAllowedAuthor, labelsOf, listTicketViews, needsYouViews, setBypassLimits, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
 import { CONTENT_TYPES, extType, validName } from '../workflow/media.ts';
 import { AGENT_NAMES, TASK_AGENTS } from '../workflow/prompts.ts';
@@ -23,6 +24,8 @@ import { OPENAPI } from './openapi.ts';
 import { check, HttpError, int, num } from './util.ts';
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** How much of the queue the overview returns: what the Dashboard shows. */
+const OVERVIEW_QUEUE_LIMIT = 8;
 
 function alertViews(where: string, limit: number): AlertView[] {
   return all<{ id: number; level: AlertView['level']; kind: string; message: string; ref: string | null; created_at: number; ack_at: number | null }>(
@@ -52,24 +55,43 @@ export const apiRouter = Router();
 
 apiRouter.get('/overview', (_req, res) => {
   const s = getSettings();
-  const tickets = listTicketViews();
-  const waiting = tickets.filter((t) => t.attention);
+  const waiting = needsYouViews();
+  const queue = queueView();
   const overview: Overview = {
     mode: s.mode,
     withinHours: withinHours(s, new Date()),
     allowance: allowanceViews(),
-    running: runViews("runs.status IN ('starting', 'running', 'publishing', 'paused')"),
+    running: runViews("runs.status IN ('starting', 'running', 'publishing', 'paused') AND runs.publish_retry_at IS NULL"),
+    publishWaiting: runViews("runs.status = 'publishing' AND runs.publish_retry_at IS NOT NULL"),
     needsYou: waiting.filter((t) => !t.dismissed),
     dismissed: waiting.filter((t) => t.dismissed),
-    queue: queueView(),
+    queue: queue.slice(0, OVERVIEW_QUEUE_LIMIT),
+    queueTotal: queue.length,
     hosts: hostViews(),
     alerts: alertViews('ack_at IS NULL', 20),
   };
   res.json(overview);
 });
 
+apiRouter.get('/status', (_req, res) => {
+  const s = getSettings();
+  const status: StatusSummary = {
+    mode: s.mode,
+    withinHours: withinHours(s, new Date()),
+    allowance: allowanceViews(),
+    openAlerts: one<{ n: number }>('SELECT COUNT(*) AS n FROM alerts WHERE ack_at IS NULL')!.n,
+  };
+  res.json(status);
+});
+
 apiRouter.get('/usage/lifetime', (_req, res) => {
   res.json(lifetimeSpend(getSettings().timezone));
+});
+
+apiRouter.get('/usage/history', (req, res) => {
+  const range = req.query.range ?? '30d';
+  check(typeof range === 'string' && USAGE_RANGES.includes(range as UsageRange), 'Range must be 24h, 7d, 30d, 90d or all.');
+  res.json(usageHistory(range as UsageRange, getSettings().timezone));
 });
 
 apiRouter.get('/usage', (_req, res) => {
@@ -86,12 +108,15 @@ apiRouter.get('/usage', (_req, res) => {
 /** A Claude subscription's own usage limits. */
 apiRouter.put('/usage/limits/:connectionId', (req, res) => {
   const c = getConnection(Number(req.params.connectionId));
-  check(c && c.kind === 'model' && c.secret.oauthToken, "That isn't a Claude subscription connection.", 404);
+  check(hasSubscription(c), "That isn't a Claude subscription connection.", 404);
   const b = req.body ?? {};
   const limits = { ...c.limits };
   if (b.fiveHour !== undefined) limits.fiveHour = num(b.fiveHour, '5-hour limit', 0, 100);
   if (b.weekly !== undefined) limits.weekly = num(b.weekly, 'Weekly limit', 0, 100);
+  check(b.burndown === undefined || typeof b.burndown === 'boolean', 'Say whether this subscription should follow the weekly burndown.');
   setLimits(c.id, limits);
+  if (b.burndown !== undefined) setBurndown(c.id, b.burndown);
+  forgetBurndown(c.id);
   // Launches and threshold-paused runs are reconsidered at once.
   kick();
   res.json(allowanceOf(c.id, c.name, limits));
@@ -134,6 +159,11 @@ apiRouter.put('/settings', (req, res) => {
     patch.ticketOrder = b.ticketOrder;
   }
   if (b.retentionDays !== undefined) patch.retentionDays = int(b.retentionDays, 'Retention', 1, 365);
+  if (b.raiseAlertPerHour !== undefined) patch.raiseAlertPerHour = int(b.raiseAlertPerHour, 'Alert limit for opened tickets', 1, 1000);
+  if (b.splitTickets !== undefined) {
+    check(typeof b.splitTickets === 'boolean', 'Say whether to break large tickets down.');
+    patch.splitTickets = b.splitTickets;
+  }
   if (b.authors !== undefined) {
     check(Array.isArray(b.authors) && b.authors.every((a: unknown) => typeof a === 'string'), 'Authors must be a list of GitHub usernames.');
     const authors = [...new Set<string>(b.authors.map((a: string) => a.trim().replace(/^@/, '')).filter(Boolean))];
@@ -142,6 +172,7 @@ apiRouter.put('/settings', (req, res) => {
   }
   const before = getSettings();
   const next = saveSettings(patch);
+  forgetBurndown(); // operating hours shape the burndown
   // Newly allowed authors may have open tickets that earlier syncs skipped.
   if (patch.authors && patch.authors.join() !== before.authors.join()) run('UPDATE repos SET synced_at = NULL');
   publish('settings');
@@ -162,10 +193,6 @@ apiRouter.put('/agents/:name', (req, res) => {
     check(b.model === null || (typeof b.model === 'string' && /^[\w.\-:]+$/.test(b.model)), 'Choose a model.');
     patch.model = b.model;
   }
-  if ('modelConnectionId' in b) {
-    check(b.modelConnectionId === null || getConnection(Number(b.modelConnectionId))?.kind === 'model', 'Choose a Claude connection.');
-    patch.modelConnectionId = b.modelConnectionId === null ? null : Number(b.modelConnectionId);
-  }
   if ('effort' in b) {
     check(b.effort === null || EFFORTS.includes(b.effort), `Effort must be one of ${EFFORTS.join(', ')}.`);
     patch.effort = b.effort;
@@ -185,16 +212,42 @@ apiRouter.put('/agents/:name', (req, res) => {
   res.json(agentViews().find((a) => a.name === name));
 });
 
+apiRouter.post('/agents/:name/accept-default', (req, res) => {
+  const name = req.params.name as AgentName;
+  check(AGENT_NAMES.includes(name), 'Unknown agent.', 404);
+  acceptDefault(name);
+  res.json(agentViews().find((a) => a.name === name));
+});
+
 apiRouter.get('/models', (_req, res) => {
-  const options: ModelOption[] = listConnections('model').flatMap((c) => {
+  // One entry per model, whichever subscriptions offer it: which subscription runs an agent is your order on the
+  // Connections page, not a choice made here. A subscription that pairs models (Codex) adds the model it would use.
+  const conns = listConnections('model');
+  const pairing = conns.map((c) => ({ c, provider: modelsOf(c) })).find((x) => x.provider.model && !x.c.paused)?.provider;
+  const short = (id: string) => (pairing!.models().find((m) => m.id === id)?.label ?? id).replace(/\s*\(.*\)$/, '');
+  const options = new Map<string, ModelOption>();
+  for (const c of conns) {
     const provider = modelsOf(c);
-    return provider.models().map((m) => ({ connectionId: c.id, connectionName: c.name, id: m.id, label: m.label, billing: provider.billing() }));
-  });
-  res.json(options);
+    if (provider.model) continue;
+    for (const m of provider.models()) {
+      const seen = options.get(m.id);
+      if (seen) seen.billing = [...new Set([...seen.billing, ...provider.billing()])];
+      else options.set(m.id, { id: m.id, label: pairing ? `${m.label} / ${short(pairing.model!(m.id))}` : m.label, billing: provider.billing() });
+    }
+  }
+  res.json([...options.values()]);
 });
 
 apiRouter.get('/tickets', (req, res) => {
   res.json(listTicketViews(req.query.closed === '1'));
+});
+
+apiRouter.get('/ticket-totals', (_req, res) => {
+  res.json(ticketTotals());
+});
+
+apiRouter.get('/dependencies', (_req, res) => {
+  res.json(dependencyGraphs());
 });
 
 apiRouter.put('/hosts/:id', (req, res) => {
@@ -330,6 +383,19 @@ apiRouter.put('/tickets/:id/prioritised', (req, res) => {
   res.json(ticketView(t, repo));
 });
 
+apiRouter.put('/tickets/:id/bypass-limits', (req, res) => {
+  const { t, repo } = pushableTicket(req.params.id);
+  const bypassLimits = req.body?.bypassLimits;
+  check(typeof bypassLimits === 'boolean', 'Say whether this ticket should ignore your usage limits.');
+  if (bypassLimits) {
+    check(t.state === 'open', 'This ticket is closed.', 409);
+    check(ticketInScope(t, repo), 'This repository only works on nominated tickets. Nominate this ticket first.', 409);
+  }
+  setBypassLimits(t, bypassLimits);
+  if (bypassLimits) kick(); // launches it, or resumes its run paused at your limits
+  res.json(ticketView(t, repo));
+});
+
 apiRouter.delete('/tickets/:id/push', (req, res) => {
   const { t, repo } = pushableTicket(req.params.id);
   setPush(t, null);
@@ -368,14 +434,18 @@ apiRouter.put('/tickets/:id/state', async (req, res) => {
   res.json(ticketView(t, repo));
 });
 
+apiRouter.get('/sync', (_req, res) => {
+  res.json(syncProgress());
+});
+
 apiRouter.post('/sync', (_req, res) => {
-  syncSoon();
-  res.status(202).json({ ok: true });
+  void syncSoon();
+  res.status(202).json(syncProgress());
 });
 
 apiRouter.post('/refresh', (_req, res) => {
   void refreshNow();
-  res.status(202).json({ ok: true });
+  res.status(202).json(syncProgress());
 });
 
 function ticketParam(idParam: string) {

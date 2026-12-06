@@ -67,6 +67,18 @@ describe('GitHub blockers', () => {
     const list = await app.listChanged(repo, null);
     expect(list.map((t) => t.openBlockers)).toEqual([1, 0]);
   });
+
+  it('maps the total link count, leaving it undefined when the list has none', async () => {
+    const issue = { number: 3, node_id: 'n', title: 't', body: '', state: 'open', user: { login: 'me' }, labels: [], html_url: 'u', updated_at: 'x' };
+    const { app } = gh({ issues: [{ ...issue, issue_dependencies_summary: { blocked_by: 0, total_blocked_by: 2 } }, { ...issue, number: 4 }] });
+    const list = await app.listChanged(repo, null);
+    expect(list.map((t) => t.totalBlockers)).toEqual([2, undefined]);
+  });
+
+  it("keeps a blocker's title", async () => {
+    const { app } = gh({ blockers: [{ ...link(2), title: 'Expose the API' }] });
+    await expect(app.blockers(repo, 3)).resolves.toMatchObject([{ number: 2, title: 'Expose the API' }]);
+  });
 });
 
 describe('GitHub ensureLabels', () => {
@@ -181,5 +193,121 @@ describe('GitHub mergeRules', () => {
     const unread = await gh({ branch, reviews: denied }).mergeRules(main);
     expect(unread.reviewRequired).toBe(false);
     expect(unread.unknown).toEqual([expect.stringContaining("the review settings of main's branch protection")]);
+  });
+});
+
+describe('GitHub with a personal access token', () => {
+  function gh(routes: Record<string, unknown> = {}) {
+    const app = new GitHubApp({ auth: 'token', appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] }, { token: 'ghp_secret' });
+    const request = vi.fn(async (route: string) => ({ data: routes[route] ?? {} }));
+    const paginate = vi.fn(async (route: string) => (routes[route] as unknown[]) ?? []);
+    (app as unknown as { user: object }).user = { request, paginate };
+    return { app, request, paginate };
+  }
+  const pr = { html_url: 'u', merged: false, state: 'open', head: { sha: 'head' }, mergeable_state: 'clean' };
+  const review = (state: string, login = 'me', commit_id = 'head') => ({ state, user: { login }, commit_id, body: 'please fix', id: 1 });
+  const decision = async (reviews: object[], reviewers = ['me']) =>
+    (await gh({ 'GET /repos/{owner}/{repo}/pulls/{pull_number}': pr, 'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews': reviews }).app.pullRequestState(repo, 5, reviewers)).decision;
+
+  it('posts as you and has no installations', async () => {
+    const { app } = gh();
+    expect(app.selfLogin()).toBe('me');
+    await expect(app.installations()).resolves.toEqual([]);
+  });
+
+  it('describes the account the token belongs to', async () => {
+    const { app } = gh({ 'GET /user': { login: 'me', html_url: 'https://github.com/me' } });
+    await expect(app.describe()).resolves.toEqual({ slug: 'me', owner: 'me', htmlUrl: 'https://github.com/me' });
+  });
+
+  it('lists the repositories the token can push to', async () => {
+    const r = (full_name: string, o: object = {}) => ({ full_name, default_branch: 'main', private: false, html_url: `https://github.com/${full_name}`, permissions: { push: true }, archived: false, ...o });
+    const { app } = gh({ 'GET /user/repos': [r('me/app'), r('org/read-only', { permissions: { push: false } }), r('me/old', { archived: true })] });
+    await expect(app.listRepos()).resolves.toEqual([{ fullName: 'me/app', defaultBranch: 'main', private: false, url: 'https://github.com/me/app' }]);
+  });
+
+  it('fetches and pushes with the token, committing as you', async () => {
+    const { app } = gh({ 'GET /user': { login: 'me', id: 42 } });
+    await expect(app.gitAccess(repo, true)).resolves.toEqual({
+      url: 'https://x-access-token:ghp_secret@github.com/me/app.git',
+      cleanUrl: 'https://github.com/me/app.git',
+      name: 'me',
+      email: '42+me@users.noreply.github.com',
+    });
+  });
+
+  it('takes your comment review on the latest commit as requesting changes', async () => {
+    expect(await decision([review('COMMENTED')])).toBe('changes_requested');
+    expect(await decision([review('COMMENTED', 'me', 'older')])).toBeNull();
+    expect(await decision([review('COMMENTED', 'someone-else')], ['me', 'someone-else'])).toBeNull();
+    expect(await decision([review('COMMENTED'), review('APPROVED', 'colleague')], ['me', 'colleague'])).toBe('approved');
+  });
+
+  it('gives agents the comment review as feedback', async () => {
+    const { app } = gh({ 'GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews': [review('COMMENTED')] });
+    await expect(app.reviewFeedback(repo, 5, ['me'])).resolves.toEqual([{ author: 'me', body: 'please fix', images: [] }]);
+  });
+});
+
+describe('GitHub App reviews', () => {
+  it("doesn't take a comment review as requesting changes", async () => {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    const pr = { html_url: 'u', merged: false, state: 'open', head: { sha: 'head' }, mergeable_state: 'clean' };
+    const request = vi.fn(async () => ({ data: pr }));
+    const paginate = vi.fn(async () => [{ state: 'COMMENTED', user: { login: 'me' }, commit_id: 'head' }]);
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request, paginate });
+    expect((await app.pullRequestState(repo, 5, ['me'])).decision).toBeNull();
+  });
+});
+
+describe('GitHub pushToDefault', () => {
+  const main = { fullName: 'me/app', defaultBranch: 'main' } as Parameters<GitHubApp['pushToDefault']>[0];
+  function gh(opts: { behind?: number; refuse?: number }) {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    const request = vi.fn(async (route: string, params: { ref?: string }) => {
+      if (route.startsWith('GET /repos/{owner}/{repo}/git/ref/')) return { data: { object: { sha: params.ref === 'heads/main' ? 'base' : 'head' } } };
+      if (route.includes('/compare/')) return { data: { behind_by: opts.behind ?? 0 } };
+      if (route.startsWith('GET /repos/{owner}/{repo}/git/commits/')) return { data: { tree: { sha: 'tree' } } };
+      if (route.startsWith('POST /repos/{owner}/{repo}/git/commits')) return { data: { sha: 'new', html_url: 'https://github.com/me/app/commit/new' } };
+      if (route.startsWith('PATCH') && opts.refuse) throw Object.assign(new Error('Update is not a fast forward'), { status: opts.refuse });
+      return { data: {} };
+    });
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request });
+    return { app, request };
+  }
+
+  it("commits the branch's files on top of the default branch and moves it there without forcing", async () => {
+    const { app, request } = gh({});
+    await expect(app.pushToDefault(main, 'workshop/1-x', 'app: fix (#1)')).resolves.toEqual({ ok: true, sha: 'new', url: 'https://github.com/me/app/commit/new' });
+    expect(request).toHaveBeenCalledWith('POST /repos/{owner}/{repo}/git/commits', expect.objectContaining({ message: 'app: fix (#1)', tree: 'tree', parents: ['base'] }));
+    expect(request).toHaveBeenCalledWith('PATCH /repos/{owner}/{repo}/git/refs/{ref}', expect.objectContaining({ ref: 'heads/main', sha: 'new', force: false }));
+  });
+
+  it("refuses a branch that lacks commits from the default branch, since its files would undo them", async () => {
+    const { app, request } = gh({ behind: 2 });
+    await expect(app.pushToDefault(main, 'workshop/1-x', 'm')).resolves.toMatchObject({ ok: false });
+    expect(request).not.toHaveBeenCalledWith(expect.stringMatching(/^(POST|PATCH)/), expect.anything());
+  });
+
+  it('reports a refused update instead of throwing', async () => {
+    await expect(gh({ refuse: 422 }).app.pushToDefault(main, 'workshop/1-x', 'm')).resolves.toEqual({ ok: false, message: 'Update is not a fast forward' });
+  });
+});
+
+describe('GitHub createTicket', () => {
+  it("returns what the create reply holds, with one request, so Workshop can store the ticket before the next sync", async () => {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    const data = { number: 41, html_url: 'https://github.com/me/app/issues/41', node_id: 'I_41', user: { login: 'workshop[bot]' }, created_at: '2026-11-28T00:00:00Z', updated_at: '2026-11-28T00:00:01Z' };
+    const request = vi.fn(async () => ({ data }));
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request });
+    await expect(app.createTicket(repo, { title: 'T', body: 'B', labels: ['workshop/raised'] })).resolves.toEqual({
+      number: 41,
+      url: 'https://github.com/me/app/issues/41',
+      nodeId: 'I_41',
+      author: 'workshop[bot]',
+      createdAt: '2026-11-28T00:00:00Z',
+      updatedAt: '2026-11-28T00:00:01Z',
+    });
+    expect(request).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,4 +1,4 @@
-import type { AgentName, RunStatus, RunView, Stage, TaskSummary } from '../../server/src/api-types.ts';
+import type { AgentName, RunStatus, RunView, Stage, TaskSummary, TicketView } from '../../server/src/api-types.ts';
 
 export const AGENT_LABEL: Record<AgentName, string> = {
   classifier: 'Classifier',
@@ -58,6 +58,15 @@ export const RUN_STATUS: Record<RunStatus, { label: string; tone: Tone }> = {
 
 export type Tone = 'ok' | 'attention' | 'error' | 'idle' | 'running';
 
+/** What a ticket's status line says on the Tickets page, or null when it has nothing to flag. */
+export function ticketStatus(t: Pick<TicketView, 'activeRunId' | 'failed' | 'needsInfo' | 'skipped'>): { tone: Tone; text: string } | null {
+  if (t.activeRunId) return { tone: 'running', text: 'Agent working' };
+  if (t.failed) return { tone: 'error', text: 'Stopped after failures' };
+  if (t.needsInfo) return { tone: 'attention', text: 'Waiting for your answer' };
+  if (t.skipped) return { tone: 'idle', text: 'Skipped' };
+  return null;
+}
+
 /** A run's status label, telling a pause you made, or a move off a paused subscription, apart from one for usage. */
 export function runStatus(run: Pick<RunView, 'status' | 'pauseReason'>): { label: string; tone: Tone } {
   if (run.status === 'paused' && run.pauseReason === 'manual') return { label: 'Paused by you', tone: 'attention' };
@@ -80,10 +89,15 @@ export function ago(ms: number | null, now = Date.now()) {
 export const clock = (ms: number) =>
   new Date(ms).toLocaleString([], Math.abs(ms - Date.now()) < 20 * 3600_000 ? { hour: '2-digit', minute: '2-digit' } : { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 
+/** A time that may be weeks away: `clock` within 6 days, otherwise with the date, e.g. "Mon 7 Dec, 14:00". */
+export const when = (ms: number, now = Date.now()) =>
+  Math.abs(ms - now) < 6 * 86400_000 ? clock(ms) : new Date(ms).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+
 export const money = (usd: number | null) => (usd === null ? null : `$${usd.toFixed(2)}`);
 
 export function tokens(n: number | null) {
   if (n === null) return null;
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B tokens`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M tokens`;
   if (n >= 1e3) return `${Math.round(n / 1e3)}k tokens`;
   return `${n} tokens`;

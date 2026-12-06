@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentName, Billing, LogEntry, PauseReason, RunStatus, RunView, TaskResult } from './api-types.ts';
+import type { AgentSize, AgentName, Billing, LogEntry, PauseReason, RunStatus, RunView, TaskResult } from './api-types.ts';
 import { config } from './config.ts';
 import { all, one } from './db.ts';
 
@@ -43,6 +43,10 @@ export interface RunRow {
   started_at: number;
   ended_at: number | null;
   image: string | null;
+  /** The container size it started with, which decides its limits and the slot it holds; null on older rows means standard. */
+  size: AgentSize | null;
+  /** The host pool it holds, which may be a larger one it borrowed; null means its size's own. */
+  slot: AgentSize | null;
   /** The Claude connection this run just moved off, until the moved session reaches its first turn boundary. */
   switched_from: number | null;
   /** The turn limit and time limit (minutes) the latest agent session started with; null on older rows. */
@@ -66,14 +70,15 @@ export const RUNNING_SQL = "status IN ('starting', 'running', 'publishing')";
 export const getRun = (id: string) => one<RunRow>('SELECT * FROM runs WHERE id = ?', id);
 
 export const VIEW_SQL = `
-  SELECT runs.*, (SELECT COUNT(*) FROM media m WHERE m.run_id = runs.id) AS media_count, t.number, t.title, t.url AS ticket_url, k.title AS task_title, r.full_name, c.name AS env_name
+  SELECT runs.*, s.turns, s.files, s.additions, s.deletions, (SELECT COUNT(*) FROM media m WHERE m.run_id = runs.id) AS media_count, t.number, t.title, t.url AS ticket_url, k.title AS task_title, r.full_name, c.name AS env_name
   FROM runs
   LEFT JOIN tickets t ON t.id = runs.ticket_id
   LEFT JOIN tasks k ON k.id = runs.task_id
   JOIN repos r ON r.id = runs.repo_id
-  LEFT JOIN connections c ON c.id = runs.environment_id`;
+  LEFT JOIN connections c ON c.id = runs.environment_id
+  LEFT JOIN run_stats s ON s.run_id = runs.id`;
 
-export type ViewRow = RunRow & {
+export type ViewRow = RunRow & { turns: number | null; files: number | null; additions: number | null; deletions: number | null } & {
   media_count: number;
   number: number | null;
   title: string | null;
@@ -132,6 +137,9 @@ export function toView(r: ViewRow): RunView {
     maxTurns: r.max_turns,
     timeoutMin: r.timeout_min,
     stepStartedAt: r.step_started_at,
+    publishRetryAt: r.publish_retry_at,
+    turns: r.turns,
+    diff: r.files === null ? null : { files: r.files, additions: r.additions ?? 0, deletions: r.deletions ?? 0 },
   };
 }
 

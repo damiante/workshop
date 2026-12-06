@@ -1,9 +1,10 @@
 import { Router, type Response } from 'express';
 import { suggestModels } from '../agents.ts';
-import type { FieldDef, ProviderInfo, TestResult, UsageWindow } from '../api-types.ts';
+import { AGENT_SIZES, type FieldDef, type ProviderInfo, type TestResult, type UsageWindow } from '../api-types.ts';
 import { randomToken } from '../crypto.ts';
 import { all, one, run } from '../db.ts';
 import { publish } from '../events.ts';
+import { limitsFor, slotsBySize, type DockerConfig } from '../providers/docker/index.ts';
 import { appManifest, convertManifest, type GitHubConfig } from '../providers/github/index.ts';
 import {
   createConnection,
@@ -72,6 +73,10 @@ async function describe(c: Connection): Promise<string> {
       const info = await app.describe();
       const cfg = c.config as unknown as GitHubConfig;
       if (info.slug !== cfg.slug || info.htmlUrl !== cfg.htmlUrl) updateConnection(c.id, { config: { slug: info.slug, owner: info.owner, htmlUrl: info.htmlUrl } });
+      if (cfg.auth === 'token') {
+        const repos = await app.listRepos();
+        return `Signed in to GitHub as ${info.slug}. Workshop can push to ${repos.length} ${repos.length === 1 ? 'repository' : 'repositories'}.`;
+      }
       const installs = await app.installations();
       const approved = installs.filter((i) => i.approved).length;
       return `GitHub App "${info.slug}" works. ${approved} of ${installs.length} installation(s) approved.`;
@@ -88,13 +93,18 @@ async function describe(c: Connection): Promise<string> {
       const specs = `${s.cpus} CPUs, ${memGb} GB RAM, ${s.os} (${s.arch})`;
       // json_set leaves updated_at alone, so the cached client (and its pinned SSH host key) stays.
       run("UPDATE connections SET config = json_set(config, '$.specs', ?) WHERE id = ?", specs, c.id);
-      const cfg = c.config as { cpus?: number; memoryGb?: number };
+      const cfg = c.config as Partial<DockerConfig>;
       const fits = Math.max(1, Math.min(Math.floor(s.cpus / (cfg.cpus || 2)), Math.floor(memGb / (cfg.memoryGb || 4))));
-      return `Connected to ${s.name}: ${specs}, Docker ${s.version}. With the per-agent limits set, up to ${fits} agent(s) fit at once.`;
+      const slots = slotsBySize(cfg);
+      // With slots by size, what matters is whether every slot fits in memory at once.
+      const sizes = AGENT_SIZES.filter((size) => slots[size]);
+      const fullGb = sizes.reduce((gb, size) => gb + slots[size]! * (limitsFor(cfg, size).memoryGb ?? 0), 0);
+      const sized = sizes.length > 1 ? ` With every slot in use (${sizes.map((size) => `${slots[size]} ${size}`).join(', ')}), agents may use up to ${fullGb} GB of memory.` : '';
+      return `Connected to ${s.name}: ${specs}, Docker ${s.version}. With the per-agent limits set, up to ${fits} standard agent(s) fit at once.${sized}`;
     }
     case 'anthropic': {
       const parts: string[] = [];
-      if (c.secret.apiKey) parts.push(`API key works (${await modelsOf(c).checkApiKey()} models)`);
+      if (c.secret.apiKey) parts.push(`API key works (${await modelsOf(c).checkApiKey!()} models)`);
       if (c.secret.oauthToken) {
         const usage = await probeAllowance(c.id, true);
         if (!usage) parts.push('A usage check is already running');
@@ -105,6 +115,12 @@ async function describe(c: Connection): Promise<string> {
       return `${parts.join('. ')}.`;
     }
   }
+  if (c.provider === 'openai') {
+    const usage = await probeAllowance(c.id, true);
+    if (!usage) return 'A usage check is already running.';
+    const windows = [usage.fiveHour ? `short window ${pct(usage.fiveHour)}` : '', usage.sevenDay ? `weekly ${pct(usage.sevenDay)}` : ''].filter(Boolean);
+    return `Codex is signed in${windows.length ? `: ${windows.join(', ')}` : ", but the plan doesn't report its usage"}.`;
+  }
   throw new Error(`Unknown provider ${c.provider}`);
 }
 
@@ -112,6 +128,7 @@ async function testConnection(c: Connection): Promise<TestResult> {
   try {
     const message = await describe(c);
     setConnectionStatus(c.id, 'ok');
+    kick(); // a host that's new, back or has more slots can take work, and so can a working subscription
     return { ok: true, message };
   } catch (err) {
     const message = (err as Error).message;
@@ -120,7 +137,7 @@ async function testConnection(c: Connection): Promise<TestResult> {
   }
 }
 
-const reposList = () => all<RepoRow>('SELECT * FROM repos ORDER BY full_name').map(repoView);
+const reposList = () => all<RepoRow>('SELECT * FROM repos ORDER BY enabled DESC, priority DESC, full_name').map(repoView);
 
 /** Redirects from GitHub land in the browser, so failures go back to the Connections page as a message. */
 const backWithError = (res: Response, err: unknown) => res.redirect(`/connections?error=${encodeURIComponent((err as Error).message)}`);
@@ -135,6 +152,13 @@ connectionsRouter.get('/connections', (_req, res) => {
   res.json(listConnections().map(toView));
 });
 
+/** What creating the App does for a GitHub connection added by form: tickets come from its issues, and its owner is the first ticket author. */
+function enrolGitHub(id: number) {
+  if (!listConnections('tickets').some((c) => c.provider === 'github-issues')) createConnection('tickets', 'github-issues', 'GitHub Issues', { appConnectionId: id }, {});
+  const owner = getConnection<GitHubConfig>(id)?.config.owner;
+  if (!getSettings().authors.length && owner) saveSettings({ authors: [owner] });
+}
+
 connectionsRouter.post('/connections', async (req, res) => {
   const { provider, name, values } = req.body ?? {};
   const info = providerInfo(String(provider));
@@ -142,8 +166,9 @@ connectionsRouter.post('/connections', async (req, res) => {
   const { config, secret } = splitValues(info, values ?? {});
   if (info.id === 'github') config.installations = [];
   const id = createConnection(info.kind, info.id, String(name || info.name).trim(), config, secret);
-  if (info.id === 'anthropic') suggestModels(id);
+  if (info.id === 'anthropic') suggestModels();
   const test = await testConnection(getConnection(id)!);
+  if (info.id === 'github') enrolGitHub(id);
   res.json({ connection: toView(getConnection(id)!), test });
 });
 
@@ -320,12 +345,15 @@ async function checkMergeRules(repo: RepoRow): Promise<{ error: string } | { war
 connectionsRouter.put('/repos/:id', async (req, res) => {
   const repo = one<RepoRow>('SELECT * FROM repos WHERE id = ?', Number(req.params.id));
   check(repo, 'Repository not found.', 404);
-  const { enabled, image, priority, selection, mergeWithoutReview } = req.body ?? {};
+  const { enabled, image, priority, selection, mergeWithoutReview, raiseTickets, pushToDefault, reworkOn } = req.body ?? {};
   // Check every field before writing any, so a rejected one doesn't leave the others half saved.
   if (selection !== undefined) check(selection === 'all' || selection === 'nominated', 'Choose "all" or "nominated".');
   if (image !== undefined) check(image === null || image === '' || (typeof image === 'string' && /^[\w.\-/:@]+$/.test(image)), 'The image must be a Docker image reference.');
   const newPriority = priority === undefined ? undefined : int(priority, 'Priority', -100, 100);
   if (mergeWithoutReview !== undefined) check(typeof mergeWithoutReview === 'boolean', 'Say whether to merge without review.');
+  if (raiseTickets !== undefined) check(typeof raiseTickets === 'boolean', 'Say whether agents may open tickets.');
+  if (pushToDefault !== undefined) check(typeof pushToDefault === 'boolean', 'Say whether to push to the default branch.');
+  if (reworkOn !== undefined) check(['severe', 'moderate', 'minor'].includes(reworkOn), 'Choose severe, moderate or minor for "Send back for rework on".');
   let mergeWarning: string | null = null;
   if (mergeWithoutReview === true) {
     const verdict = await checkMergeRules(repo);
@@ -348,6 +376,16 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
   } else if (mergeWithoutReview === false) {
     run('UPDATE repos SET merge_without_review = 0, merge_warning = NULL WHERE id = ?', repo.id);
   }
+  if (raiseTickets !== undefined) {
+    // Repositories turned on before agents could open tickets don't have the label yet.
+    if (raiseTickets && repo.enabled && enabled !== false) await sourceFor(repo).ensureLabels(repoRef(repo), LABEL_DEFS);
+    run('UPDATE repos SET raise_tickets = ? WHERE id = ?', Number(raiseTickets), repo.id);
+  }
+  if (pushToDefault !== undefined) {
+    run('UPDATE repos SET push_to_default = ? WHERE id = ?', Number(pushToDefault), repo.id);
+    if (pushToDefault) syncSoon();
+  }
+  if (reworkOn !== undefined) run('UPDATE repos SET rework_on = ? WHERE id = ?', reworkOn, repo.id);
   if (enabled === true) {
     const ticketConnection = repo.ticket_connection_id ?? listConnections('tickets').find((c) => Number(c.config.appConnectionId) === repo.vcs_connection_id)?.id;
     check(ticketConnection, 'Add a ticket source (GitHub Issues) under Connections first.');

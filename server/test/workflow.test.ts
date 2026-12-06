@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { addNeeds, applyEdits, branchFor, describeStep, labelDiff, imageFor, label, nextStep, parseLabels, stageAfterClassify, stateEdits } from '../src/workflow/labels.ts';
-import { parseResult, schemaFor, taskSchemaFor, type Finding, type Rescue } from '../src/workflow/schemas.ts';
-import { MAX_FINDINGS_SHOWN, planTransition, reviewSection, stageForRework, type PlanContext } from '../src/workflow/transitions.ts';
-import { capabilitiesOf, DEFAULT_PROMPTS, environmentText, MAX_TASK_HISTORY, protocolText, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
+import { addNeeds, agentSize, applyEdits, branchFor, describeStep, labelDiff, imageFor, label, nextStep, parseLabels, stageAfterClassify, stateEdits } from '../src/workflow/labels.ts';
+import { parseResult, schemaFor, taskSchemaFor, type ClassifierResult, type Finding, type Rescue } from '../src/workflow/schemas.ts';
+import { effectiveFindings, followUpBody, MAX_FINDINGS_SHOWN, MAX_REWORKS, planTransition, reviewSection, stageForRework, type PlanContext } from '../src/workflow/transitions.ts';
+import { capabilitiesOf, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
+import { isDuplicate, keywords, similarity } from '../src/workflow/similar.ts';
 import { taskBranch, taskDocPath, taskTitle } from '../src/tasks.ts';
 import { stepPriority } from '../src/scheduler/gates.ts';
 
@@ -167,14 +168,203 @@ describe('parseResult', () => {
     expect(parseResult('design', null)).toMatch(/no structured result/);
     expect(parseResult('classifier', { decision: 'accept', size: 'm', reason: 'x' })).toEqual({ decision: 'accept', size: 'm', reason: 'x' });
   });
+
+  describe('breaking a ticket down', () => {
+    const may = { allowed: true, required: false };
+    const must = { allowed: true, required: true };
+    const parts = [
+      { title: 'Add the event bus', body: 'Build it.' },
+      { title: 'Move the mixer onto it', body: 'Port it.', after: [1] },
+    ];
+    const split = { decision: 'split', reason: 'Two separable pieces.', parts };
+
+    it('makes an L or XL ticket split, unless it has to land as one change', () => {
+      for (const size of ['l', 'xl']) {
+        expect(parseResult('classifier', { decision: 'accept', size, reason: 'x' }, may)).toMatch(/must be broken down/);
+        expect(parseResult('classifier', { decision: 'accept', size, reason: 'x', one_change: '  ' }, may)).toMatch(/must be broken down/);
+        expect(parseResult('classifier', { decision: 'accept', size, reason: 'x', one_change: 'A schema change every caller breaks on.' }, may)).toMatchObject({ size });
+      }
+      expect(parseResult('classifier', { decision: 'accept', size: 'm', reason: 'x' }, may)).toMatchObject({ size: 'm' });
+      expect(parseResult('classifier', split, may)).toMatchObject({ decision: 'split', parts });
+    });
+
+    it('accepts nothing but a split once an agent ran out of turns or time', () => {
+      expect(parseResult('classifier', { decision: 'accept', size: 'm', reason: 'x' }, must)).toMatch(/must be broken down/);
+      expect(parseResult('classifier', { decision: 'accept', size: 'xl', reason: 'x', one_change: 'One change.' }, must)).toMatch(/must be broken down/);
+      expect(parseResult('classifier', split, must)).toMatchObject({ decision: 'split' });
+      expect(parseResult('classifier', { decision: 'needs_info', reason: 'x', questions: ['Which half first?'] }, must)).toMatchObject({ decision: 'needs_info' });
+    });
+
+    it('checks the parts', () => {
+      expect(parseResult('classifier', { ...split, parts: [parts[0]] }, may)).toMatch(/2 to 8/);
+      expect(parseResult('classifier', { ...split, parts: Array(9).fill(parts[0]) }, may)).toMatch(/2 to 8/);
+      expect(parseResult('classifier', { ...split, parts: [parts[0], { title: 'x', body: ' ' }] }, may)).toMatch(/title and a body/);
+      // A part can only wait for one listed before it.
+      expect(parseResult('classifier', { ...split, parts: [{ ...parts[0], after: [2] }, parts[1]] }, may)).toMatch(/earlier parts/);
+      expect(parseResult('classifier', { ...split, parts: [parts[0], { ...parts[1], after: [2] }] }, may)).toMatch(/earlier parts/);
+    });
+
+    it("refuses a split where the ticket can't be split, and then lets a large ticket through", () => {
+      expect(parseResult('classifier', split)).toMatch(/can't be split/);
+      expect(parseResult('classifier', { decision: 'accept', size: 'xl', reason: 'x' })).toMatchObject({ size: 'xl' });
+    });
+
+    it('skips the ticket and opens its parts', () => {
+      const labels = [label.size('xl'), label.tooBig, label.nominated];
+      const plan = planTransition(ctx({ labels }), split as ClassifierResult);
+      expect(plan).toMatchObject({ add: [label.skip, label.split], split: parts });
+      expect(plan.remove).toContain(label.tooBig);
+      expect(plan.createBranch).toBeUndefined();
+      expect(plan.comment).toBe('Workshop broke this ticket into smaller ones: Two separable pieces.');
+    });
+
+    it('says why a large ticket stayed whole', () => {
+      const plan = planTransition(ctx(), { decision: 'accept', size: 'l', reason: 'Cross-cutting.', one_change: 'Every caller breaks until the rename is complete.' });
+      expect(plan.comment).toContain('Kept as one ticket: Every caller breaks until the rename is complete.');
+    });
+
+    it('tells the Classifier the rule in its task, whatever its instructions say', () => {
+      const task = (split?: { allowed: boolean; required: boolean }) => taskPrompt({ mode: 'normal', repo: 'me/app', base: 'main', branch: 'workshop/3-x', docPath: 'd.md', ticket: { number: 3, title: 'X', body: 'Do X', url: 'u', labels: [], size: null }, comments: [], omittedComments: 0, review: [], ui: false, media: [], agent: 'classifier', split }).split('## Your task')[1];
+      expect(task(may)).toContain('A ticket you would size L or XL must be broken down');
+      expect(task(may)).toContain('one_change');
+      expect(task(must)).toContain('ran out of turns or time');
+      expect(task(must)).toContain('Accepting it as one ticket is not an option');
+      expect(task({ allowed: false, required: false })).toContain('Do not return "split"');
+      expect(task()).toContain('Do not return "split"');
+    });
+  });
 });
 
 describe('parseResult blocked', () => {
   it('requires a list of positive ticket numbers', () => {
     expect(parseResult('classifier', { decision: 'blocked', blocked_by: [2], reason: 'x' })).toMatchObject({ decision: 'blocked', blocked_by: [2] });
-    for (const blocked_by of [undefined, [], ['2'], [0], [1.5]]) {
-      expect(parseResult('classifier', { decision: 'blocked', blocked_by, reason: 'x' })).toMatch(/blocked requires blocked_by/);
+    for (const blocked_by of [undefined, []]) {
+      expect(parseResult('classifier', { decision: 'blocked', blocked_by, reason: 'x' })).toBe('blocked requires blocked_by (open ticket numbers) or raise_blockers (new prerequisite tickets).');
     }
+    for (const blocked_by of [['2'], [0], [1.5]]) {
+      expect(parseResult('classifier', { decision: 'blocked', blocked_by, reason: 'x' })).toBe('blocked_by must be a list of ticket numbers.');
+    }
+  });
+
+  it('accepts new prerequisite tickets instead of, or beside, numbers', () => {
+    const raise_blockers = [{ title: 'Save modifiers', body: 'Build it.' }];
+    expect(parseResult('classifier', { decision: 'blocked', raise_blockers, reason: 'x' })).toMatchObject({ raise_blockers });
+    expect(parseResult('classifier', { decision: 'blocked', blocked_by: [], raise_blockers, reason: 'x' })).toMatchObject({ raise_blockers });
+    expect(parseResult('classifier', { decision: 'blocked', blocked_by: [2], raise_blockers, reason: 'x' })).toMatchObject({ blocked_by: [2], raise_blockers });
+    expect(parseResult('classifier', { decision: 'blocked', raise_blockers: [{ title: ' ', body: 'b' }], reason: 'x' })).toBe('raise_blockers must be a list of { title, body }.');
+    expect(parseResult('classifier', { decision: 'blocked', raise_blockers: [], reason: 'x' })).toMatch(/^blocked requires blocked_by/);
+  });
+
+  it('lets only Design and Implementation return blocked, and only with raise_blockers', () => {
+    const raise_blockers = [{ title: 'T', body: 'B' }];
+    for (const agent of ['design', 'implement'] as const) {
+      expect(parseResult(agent, { outcome: 'blocked', summary: 's', raise_blockers })).toMatchObject({ outcome: 'blocked', raise_blockers });
+      expect(parseResult(agent, { outcome: 'blocked', summary: 's' })).toBe('blocked requires blocked_by (open ticket numbers) or raise_blockers (new prerequisite tickets).');
+      expect(parseResult(agent, { outcome: 'blocked', summary: 's', raise_blockers: [{ title: 'T' }] })).toBe('raise_blockers must be a list of { title, body }.');
+      expect(parseResult(agent, { outcome: 'blocked', summary: 's', blocked_by: [4] })).toMatchObject({ outcome: 'blocked', blocked_by: [4] });
+      expect(parseResult(agent, { outcome: 'blocked', summary: 's', blocked_by: [] })).toMatch(/^blocked requires blocked_by/);
+      expect(parseResult(agent, { outcome: 'blocked', summary: 's', blocked_by: ['4'] })).toBe('blocked_by must be a list of ticket numbers.');
+    }
+    for (const agent of ['code-review', 'merge', 'design-review'] as const) {
+      expect(parseResult(agent, { outcome: 'blocked', summary: 's', raise_blockers })).toBe('outcome must be done, needs_info or failed.');
+    }
+    expect(parseResult('design', { outcome: 'nope', summary: 's' })).toBe('outcome must be done, needs_info, failed or blocked.');
+  });
+});
+
+describe('raising blockers', () => {
+  it('adds raise_blockers to the schema only with the flag, and the blocked outcome only for Design and Implementation', () => {
+    expect(schemaFor('classifier')).not.toHaveProperty('properties.raise_blockers');
+    expect(schemaFor('classifier', { blockers: true })).toHaveProperty('properties.raise_blockers.maxItems', 3);
+    expect(schemaFor('classifier', { blockers: true })).toHaveProperty('properties.blocked_by.description', expect.stringContaining('may be empty when raise_blockers is given'));
+    expect(schemaFor('design')).toHaveProperty('properties.outcome.enum', ['done', 'needs_info', 'failed']);
+    expect(schemaFor('design', { blockers: true })).toHaveProperty('properties.outcome.enum', ['done', 'needs_info', 'failed', 'blocked']);
+    expect(schemaFor('implement', { blockers: true, noticed: true })).toHaveProperty('properties.raise_blockers.items.required', ['title', 'body']);
+    expect(schemaFor('implement', { blockers: true, noticed: true })).toHaveProperty('properties.noticed');
+    expect(schemaFor('implement', { blockers: true })).toHaveProperty('properties.blocked_by.items.type', 'integer');
+    expect(schemaFor('implement')).not.toHaveProperty('properties.blocked_by');
+    for (const agent of ['code-review', 'merge', 'design-review'] as const) {
+      expect(schemaFor(agent, { blockers: true })).not.toHaveProperty('properties.raise_blockers');
+      expect(schemaFor(agent, { blockers: true })).toHaveProperty('properties.outcome.enum', ['done', 'needs_info', 'failed']);
+    }
+  });
+
+  it('classify blocked with numbers only keeps the plan and comment as before', () => {
+    const plan = planTransition(ctx(), { decision: 'blocked', blocked_by: [2, 5], reason: 'Needs the API.' });
+    expect(plan).toEqual({
+      add: [],
+      remove: [],
+      addBlockers: [2, 5],
+      comment: "Workshop will wait for #2 and #5 before working on this ticket: Needs the API.\n\nIt carries on once they're closed. If it shouldn't wait, remove the link under Relationships and say so in a comment.",
+    });
+  });
+
+  it('classify blocked with raise_blockers asks for the tickets, with no labels', () => {
+    const raise_blockers = [{ title: 'Save modifiers', body: 'Build it.' }];
+    const plan = planTransition(ctx(), { decision: 'blocked', raise_blockers, reason: 'Needs modifiers.' });
+    expect(plan).toMatchObject({ add: [], remove: [], raiseBlockers: raise_blockers });
+    expect(plan.addBlockers).toBeUndefined();
+    expect(plan.comment).toContain('Workshop will wait for the prerequisite tickets listed below before working on this ticket: Needs modifiers.');
+    const both = planTransition(ctx(), { decision: 'blocked', blocked_by: [2], raise_blockers, reason: 'x' });
+    expect(both).toMatchObject({ addBlockers: [2], raiseBlockers: raise_blockers });
+    expect(both.comment).toContain('wait for #2 and the prerequisite tickets listed below');
+  });
+
+  it.each(['design', 'implement'] as const)('%s blocked publishes the work, keeps the stage and raises the prerequisites', (agent) => {
+    const labels = [label.size('l'), label.stage(agent)];
+    const raise_blockers = [{ title: 'T', body: 'B' }];
+    const plan = planTransition(ctx({ agent, labels }), { outcome: 'blocked', summary: 'Needs T first.', raise_blockers });
+    expect(plan).toMatchObject({ add: [], remove: [], publish: true, raiseBlockers: raise_blockers });
+    expect(plan.failure).toBeUndefined();
+    expect(plan.handOff).toBeUndefined();
+    expect(plan.comment).toContain('Needs T first.');
+  });
+
+  it.each(['design', 'implement'] as const)('%s blocked on an open ticket links it', (agent) => {
+    const plan = planTransition(ctx({ agent, labels: [label.size('l'), label.stage(agent)] }), { outcome: 'blocked', summary: 'Needs #4 first.', blocked_by: [4] });
+    expect(plan).toMatchObject({ publish: true, addBlockers: [4] });
+    expect(plan.raiseBlockers).toBeUndefined();
+    expect(plan.comment).toContain('Workshop will wait for #4 before working on this ticket');
+  });
+
+  it('puts the blocker rule in the protocol and the classifier task only with the flag', () => {
+    const plain = protocolText({ branch: 'b', base: 'main', noticed: true });
+    expect(plain).not.toContain('raise_blockers');
+    expect(plain).toContain("don't let it stop you. List it");
+    const both = protocolText({ branch: 'b', base: 'main', noticed: true, blockers: true });
+    expect(both).toContain('Return "blocked" with that work under "raise_blockers"');
+    expect(both).toContain("don't let it stop you (if it does, see the next rule)");
+    expect(protocolText({ branch: 'b', base: 'main', blockers: true })).toContain('raise_blockers');
+    expect(both).toContain(SEARCH_INDEX);
+    expect(both).toContain('return "blocked" with its number under "blocked_by" instead');
+    expect(plain).not.toContain(INDEX_PATH);
+
+    const task = {
+      agent: 'classifier' as const,
+      mode: 'normal' as const,
+      repo: 'me/app',
+      base: 'main',
+      branch: 'b',
+      docPath: 'd.md',
+      ticket: { number: 3, title: 'X', body: 'Do X', url: 'u', labels: [], size: null },
+      comments: [],
+      omittedComments: 0,
+      review: [],
+      ui: false,
+      media: [],
+    };
+    const openTickets = [{ number: 2, title: 'API', body: '' }];
+    expect(taskPrompt({ ...task, openTickets })).toContain('return "blocked" with their numbers in blocked_by and the reason.');
+    expect(taskPrompt({ ...task, openTickets })).not.toContain('raise_blockers');
+    expect(taskPrompt(task)).not.toContain('blocked');
+    const listed = taskPrompt({ ...task, openTickets, raiseBlockers: true });
+    expect(listed).toContain('put the numbers of the open tickets that cover it in blocked_by, and describe prerequisite work that no open ticket covers under raise_blockers');
+    expect(listed).toContain(`search \`${INDEX_PATH}\``);
+    expect(listed).not.toContain('open tickets are in');
+    expect(taskPrompt({ ...task, openTickets, raiseBlockers: true, indexed: 35 })).toContain(`All 35 open tickets are in \`${INDEX_PATH}\`.`);
+    const none = taskPrompt({ ...task, raiseBlockers: true });
+    expect(none).toContain('prerequisite work outside its scope exists, return "blocked" and describe that work under raise_blockers');
+    expect(none).not.toContain('blocked_by');
   });
 });
 
@@ -291,6 +481,25 @@ describe('media and ui results', () => {
       expect(imageFor(agent, plain, { ...images, repo: 'mine' }, true)).toBe('mine');
     }
     expect(imageFor('classifier', plain, images, true)).toBe('base');
+  });
+
+  it('sizes the container by the agent and the ticket', () => {
+    const plain = parseLabels([label.size('m')]);
+    const xl = parseLabels([label.size('xl')]);
+    const browser = parseLabels([label.size('s'), label.needs('browser')]);
+    expect(agentSize('classifier', xl, true)).toBe('small');
+    for (const agent of ['design', 'design-review', 'implement', 'code-review', 'merge'] as const) expect(agentSize(agent, plain)).toBe('standard');
+    // Whoever drives a browser is large: the same agents that get the browser image.
+    expect(agentSize('implement', browser)).toBe('large');
+    expect(agentSize('code-review', browser)).toBe('large');
+    expect(agentSize('design', browser)).toBe('standard');
+    expect(agentSize('design', plain, true)).toBe('large');
+    expect(agentSize('design-review', plain, true)).toBe('large');
+    // On an XL ticket, the agents that build and run the code are large.
+    expect(agentSize('implement', xl)).toBe('large');
+    expect(agentSize('code-review', xl)).toBe('large');
+    expect(agentSize('design', xl)).toBe('standard');
+    expect(agentSize('merge', xl)).toBe('standard');
   });
 });
 
@@ -446,6 +655,7 @@ describe('code review', () => {
     detail: 'parse() throws on an empty string.',
     evidence: 'Ran npm test: 1 failed.',
     fix: 'Return null for empty input.',
+    consequence: 'Empty input crashes the page.',
     file: 'src/a.ts',
     line: 4,
     ...over,
@@ -482,6 +692,15 @@ describe('code review', () => {
       for (const size of ['xs', 's'] as const) expect(stageForRework(size, [finding({ cause: 'design' })])).toBe('implement');
       expect(stageForRework(null, [finding({ cause: 'design' })])).toBe('implement');
     });
+    it('follows the threshold', () => {
+      const moderate = finding({ severity: 'moderate', cause: 'design' });
+      const minor = finding({ severity: 'minor', cause: 'design' });
+      expect(stageForRework('l', [moderate], 'moderate')).toBe('design');
+      expect(stageForRework('s', [moderate], 'moderate')).toBe('implement');
+      expect(stageForRework('l', [minor], 'moderate')).toBeNull();
+      expect(stageForRework('l', [minor], 'minor')).toBe('design');
+      expect(stageForRework('l', [minor, finding({ severity: 'minor' })], 'minor')).toBe('design');
+    });
   });
 
   it('opens the PR with the findings when nothing is severe', () => {
@@ -508,7 +727,7 @@ describe('code review', () => {
     expect(plan.publish).toBeUndefined();
     expect(plan.openPr).toBeUndefined();
     expect(plan.rework).toEqual({ count: 1, findings: [finding()] });
-    expect(plan.comment).toContain('Code review found 1 severe problem, so Workshop sends this ticket back to implementation (rework 1 of 1):');
+    expect(plan.comment).toContain('Code review found 1 severe problem, so Workshop sends this ticket back to implementation (rework 1 of 3):');
     expect(plan.comment).toContain('Crashes on empty input');
     expect(plan.comment).not.toContain('Nit');
     expect(plan.comment).toMatch(/Next: implementation\.$/);
@@ -518,23 +737,163 @@ describe('code review', () => {
     expect(design.comment).toContain('back to design');
   });
 
-  it('opens the PR flagged when severe findings remain after the rework', () => {
+  it('sends a new severe finding back again after a rework, up to MAX_REWORKS', () => {
+    // Ticket 230: the rework fixed the first finding, and the next review found a different one.
     const rework = { count: 1, findings: [finding()] };
-    const plan = planTransition(reviewCtx('s', { rework }), done([finding()]));
+    const plan = planTransition(reviewCtx('s', { rework }), done([finding({ title: 'Test crashes without data' })]));
+    expect(plan).toMatchObject({ add: [label.stage('implement')], rework: { count: 2, findings: [finding({ title: 'Test crashes without data' })] } });
+    expect(plan.comment).toContain('(rework 2 of 3)');
+    const capped = planTransition(reviewCtx('s', { rework: { ...rework, count: MAX_REWORKS } }), done([finding()]));
+    expect(capped).toMatchObject({ add: [label.stage('pr-review')], openPr: true, flagged: true });
+    // repeat means nothing on a round's first review.
+    expect(planTransition(reviewCtx(), done([finding({ repeat: true })])).add).toEqual([label.stage('implement')]);
+  });
+
+  it('opens the PR flagged when a severe finding the rework was for still holds', () => {
+    const rework = { count: 1, findings: [finding()] };
+    const plan = planTransition(reviewCtx('s', { rework }), done([finding({ title: 'New one' }), finding({ repeat: true })]));
     expect(plan).toMatchObject({ add: [label.stage('pr-review')], openPr: true, rework: null, flagged: true });
-    expect(plan.reviewNotes).toContain('still found severe problems after one rework');
+    expect(plan.reviewNotes).toContain("still found severe problems after Workshop's rework");
     expect(plan.reviewNotes!.indexOf('still found')).toBeLessThan(plan.reviewNotes!.indexOf('Crashes'));
     expect(plan.add).not.toContain(label.needsInfo);
     expect(plan.comment).toBeUndefined();
   });
 
+  it('goes straight to merge, with no pull request, in a repository that pushes to its default branch', () => {
+    const plan = planTransition(reviewCtx('s', { pushToDefault: true }), done([finding({ severity: 'minor' })]));
+    expect(plan.add).toEqual([label.stage('merge')]);
+    expect(plan).toMatchObject({ merge: true, noPr: true, rework: null });
+    expect(plan.openPr).toBeUndefined();
+    expect(plan.comment).toContain('### Code review');
+    expect(plan.comment).toContain('Next: Workshop pushes this to the default branch.');
+  });
+
+  it("waits for you instead of pushing when a rework didn't fix a severe problem", () => {
+    const rework = { count: 1, findings: [finding()] };
+    const plan = planTransition(reviewCtx('s', { rework, pushToDefault: true }), done([finding({ repeat: true })]));
+    expect(plan.add).toEqual([label.stage('merge'), label.needsInfo]);
+    expect(plan.merge).toBeUndefined();
+    expect(plan.comment).toMatch(/^@damiante .*won't push this to the default branch without you/);
+    expect(plan.comment).toContain('Crashes on empty input');
+  });
+
+  it('keeps using a pull request the ticket already has', () => {
+    const plan = planTransition(reviewCtx('s', { pushToDefault: true, hasPr: true }), done([]));
+    expect(plan.add).toEqual([label.stage('pr-review')]);
+    expect(plan.openPr).toBe(true);
+  });
+
   it('holds the PR with needs-info when it would merge without review', () => {
     const rework = { count: 1, findings: [finding()] };
-    const plan = planTransition(reviewCtx('s', { rework, mergeWithoutReview: true }), done([finding()]));
+    const plan = planTransition(reviewCtx('s', { rework, mergeWithoutReview: true }), done([finding({ repeat: true })]));
     expect(plan.add).toEqual([label.stage('pr-review'), label.needsInfo]);
     expect(plan.comment).toMatch(/^@damiante .*won't merge this pull request without you/);
     // Nothing severe: no hold.
     expect(planTransition(reviewCtx('s', { rework, mergeWithoutReview: true }), done([])).add).toEqual([label.stage('pr-review')]);
+  });
+
+  describe('rework threshold', () => {
+    const moderate = (over: Partial<Finding> = {}) => finding({ severity: 'moderate', title: 'No test for empty input', ...over });
+    const minor = (over: Partial<Finding> = {}) => finding({ severity: 'minor', title: 'Rename y', consequence: '', ...over });
+
+    it('sends moderate findings back with the threshold at moderate, and says problems, not severe', () => {
+      const plan = planTransition(reviewCtx('s', { reworkOn: 'moderate' }), done([moderate(), minor()]));
+      expect(plan).toMatchObject({ add: [label.stage('implement')], rework: { count: 1, findings: [moderate()] }, followUps: null });
+      expect(plan.comment).toContain('Code review found 1 problem, so Workshop sends this ticket back to implementation (rework 1 of 3):');
+      expect(plan.comment).not.toContain('severe');
+      expect(plan.comment).not.toContain('Rename y');
+    });
+
+    it('opens the PR for minor findings below a moderate threshold', () => {
+      const plan = planTransition(reviewCtx('s', { reworkOn: 'moderate' }), done([minor()]));
+      expect(plan).toMatchObject({ add: [label.stage('pr-review')], openPr: true, rework: null, followUps: null });
+      expect(plan.flagged).toBeUndefined();
+      expect(plan.reviewNotes).toContain('- **Minor**');
+    });
+
+    it('sends minor findings back with the threshold at minor', () => {
+      const plan = planTransition(reviewCtx('s', { reworkOn: 'minor' }), done([minor()]));
+      expect(plan).toMatchObject({ add: [label.stage('implement')], rework: { count: 1, findings: [minor()] } });
+    });
+
+    it('keeps the default behaviour without a threshold', () => {
+      const plan = planTransition(reviewCtx(), done([moderate()]));
+      expect(plan).toMatchObject({ add: [label.stage('pr-review')], openPr: true });
+      expect(planTransition(reviewCtx('s', { reworkOn: 'severe' }), done([moderate()]))).toEqual(plan);
+    });
+
+    it('needs you for a moderate finding the rework did not fix, without saying severe', () => {
+      const rework = { count: 1, findings: [moderate()] };
+      const plan = planTransition(reviewCtx('s', { rework, reworkOn: 'moderate' }), done([moderate({ repeat: true })]));
+      expect(plan).toMatchObject({ add: [label.stage('pr-review')], openPr: true, rework: null, flagged: true });
+      expect(plan.reviewNotes).toContain("**The code review still found problems after Workshop's rework. Read them before approving.**");
+      const held = planTransition(reviewCtx('s', { rework, reworkOn: 'moderate', mergeWithoutReview: true }), done([moderate({ repeat: true })]));
+      expect(held.add).toEqual([label.stage('pr-review'), label.needsInfo]);
+      expect(held.comment).toContain("@damiante The code review still found problems after Workshop's rework, so it won't merge");
+    });
+
+    it('stops at MAX_REWORKS with a lower threshold too', () => {
+      const rework = { count: MAX_REWORKS, findings: [moderate()] };
+      const plan = planTransition(reviewCtx('s', { rework, reworkOn: 'minor' }), done([minor({ title: 'Another nit' })]));
+      expect(plan).toMatchObject({ add: [label.stage('pr-review')], openPr: true, flagged: true });
+    });
+
+    it('treats a severe or moderate finding without a consequence as minor', () => {
+      expect(effectiveFindings([moderate({ consequence: ' ' }), finding({ consequence: undefined }), minor()]).map((f) => f.severity)).toEqual(['minor', 'minor', 'minor']);
+      const vague = moderate({ consequence: '' });
+      const plan = planTransition(reviewCtx('s', { reworkOn: 'moderate' }), done([vague]));
+      expect(plan).toMatchObject({ add: [label.stage('pr-review')], openPr: true, followUps: null });
+      expect(plan.reviewNotes).toContain('- **Minor** (`src/a.ts:4`) No test for empty input');
+      const pushed = planTransition(reviewCtx('s', { reworkOn: 'moderate', pushToDefault: true, raiseTickets: true }), done([vague]));
+      expect(pushed).toMatchObject({ merge: true, followUps: null });
+    });
+
+    describe('pushing to the default branch', () => {
+      const pushCtx = (over: Partial<PlanContext> = {}) => reviewCtx('s', { pushToDefault: true, raiseTickets: true, reworkOn: 'moderate', ...over });
+
+      it('pushes a moderate finding left after MAX_REWORKS and keeps it for a follow-up', () => {
+        const rework = { count: MAX_REWORKS, findings: [moderate()] };
+        const plan = planTransition(pushCtx({ rework }), done([moderate(), minor()]));
+        expect(plan).toMatchObject({ add: [label.stage('merge')], merge: true, noPr: true, rework: null, followUps: [moderate()] });
+        expect(plan.add).not.toContain(label.needsInfo);
+        expect(plan.comment).toContain('Workshop opens a follow-up ticket for each problem at or above the rework threshold once this is pushed.');
+        expect(plan.comment).toContain('Rename y');
+      });
+
+      it('still waits for you on a severe finding left after rework, keeping the follow-ups', () => {
+        const rework = { count: 1, findings: [finding()] };
+        const plan = planTransition(pushCtx({ rework }), done([finding({ repeat: true }), moderate()]));
+        expect(plan.add).toEqual([label.stage('merge'), label.needsInfo]);
+        expect(plan.merge).toBeUndefined();
+        expect(plan.followUps).toEqual([finding({ repeat: true }), moderate()]);
+      });
+
+      it('lists minor findings below the threshold in the comment only', () => {
+        const plan = planTransition(pushCtx(), done([minor()]));
+        expect(plan).toMatchObject({ merge: true, followUps: null });
+        expect(plan.comment).toContain('Rename y');
+        expect(plan.comment).not.toContain('follow-up');
+      });
+
+      it("doesn't promise follow-ups on a raised ticket or with the setting off", () => {
+        const rework = { count: MAX_REWORKS, findings: [moderate()] };
+        const raised = planTransition(pushCtx({ rework, labels: [label.size('s'), label.stage('code-review'), label.raised] }), done([moderate()]));
+        expect(raised.followUps).toEqual([moderate()]);
+        expect(raised.comment).not.toContain('follow-up');
+        expect(planTransition(pushCtx({ rework, raiseTickets: false }), done([moderate()])).comment).not.toContain('follow-up');
+      });
+    });
+
+    it('writes a follow-up body that names the ticket, the place, the evidence and the commit', () => {
+      const body = followUpBody(moderate(), { number: 7 }, { sha: 'abcdef1234567', url: 'https://x/c' }, 'main');
+      expect(body).toContain('parse() throws on an empty string.');
+      expect(body).toContain('**What goes wrong:** Empty input crashes the page.');
+      expect(body).toContain('**Where:** `src/a.ts:4`');
+      expect(body).toContain('**Checked:** Ran npm test: 1 failed.');
+      expect(body).toContain('**Fix:** Return null for empty input.');
+      expect(body).toContain('found this in the work for #7, which was pushed to `main` as [`abcdef1`](https://x/c) without fixing it.');
+      expect(followUpBody(moderate({ file: undefined }), { number: 7 }, { sha: 'abc', url: 'u' }, 'main')).not.toContain('**Where:**');
+    });
   });
 
   it('asks questions without publishing', () => {
@@ -569,17 +928,30 @@ describe('code review', () => {
     expect(notes).not.toContain('a`b');
   });
 
+  it('requires a consequence for each finding in the schema given to Claude', () => {
+    expect(schemaFor('code-review')).toHaveProperty('properties.findings.items.required', expect.arrayContaining(['consequence']));
+    expect(JSON.stringify(schemaFor('code-review'))).toContain('When in doubt, choose the lower severity.');
+  });
+
   it('requires findings in the schema given to Claude', () => {
     expect(schemaFor('code-review')).toMatchObject({ required: ['outcome', 'summary', 'findings'] });
     expect(schemaFor('implement')).toMatchObject({ required: ['outcome', 'summary'] });
+    expect(schemaFor('implement')).not.toHaveProperty('properties.noticed');
+    expect(schemaFor('implement', { noticed: true })).toHaveProperty('properties.noticed.items.required', ['title', 'body']);
+    expect(schemaFor('code-review', { noticed: true })).toHaveProperty('properties.findings');
+    expect(schemaFor('classifier', { noticed: true })).not.toHaveProperty('properties.noticed');
+    expect(parseResult('implement', { outcome: 'done', summary: 's', noticed: [{ title: 't', body: 'b' }] })).toMatchObject({ noticed: [{ title: 't' }] });
+    expect(parseResult('implement', { outcome: 'done', summary: 's', noticed: [{ title: 't' }] })).toBe('noticed must be a list of { title, body }.');
   });
 
   describe('parseResult', () => {
     it('requires findings when done, and accepts an empty list', () => {
-      expect(parseResult('code-review', { outcome: 'done', summary: 's' })).toMatch(/^findings must be a list of \{ severity, cause, title, detail, evidence, fix \}/);
+      expect(parseResult('code-review', { outcome: 'done', summary: 's' })).toMatch(/^findings must be a list of \{ severity, cause, title, detail, evidence, fix, consequence \}/);
       expect(parseResult('code-review', done([]))).toMatchObject({ findings: [] });
       expect(parseResult('code-review', done([finding()]))).toMatchObject({ findings: [finding()] });
       expect(parseResult('code-review', done([finding({ file: undefined, line: undefined })]))).toMatchObject({ outcome: 'done' });
+      expect(parseResult('code-review', done([finding({ consequence: undefined })]))).toMatchObject({ outcome: 'done' });
+      expect(parseResult('code-review', done([finding({ consequence: 3 as unknown as string })]))).toMatch(/^findings must be/);
       expect(parseResult('code-review', { outcome: 'failed', summary: 's' })).toMatchObject({ outcome: 'failed' });
     });
     it('rejects a bad severity, cause, fix, evidence or line', () => {
@@ -635,9 +1007,35 @@ describe('code review', () => {
       expect(taskPrompt({ ...base, agent: 'merge', rework })).not.toContain('Code review findings');
     });
 
+    it('follows the rework threshold in the rework text', () => {
+      expect(taskPrompt({ ...base, agent: 'implement', rework })).toContain('Fix the severe code review findings above;');
+      expect(taskPrompt({ ...base, agent: 'implement', rework, reworkOn: 'moderate' })).toContain('Fix the code review findings above;');
+      expect(taskPrompt({ ...base, agent: 'code-review', rework, reworkOn: 'severe' })).toContain('## Severe findings from the previous code review');
+      expect(taskPrompt({ ...base, agent: 'code-review', rework, reworkOn: 'moderate' })).toContain('## Findings from the previous code review');
+    });
+
+    it('tells the reviewer the rubric and which findings send the ticket back, whatever its prompt', () => {
+      expect(protocolText({ branch: 'b', base: 'main' })).not.toContain('send the ticket back');
+      const text = (on: 'severe' | 'moderate' | 'minor') => protocolText({ branch: 'b', base: 'main', publishes: false, review: on });
+      for (const on of ['severe', 'moderate', 'minor'] as const) {
+        expect(text(on)).toContain('A severe or moderate finding with an empty "consequence" counts as minor.');
+        expect(text(on)).toContain('when in doubt choose the lower severity');
+      }
+      expect(text('severe')).toContain('Severe findings send the ticket back automatically; everything else goes to the owner.');
+      expect(text('moderate')).toContain('Severe and moderate findings send the ticket back automatically; minor ones go to the owner.');
+      expect(text('minor')).toContain('Every finding sends the ticket back automatically.');
+      expect(DEFAULT_PROMPTS['code-review']).not.toContain('send the ticket back automatically');
+    });
+
     it('no longer asks Implementation for its own adversarial review', () => {
       expect(DEFAULT_PROMPTS.implement).not.toMatch(/adversarial|subagent/);
-      expect(DEFAULT_PROMPTS['code-review']).toContain("When in doubt, it isn't severe");
+      expect(DEFAULT_PROMPTS['code-review']).toContain('When in doubt, choose the lower severity.');
+    });
+
+    it('tells every agent not to leave background commands running', () => {
+      for (const publishes of [true, false]) {
+        expect(protocolText({ branch: 'b', base: 'main', publishes })).toContain('make sure no background commands you started are still running');
+      }
     });
 
     it("doesn't tell the reviewer that Workshop pushes its commits", () => {
@@ -798,5 +1196,46 @@ describe('tasks', () => {
       expect(text).not.toContain('### Run 3');
       expect(text).toContain("Carry on with the task, using the earlier runs' reports.");
     });
+  });
+});
+
+describe('similar tickets', () => {
+  const t = (title: string, body = '') => ({ title, body });
+
+  it('finds keywords: lowercase, no stop words or short words, one suffix stripped', () => {
+    expect([...keywords('The Roll offers, spending and Declared dies for a pool')]).toEqual(['roll', 'offer', 'spend', 'declar', 'die', 'pool']);
+    expect([...keywords('uses')]).toEqual(['use']);
+    expect([...keywords('outcome outcomes saving save')]).toEqual(['outcom', 'sav']);
+    expect([...keywords('data-declared add-die')]).toEqual(['data', 'declar', 'add', 'die']);
+  });
+
+  it('counts two differently worded titles for the same mechanism as duplicates', () => {
+    const s = similarity(t('data-declared add-die roll offers paid from a feature pool'), t('overlay-declared roll offers that spend a resource die and add it to a roll'));
+    expect(s.shared).toBe(5);
+    expect(s.title).toBeCloseTo(5 / 12);
+    expect(isDuplicate(s)).toBe(true);
+  });
+
+  it("doesn't count different mechanisms, or titles that share one keyword", () => {
+    expect(similarity(t('Save outcome modifiers'), t('Login page crashes on an empty password'))).toEqual({ title: 0, shared: 0, text: 0 });
+    expect(isDuplicate(similarity(t('Save outcome modifiers'), t('Save button styling on mobile')))).toBe(false);
+    expect(isDuplicate(similarity(t('convert between spell slots and a feature resource'), t('regain uses by spending a spell slot')))).toBe(false);
+  });
+
+  // Real duplicates raised in damiante/dnd-campaigner: the first three should match; the last two are different
+  // mechanisms that only share a word.
+  it.each([
+    ['overlay-declared roll offers that spend a resource die and add it to a roll', "data-declared feature reactions on 'attack missed you' and data-declared add-die roll offers paid from a feature pool", true],
+    ['bonus Hit Points on spell-slot healing', 'heal-caster rider after a slot-cast healing spell that restores HP to another creature', true],
+    ['heal-caster rider after a slot-cast healing spell that restores HP to another creature', 'trigger and rider for a spell cast with a slot that restores Hit Points', true],
+    ['maximize healing dice (spells and Channel Divinity) modifier', 'spend a resource to maximise damage dice of a matching damage roll', false],
+    ['feature reaction that forces a save on the creature that hit you', 'pre-damage reaction trigger that can grant resistance to one instance of damage', false],
+  ])('%s vs %s: duplicate %s', (a, b, duplicate) => {
+    expect(isDuplicate(similarity(t(a), t(b)))).toBe(duplicate);
+  });
+
+  it('counts strongly overlapping bodies', () => {
+    const body = 'The engine needs a hook that changes the outcome of a saving throw after the roll.';
+    expect(isDuplicate(similarity(t('Save outcome hook', body), t('Modify saving throws', body)))).toBe(true);
   });
 });

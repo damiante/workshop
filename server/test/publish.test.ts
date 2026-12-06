@@ -17,11 +17,12 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
     if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
     return r.stdout.trim();
   };
-  const step = (name: string) =>
+  const step = (name: string, extra: Record<string, string> = {}) =>
     spawnSync('bash', [SCRIPT, name], {
       encoding: 'utf8',
       env: {
         ...process.env,
+        ...extra,
         WORKSHOP_DIR: work,
         REPO_URL: remote,
         CLEAN_URL: 'https://example.invalid/me/app.git',
@@ -115,6 +116,30 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
     const r = step('publish');
     expect(r.status).toBe(0);
     expect(tip()).toBe(mine);
+  });
+
+  it('prepare merges the base into an existing branch, and skips it when asked or on a conflict', () => {
+    commit(repoDir(), 'b.txt', 'x\n');
+    expect(step('publish').status).toBe(0);
+    const seed = path.join(dir, 'seed');
+    commit(seed, 'c.txt', 'y\n');
+    git(seed, 'push', '-q', 'origin', 'main');
+    const mine = tip();
+
+    expect(step('prepare', { MERGE_BASE: '' }).status).toBe(0);
+    expect(git(repoDir(), 'rev-parse', 'HEAD')).toBe(mine);
+
+    expect(step('prepare', { MERGE_BASE: '1' }).status).toBe(0);
+    expect(fs.existsSync(path.join(repoDir(), 'c.txt'))).toBe(true);
+    expect(git(repoDir(), 'rev-parse', 'HEAD^1')).toBe(mine);
+
+    commit(seed, 'b.txt', 'theirs\n');
+    git(seed, 'push', '-q', 'origin', 'main');
+    const r = step('prepare', { MERGE_BASE: '1' });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain('conflicts');
+    expect(git(repoDir(), 'rev-parse', 'HEAD')).toBe(mine);
+    expect(fs.existsSync(path.join(repoDir(), '.git/MERGE_HEAD'))).toBe(false);
   });
 
   it('reports no new commits when the agent committed nothing and the remote moved', () => {

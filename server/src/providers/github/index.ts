@@ -2,6 +2,7 @@ import { App, Octokit } from 'octokit';
 import type { Installation, ProviderInfo } from '../../api-types.ts';
 import { imageKey, isGitHubImageUrl } from '../../workflow/media.ts';
 import type {
+  BranchState,
   GitAccess,
   ImageRef,
   LabelDef,
@@ -18,7 +19,10 @@ import type {
 } from '../types.ts';
 
 export interface GitHubConfig {
+  /** How Workshop signs in: as its own GitHub App (the default), or as you, with a personal access token. */
+  auth?: 'app' | 'token';
   appId: number;
+  /** The App's slug, or with a token your login. */
   slug: string;
   owner: string;
   htmlUrl: string;
@@ -27,18 +31,39 @@ export interface GitHubConfig {
 }
 
 export interface GitHubSecret {
-  privateKey: string;
+  privateKey?: string;
+  token?: string;
 }
 
 export const githubInfo: ProviderInfo = {
   id: 'github',
   kind: 'vcs',
   name: 'GitHub',
-  description: 'Hosts your code. Workshop acts through its own GitHub App, so PRs and comments come from a bot you can review.',
+  description: 'Hosts your code. Workshop acts through its own GitHub App, so PRs and comments come from a bot you can review, or as you, with a personal access token.',
   setup: 'github-app',
   fields: [
-    { key: 'appId', label: 'App ID', type: 'text', required: true, help: 'Shown on the App\'s settings page on GitHub (Settings → Developer settings → GitHub Apps).' },
-    { key: 'privateKey', label: 'Private key', type: 'textarea', secret: true, required: true, help: 'Generate one on the same page and paste the whole .pem file.' },
+    {
+      key: 'auth',
+      label: 'Sign in as',
+      type: 'select',
+      defaultValue: 'app',
+      options: [
+        { value: 'app', label: "A GitHub App (Workshop's own bot)" },
+        { value: 'token', label: 'You, with a personal access token' },
+      ],
+    },
+    // '' is a connection saved before there was a choice: an App.
+    { key: 'appId', label: 'App ID', type: 'text', required: true, showIf: { key: 'auth', equals: ['app', ''] }, help: 'Shown on the App\'s settings page on GitHub (Settings → Developer settings → GitHub Apps).' },
+    { key: 'privateKey', label: 'Private key', type: 'textarea', secret: true, required: true, showIf: { key: 'auth', equals: ['app', ''] }, help: 'Generate one on the same page and paste the whole .pem file.' },
+    {
+      key: 'token',
+      label: 'Personal access token',
+      type: 'password',
+      secret: true,
+      required: true,
+      showIf: { key: 'auth', equals: ['token'] },
+      help: 'Fine-grained: contents, issues, pull requests and workflows (read and write) on the repositories Workshop should work on. Classic: the repo and workflow scopes. Commits, comments and pull requests are yours, and GitHub won\'t let you approve your own pull request: see the README.',
+    },
   ],
 };
 
@@ -93,6 +118,7 @@ const status = (err: unknown) => (err as { status?: number }).status;
 
 interface IssueLike {
   number: number;
+  title?: string;
   state: string;
   html_url: string;
   repository_url?: string;
@@ -102,7 +128,7 @@ interface IssueLike {
 /** The repo comes from `repository_url` (…/repos/owner/name), or from the issue's page URL. */
 function toLink(i: IssueLike): TicketLink {
   const parts = (i.repository_url ? i.repository_url.split('/').slice(-2) : new URL(i.html_url).pathname.split('/').slice(1, 3)).join('/');
-  return { repo: parts, number: i.number, state: i.state === 'closed' ? 'closed' : 'open', url: i.html_url };
+  return { repo: parts, number: i.number, state: i.state === 'closed' ? 'closed' : 'open', url: i.html_url, ...(i.title !== undefined ? { title: i.title } : {}) };
 }
 
 const MERGEABILITY: Record<string, Mergeability> = {
@@ -114,29 +140,58 @@ const MERGEABILITY: Record<string, Mergeability> = {
   blocked: 'blocked',
 };
 
+/**
+ * Waits out a short rate-limit pause once; a longer one fails at once (as a rate-limit error), because waiting
+ * would hold up the scheduler tick, and with it every launch, for up to an hour.
+ */
+const shortWait = (retryAfter: number, options: { request: { retryCount: number } }) => options.request.retryCount === 0 && retryAfter <= 60;
+
 export class GitHubApp implements VcsHost, TicketSource {
-  private app: InstanceType<typeof App>;
+  /** Unset when signed in with a personal access token. */
+  private app!: InstanceType<typeof App>;
+  /** Signed in as you, with a personal access token. Unset for an App. */
+  private user?: Octokit;
+  private token?: string;
   private installationOf = new Map<string, number>();
   private identity?: { name: string; email: string };
   private cfg: GitHubConfig;
+  private limitedUntil = 0;
 
   constructor(cfg: GitHubConfig, secret: GitHubSecret) {
     this.cfg = cfg;
-    this.app = new App({ appId: cfg.appId, privateKey: secret.privateKey });
+    // shortcut: one reset time for the whole App, though GitHub limits each installation; fine with one installation.
+    const limited = (retryAfter: number, options: { request: { retryCount: number } }) => {
+      this.limitedUntil = Math.max(this.limitedUntil, Date.now() + retryAfter * 1000);
+      return shortWait(retryAfter, options);
+    };
+    const Throttled = Octokit.defaults({ throttle: { onRateLimit: limited, onSecondaryRateLimit: limited } });
+    if (cfg.auth === 'token') {
+      this.token = secret.token ?? '';
+      this.user = new Throttled({ auth: this.token });
+    } else this.app = new App({ appId: cfg.appId, privateKey: secret.privateKey ?? '', Octokit: Throttled });
+  }
+
+  rateLimitedUntil() {
+    return this.limitedUntil > Date.now() ? this.limitedUntil : null;
   }
 
   selfLogin() {
-    return `${this.cfg.slug}[bot]`;
+    return this.user ? this.cfg.slug : `${this.cfg.slug}[bot]`;
   }
 
-  /** Confirms the credentials work; returns the App's slug and owner. */
+  /** Confirms the credentials work; returns the App's slug and owner, or with a token your login for both. */
   async describe() {
+    if (this.user) {
+      const { data } = await this.user.request('GET /user');
+      return { slug: data.login, owner: data.login, htmlUrl: data.html_url };
+    }
     const { data } = await this.app.octokit.request('GET /app');
     if (!data) throw new Error('GitHub returned no App for these credentials.');
     return { slug: data.slug ?? '', owner: (data.owner as { login?: string } | null)?.login ?? '', htmlUrl: data.html_url };
   }
 
   async installations(): Promise<Installation[]> {
+    if (this.user) return [];
     const list = await this.app.octokit.paginate('GET /app/installations', { per_page: 100 });
     return list.map((i) => ({
       id: i.id,
@@ -158,11 +213,16 @@ export class GitHubApp implements VcsHost, TicketSource {
   }
 
   private async kit(repo: RepoRef) {
-    return this.app.getInstallationOctokit(await this.installationFor(repo));
+    return this.user ?? this.app.getInstallationOctokit(await this.installationFor(repo));
   }
 
   async listRepos(): Promise<RepoRef[]> {
     const repos: RepoRef[] = [];
+    if (this.user) {
+      // Every repository the token can push to. A fine-grained token only lists the repositories it was given.
+      const list = await this.user.paginate('GET /user/repos', { per_page: 100, sort: 'full_name' });
+      return list.filter((r) => r.permissions?.push && !r.archived).map((r) => ({ fullName: r.full_name, defaultBranch: r.default_branch, private: r.private, url: r.html_url }));
+    }
     for (const id of this.cfg.installations) {
       const kit = await this.app.getInstallationOctokit(id);
       const list = await kit.paginate('GET /installation/repositories', { per_page: 100 });
@@ -186,19 +246,24 @@ export class GitHubApp implements VcsHost, TicketSource {
     });
     return issues
       .filter((i) => !i.pull_request)
-      .map((i) => ({
-        number: i.number,
-        nodeId: i.node_id,
-        title: i.title,
-        body: i.body ?? '',
-        state: i.state === 'closed' ? 'closed' : 'open',
-        author: i.user?.login ?? 'ghost',
-        labels: i.labels.map((l) => (typeof l === 'string' ? l : l.name ?? '')).filter(Boolean),
-        url: i.html_url,
-        updatedAt: i.updated_at,
-        createdAt: i.created_at,
-        openBlockers: (i as { issue_dependencies_summary?: { blocked_by?: number } }).issue_dependencies_summary?.blocked_by ?? 0,
-      }));
+      .map((i) => {
+        const summary = (i as { issue_dependencies_summary?: { blocked_by?: number; total_blocked_by?: number } }).issue_dependencies_summary;
+        return {
+          number: i.number,
+          nodeId: i.node_id,
+          title: i.title,
+          body: i.body ?? '',
+          state: i.state === 'closed' ? 'closed' : 'open',
+          author: i.user?.login ?? 'ghost',
+          labels: i.labels.map((l) => (typeof l === 'string' ? l : l.name ?? '')).filter(Boolean),
+          url: i.html_url,
+          updatedAt: i.updated_at,
+          createdAt: i.created_at,
+          openBlockers: summary?.blocked_by ?? 0,
+          // Left undefined when missing, so it doesn't read as "no links".
+          totalBlockers: summary?.total_blocked_by,
+        };
+      });
   }
 
   async blockers(repo: RepoRef, number: number): Promise<TicketLink[]> {
@@ -255,7 +320,7 @@ export class GitHubApp implements VcsHost, TicketSource {
   async createTicket(repo: RepoRef, t: { title: string; body: string; labels: string[] }) {
     const kit = await this.kit(repo);
     const { data } = await kit.request('POST /repos/{owner}/{repo}/issues', { ...split(repo), ...t });
-    return { number: data.number, url: data.html_url };
+    return { number: data.number, url: data.html_url, nodeId: data.node_id, author: data.user?.login, createdAt: data.created_at, updatedAt: data.updated_at };
   }
 
   async comment(repo: RepoRef, number: number, body: string) {
@@ -309,6 +374,10 @@ export class GitHubApp implements VcsHost, TicketSource {
   }
 
   async gitAccess(repo: RepoRef, write: boolean): Promise<GitAccess> {
+    // A personal access token can't be narrowed to one repository or to read-only: both steps get the token itself.
+    if (this.user) {
+      return { url: `https://x-access-token:${this.token}@github.com/${repo.fullName}.git`, cleanUrl: `https://github.com/${repo.fullName}.git`, ...(await this.commitIdentity(repo)) };
+    }
     const installation_id = await this.installationFor(repo);
     // A token for this one repository, with only the git access this step needs. Expires in an hour.
     const token = (permissions: Record<string, string>) =>
@@ -328,6 +397,10 @@ export class GitHubApp implements VcsHost, TicketSource {
   }
 
   private async commitIdentity(repo: RepoRef) {
+    if (!this.identity && this.user) {
+      const { data } = await this.user.request('GET /user');
+      this.identity = { name: data.login, email: `${data.id}+${data.login}@users.noreply.github.com` };
+    }
     if (!this.identity) {
       const login = `${this.cfg.slug}[bot]`;
       const { data } = await (await this.kit(repo)).request('GET /users/{username}', { username: login });
@@ -410,9 +483,7 @@ export class GitHubApp implements VcsHost, TicketSource {
     const reviews = await kit.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews', { ...split(repo), pull_number: number, per_page: 100 });
     const allowed = new Set(reviewers.map((r) => r.toLowerCase()));
     // Only a review of the current head commit counts: pushing new work asks for a fresh decision.
-    const latest = reviews
-      .filter((r) => r.commit_id === pr.head.sha && allowed.has(r.user?.login.toLowerCase() ?? '') && (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED'))
-      .at(-1);
+    const latest = reviews.filter((r) => r.commit_id === pr.head.sha && allowed.has(r.user?.login.toLowerCase() ?? '') && (r.state === 'APPROVED' || this.asksForChanges(r))).at(-1);
     return {
       number,
       url: pr.html_url,
@@ -423,11 +494,20 @@ export class GitHubApp implements VcsHost, TicketSource {
     };
   }
 
+  /**
+   * Whether a review sends the ticket back. With a personal access token the pull request is your own, and GitHub
+   * only lets you comment on it: a comment review from you counts as requesting changes. Workshop itself never reviews.
+   */
+  private asksForChanges(r: { state: string; user?: { login: string } | null }) {
+    if (r.state === 'CHANGES_REQUESTED') return true;
+    return Boolean(this.user) && r.state === 'COMMENTED' && r.user?.login.toLowerCase() === (this.cfg.slug ?? '').toLowerCase();
+  }
+
   async reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]> {
     const kit = await this.kit(repo);
     const allowed = new Set(reviewers.map((r) => r.toLowerCase()));
     const reviews = await kit.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews', { ...split(repo), pull_number: number, per_page: 100, ...FULL });
-    const latest = reviews.filter((r) => r.state === 'CHANGES_REQUESTED' && allowed.has(r.user?.login.toLowerCase() ?? '')).at(-1);
+    const latest = reviews.filter((r) => this.asksForChanges(r) && allowed.has(r.user?.login.toLowerCase() ?? '')).at(-1);
     if (!latest) return [];
     const inline = await kit.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/comments', { ...split(repo), pull_number: number, per_page: 100, ...FULL });
     const html = (x: object) => imageRefs((x as { body_html?: string }).body_html ?? '');
@@ -460,6 +540,50 @@ export class GitHubApp implements VcsHost, TicketSource {
       if ([405, 409, 422].includes(status(err) ?? 0)) return { merged: false, message: (err as Error).message };
       throw err;
     }
+  }
+
+  async branchState(repo: RepoRef, branch: string): Promise<BranchState> {
+    const kit = await this.kit(repo);
+    const { data } = await kit.request('GET /repos/{owner}/{repo}/compare/{basehead}', { ...split(repo), basehead: `${repo.defaultBranch}...${branch}`, per_page: 100 });
+    return { ahead: data.ahead_by, behind: data.behind_by, subjects: data.commits.map((c) => c.commit.message.split('\n')[0]) };
+  }
+
+  /** Files and lines changed on `head` since it left `base`. Counts the first 300 files. */
+  async diffStats(repo: RepoRef, base: string, head: string) {
+    const kit = await this.kit(repo);
+    const { data } = await kit.request('GET /repos/{owner}/{repo}/compare/{basehead}', { ...split(repo), basehead: `${base}...${head}`, per_page: 1 });
+    const files = data.files ?? [];
+    return { files: files.length, additions: files.reduce((n, f) => n + f.additions, 0), deletions: files.reduce((n, f) => n + f.deletions, 0) };
+  }
+
+  async mergeDefaultInto(repo: RepoRef, branch: string) {
+    const kit = await this.kit(repo);
+    try {
+      await kit.request('POST /repos/{owner}/{repo}/merges', { ...split(repo), base: branch, head: repo.defaultBranch });
+      return 'merged' as const;
+    } catch (err) {
+      if (status(err) === 409) return 'conflict' as const;
+      throw err;
+    }
+  }
+
+  async pushToDefault(repo: RepoRef, branch: string, message: string) {
+    const kit = await this.kit(repo);
+    const tip = async (name: string) => (await kit.request('GET /repos/{owner}/{repo}/git/ref/{ref}', { ...split(repo), ref: `heads/${name}` })).data.object.sha;
+    const [base, head] = [await tip(repo.defaultBranch), await tip(branch)];
+    // The commit takes the branch's files as they are, so the branch must already hold everything on the default branch.
+    const { data: gap } = await kit.request('GET /repos/{owner}/{repo}/compare/{basehead}', { ...split(repo), basehead: `${base}...${head}`, per_page: 1 });
+    if (gap.behind_by > 0) return { ok: false as const, message: `${repo.defaultBranch} has commits ${branch} doesn't.` };
+    const { data: commit } = await kit.request('GET /repos/{owner}/{repo}/git/commits/{commit_sha}', { ...split(repo), commit_sha: head });
+    const { data: made } = await kit.request('POST /repos/{owner}/{repo}/git/commits', { ...split(repo), message, tree: commit.tree.sha, parents: [base] });
+    try {
+      // Not forced: if the default branch moved meanwhile this is refused, and the next try starts over.
+      await kit.request('PATCH /repos/{owner}/{repo}/git/refs/{ref}', { ...split(repo), ref: `heads/${repo.defaultBranch}`, sha: made.sha, force: false });
+    } catch (err) {
+      if ([403, 409, 422].includes(status(err) ?? 0)) return { ok: false as const, message: (err as Error).message };
+      throw err;
+    }
+    return { ok: true as const, sha: made.sha, url: made.html_url };
   }
 
   async mergeRules(repo: RepoRef): Promise<MergeRules> {

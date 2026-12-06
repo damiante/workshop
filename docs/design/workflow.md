@@ -24,6 +24,7 @@ Workshop stores a ticket's state in labels on the issue, all prefixed `workshop/
 | `workshop/failed` | A stage failed twice, or you pressed Stop. Remove it to retry |
 | `workshop/running` | An agent is working on it now (information only) |
 | `workshop/nominated` | You want this ticket worked on. Only matters in a repository set to nominated tickets |
+| `workshop/raised` | An agent opened this ticket for something it noticed while working on another (information, and its agents can't open more) |
 
 At most one stage label is present. `needs-info`, `skip` and `failed` sit alongside it and pause the ticket.
 
@@ -41,11 +42,11 @@ At most one stage label is present. `needs-info`, `skip` and `failed` sit alongs
 | `stage:pr-review` | Nothing: waiting for your review |
 | `stage:merge` | Merge through the API, or the Merge agent if there are conflicts |
 
-When several tickets are ready, work already under way goes first: merge, then implementation, code review and re-classification, then design review, design, and new classifications. Oldest first within each group. Agents start one at a time, a scheduler tick apart, so allowance readings catch up between launches.
+When several tickets in a repository are ready, work already under way goes first: merge, then implementation, code review and re-classification, then design review, design, and new classifications, so features finish before new ones start. Within each step, tickets other open tickets wait on go first (more waiting work first), so a new prerequisite doesn't stall everything behind it. The ticket order setting breaks the remaining ties. Each pass starts agents until no ready ticket fits a free slot. Runs that go over a subscription's limits pause at their next turn boundary.
 
-**Repository priority.** Each repository has a priority (a whole number, default 0, higher first). A ticket in a lower-priority repo waits until every open ticket in higher-priority repos has been classified; a ticket the Classifier held for a dependency, or that is skipped, waiting on a question or failed, counts as classified. Repos with equal priority don't hold each other. Once that's satisfied, higher-priority repos' tickets still go first, ahead of the step order above. Hand pushes, prioritised tickets and **Start now** bypass the gate.
+**Repository priority.** Each repository has a priority (a whole number, default 0, higher first). Higher-priority repos' tickets go first, ahead of the step order above and of tickets other work waits on in lower-priority repos: the step and then the dependency graph order tickets within a repo, repository priority orders them across repos. Priority orders the queue but holds nothing back: each tick starts the first ticket that fits a free slot, so when a higher-priority ticket and a lower one want the same slot the higher one wins, and a slot the higher repo can't use right now (its tickets are held, already running, or need a different size) goes to the next ticket that fits. Repos with equal priority aren't ordered against each other. The queue notes "After me/api (higher priority)" on a ticket that higher-priority repos' tickets go ahead of. Hand pushes and prioritised tickets go ahead of repository priority.
 
-**Queue order.** The queue sorts by hand push, then manual priority, then repository priority, then step order, then the `ticketOrder` setting: least recently updated first (default), most recently updated first, oldest first or newest first. Tickets without a stored creation time sort by their update time.
+**Queue order.** See [prioritisation.md](prioritisation.md) for diagrams of the whole decision. The queue sorts by hand push, then manual and implicit priority, then repository priority, then step order, then how many open tickets wait on the ticket (directly or through others; more first), then the `ticketOrder` setting: least recently updated first (default), most recently updated first, oldest first or newest first. Tickets without a stored creation time sort by their update time.
 
 ## Transitions
 
@@ -56,14 +57,15 @@ When several tickets are ready, work already under way goes first: merge, then i
 | Classifier | accept, XS or S | size, `stage:implement` | Create the branch `workshop/<n>-<slug>`, linked to the issue; comment the size and reason |
 | Classifier | accept, M, L or XL | size, `stage:design` | Same |
 | Classifier (delta) | accept | size of the *requested changes*, then routed the same way | No new branch |
-| Classifier | blocked | no label change | Add the blocked-by links on GitHub; comment the reason. The ticket stays unsized with no branch, and is classified again once its blockers close |
+| Classifier | blocked | no label change | Add the blocked-by links on GitHub (`blocked_by` numbers, plus a ticket opened, or found by title or similarity, for each `raise_blockers` entry); comment the reason. The ticket stays unsized with no branch, and is classified again once its blockers close |
 | Classifier | reject | `skip`, stage removed | Comment the reason |
 | Design | done | `stage:implement` (M) or `stage:design-review` (L/XL) | Push the design doc; comment a link and summary |
 | Design adversary | done | `stage:implement` | Push the revised doc; comment a summary |
+| Design or Implementation | blocked | no label change | Push partial work; link the `blocked_by` numbers and open or link the `raise_blockers` prerequisites as blocked-by; comment them. The stage runs again once they close |
 | Implementation | done | `stage:code-review` | Push; store the summary for the pull request (`tickets.handoff`); comment |
-| Code reviewer | done, nothing severe | `stage:pr-review` | Open the pull request with the Implementation summary and a Code review section, or comment on the existing one after a review round. Request your review |
-| Code reviewer | done, severe findings, no rework yet this round | `stage:design` (M/L/XL, design at fault) or `stage:implement` | Store the severe findings (`tickets.rework`); comment them. Nothing is pushed |
-| Code reviewer | done, severe findings after the rework | `stage:pr-review` (plus `needs-info` with Merge without review) | Open or update the pull request with the findings flagged at the top |
+| Code reviewer | done, nothing at or above the rework threshold | `stage:pr-review` | Open the pull request with the Implementation summary and a Code review section, or comment on the existing one after a review round. Request your review |
+| Code reviewer | done, findings at or above the threshold, reworks left this round | `stage:design` (M/L/XL, design at fault) or `stage:implement` | Store those findings (`tickets.rework`); comment them. Nothing is pushed |
+| Code reviewer | done, qualifying findings after `MAX_REWORKS` or an unfixed repeat | `stage:pr-review` (plus `needs-info` with Merge without review) | Open or update the pull request with the findings flagged at the top |
 | Merge | done | none | Push the conflict resolution, then merge through the API |
 | Merge (reconcile) | done | the interrupted stage's labels | Push, delete the rescue branch, then finish the interrupted stage (for example store the Implementation summary and move to code review) |
 | Any agent | needs_info | `needs-info` added, stage unchanged | Push any partial work (not the Code reviewer's); comment the numbered questions with an @mention |
@@ -77,14 +79,17 @@ Every ticket gets a code review after Implementation, before the pull request op
 
 Each finding has a severity and a cause:
 
-- **severe**: verified and glaring. The change doesn't do what the ticket or your review asks, breaks existing behaviour, loses data, opens a security hole, crashes on an ordinary path, fails the repository's own checks, or follows a design that can't work. "When in doubt, it isn't severe."
-- **moderate**: an edge-path bug, a missing test, a clear deviation from the conventions or design.
-- **minor**: style, naming, comments and docs.
+- **severe**: verified and glaring. The change doesn't do what the ticket or your review asks, breaks existing behaviour, loses data, opens a security hole, crashes on an ordinary path, fails the repository's own checks, or follows a design that can't work.
+- **moderate**: only a problem the reviewer verified that has a concrete consequence: a specific input or situation and what goes wrong (wrong output, a crash on an unusual path, data shown to the wrong person, changed behaviour with no test covering it).
+- **minor**: everything else: style, naming, refactors, "could be cleaner", speculative risks, missing tests for code that didn't change, convention deviations with no behavioural effect. "When in doubt, choose the lower severity."
+- **consequence**: the input or situation and what goes wrong. Workshop treats a severe or moderate finding with an empty `consequence` as minor (`effectiveFindings`), so a vague finding can't send a ticket back or raise one.
 - **cause**: `design` when the fix changes the design's approach, otherwise `implementation`.
 
-Workshop routes on these fields, not on the reviewer's opinion (`stageForRework` in `transitions.ts`). A severe finding sends the ticket back to design when the cause is the design and the ticket has one (M, L, XL), otherwise to implementation. The severe findings are stored in `tickets.rework` and given to the Design, Design adversary, Implementation and the next Code reviewer runs. Each review round (the first pull request, or each round of requested changes) gets `MAX_REWORKS` (1) automatic rework. Severe problems that remain after it go into the pull request, flagged at the top. In a repository with **Merge without review** on, the ticket also gets `workshop/needs-info` so it can't merge unattended; remove the label to let it merge, or request changes.
+The rubric is in the default prompt, in the result schema and in the Code reviewer's fixed protocol text, so a customised prompt can't loosen it.
 
-Moderate and minor findings are listed in the pull request's Code review section for you to decide on. At most 30 findings are shown, with long text cut.
+Workshop routes on these fields, not on the reviewer's opinion (`stageForRework` in `transitions.ts`). Each repository sets the lowest severity that sends a ticket back (**Send back for rework on**, `repos.rework_on`: `severe` by default, `moderate` or `minor`); below, "severe" means "at or above that threshold" (`qualifies`). A severe finding sends the ticket back to design when the cause is the design and the ticket has one (M, L, XL), otherwise to implementation. The severe findings are stored in `tickets.rework` and given to the Design, Design adversary, Implementation and the next Code reviewer runs. After a rework, the Code reviewer marks each severe finding it was sent back for that still holds with `repeat`. A new severe problem sends the ticket back again; a repeated one means the rework failed, so the findings go into the pull request, flagged at the top. `MAX_REWORKS` (3) caps the send-backs in one review round (the first pull request, or each round of requested changes) in case every review finds something new. In a repository with **Merge without review** on, the ticket also gets `workshop/needs-info` so it can't merge unattended; remove the label to let it merge, or request changes.
+
+Findings below the threshold are listed in the pull request's Code review section for you to decide on. At most 30 findings are shown, with long text cut.
 
 A Code reviewer that keeps failing leaves the ticket at `stage:code-review` with `workshop/failed` and no pull request. Moving the ticket to `stage:pr-review` by hand doesn't open one: fix the Code reviewer's settings on the Agents page, then remove `workshop/failed` to retry.
 
@@ -94,7 +99,7 @@ Each sync checks every pull request waiting on you. Only a formal review counts 
 
 - **Approved:** `stage:merge`.
 - **Merge without review:** in a repository with this setting on, an open pull request goes to `stage:merge` on the next sync without an approval. Workshop still opens it and requests your review, so you can read it afterwards. Changes you request before it merges still send it to `stage:reclassify`, from `stage:pr-review` or `stage:merge`.
-- **Dependencies:** a ticket that GitHub shows as blocked by an open issue starts no agent at any stage, and an approved pull request isn't merged through the API. The queue says "Depends on #2". Every sync re-reads the blockers of held tickets, because closing a blocker may not change the blocked ticket's update time.
+- **Dependencies:** a ticket that GitHub shows as blocked by an open issue starts no agent at any stage, and an approved pull request isn't merged through the API. The queue says "Depends on #2". Every sync re-reads the blockers of held tickets, because closing a blocker may not change the blocked ticket's update time. Tickets you prioritised or pushed are read first, every sync; after them, at most 100 others per repository, starting with those whose blocker Workshop has seen close. So when one blocker frees hundreds of tickets, they're released over several syncs instead of one long sync that holds up the scheduler.
 - **Changes requested:** `stage:reclassify`. The Classifier sizes just the requested changes, then the usual route runs on the same branch. Agents receive your review comments, with file and line. After Implementation and the code review, Workshop comments on the existing pull request instead of opening a new one, and your review is requested again.
 - **Pull request closed without merging:** Workshop closes the issue as not planned and comments; reopen the issue to start again from classification.
 - **Issue closed by you:** Workshop stops any run, clears its labels, closes its open pull request and deletes the branch it created.
@@ -121,6 +126,31 @@ Turning **Merge without review** on checks the rules on the repository's default
 
 The warning is saved when the setting is turned on and shown under the repository's settings. Rules changed later on GitHub aren't checked again; turn the setting off and on to check them.
 
+## Tickets for what agents notice
+
+In a repository with **Agents open tickets for what they notice** on, every agent but the Classifier gets a `noticed` list in its result schema and a rule in the protocol: report real work outside the ticket there, don't do it. `raiseNoticed` in `scheduler/runner.ts` opens a ticket for each when the run is published (at most `MAX_NOTICED`, 3), labelled `workshop/raised`, and Workshop's comment on the ticket lists them.
+
+- Each opened ticket is recorded in `tickets.raised` at once, so a publish retried after a GitHub failure doesn't open it twice, and a later run on the same ticket doesn't repeat it. A title that an open ticket in the repository already has is left out.
+- A ticket carrying `workshop/raised` gets neither the schema field nor the rule (`mayRaise`), so the chain stops after one step.
+- **Blockers.** Under the same setting (`mayRaiseBlockers`), the Classifier, Design and Implementation agents may also return `raise_blockers`: prerequisite work outside the ticket that no open ticket covers. Design and Implementation return it with `outcome: "blocked"`, and the rule for when to use it is in the protocol (the Classifier's is in its task line). `raiseBlockers` reuses a `tickets.raised` record with `blocker: true` and the same title (from any run on the ticket, so retries and reruns don't duplicate), then an open ticket with that title, then a similar one (below), and otherwise opens one labelled `workshop/raised` (plus `workshop/nominated` when the ticket has it) and records it at once. The `blockers` step links them all; a candidate whose stored `blocked_by` already holds this ticket is dropped with a run warning, so a raised ticket's Classifier can't deadlock with its parent. Not on `workshop/raised` tickets, and at most `MAX_NOTICED` per run. Design and Implementation may instead (or as well) return `blocked_by` with open ticket numbers, like the Classifier.
+- **Finding existing tickets.** Agents that may raise prerequisites (the Classifier always) get every open ticket from an allowed author in `/work/.workshop/open-tickets.jsonl`: one `{number, title, labels, body}` per line, body cut to 500 characters, most recently updated first. The Classifier's prompt still lists only the 30 most recent. The protocol rule and the Classifier's task line tell them to search it by keyword and meaning before raising anything, to use `blocked_by` when a ticket already covers the work, and to name raised tickets after the mechanism. On the server, `raiseBlockers` scores each proposal against the open `workshop/raised` tickets (not ones that already wait for this ticket) and this ticket's earlier raises with `workflow/similar.ts`: keyword Jaccard over stemmed words without stop words, a duplicate when the titles score at least 0.25 with 3 shared keywords, or title plus body scores at least 0.3. It reads only the local `tickets` table, never GitHub. Each ticket Workshop opens is stored there straight away from the create request's reply (`storeCreated`), so a burst of raises from different runs sees each other before the next sync. The best match is linked instead, the comment says "linked existing #N instead of opening a new ticket", and the scores go in the run log for tuning.
+- **Raise-rate alert.** Each `tickets.raised` record has an `at` time. After each ticket an agent opens, and on every scheduler tick, `checkRaiseRate` counts the repository's records from the last hour (noticed work and prerequisites) and raises a `raise-rate` warning (ref `repo:<id>`) while the count is above the `raiseAlertPerHour` setting (default 10), clearing it otherwise. It only reports; it doesn't stop agents.
+- The new tickets follow the repository's usual rules: they wait for `workshop/nominated` in a nominated-only repository, and their author (the App's bot, or you with a personal access token) has to be an allowed author.
+
+## Pushing to the default branch
+
+A repository with **Push to the default branch, no pull request** on has no pull request and no review stage. `planReview` sends a passed review to `stage:merge` with the review as a comment on the issue (`pushToDefault` in the plan's context), and `advanceMerge` hands a ticket with no pull request to `pushToDefault` in `scheduler/merge.ts`:
+
+| The ticket's branch | Workshop does |
+|---|---|
+| has nothing the default branch lacks | Comment, close the issue, clear the labels |
+| lacks commits from the default branch | Merge the default branch into it on GitHub, then wait for the next check |
+| conflicts with the default branch | Run the Merge agent (the ticket's status becomes `conflict`); after its push, try again |
+| holds everything on the default branch | Create one commit with the branch's files on top of the default branch, move the default branch to it (never forced), comment the commit, close the issue, delete the branch |
+| the move is refused (a branch rule, or the default branch moved meanwhile) | Raise a `merge-failed` alert and try again on the next check |
+
+The commit's message is `pushMessage()`: the first line of the branch's first commit plus `(#n)`, then the later commits as a list. Only severe findings that remain after a rework add `workshop/needs-info` instead of pushing; removing it pushes. Other findings at or above the threshold that remain (after `MAX_REWORKS` or an unfixed repeat) don't hold the push: with **Agents open tickets for what they notice** on, and on a ticket that wasn't itself raised, each becomes a follow-up ticket (`workshop/raised`) naming the ticket, the finding and the pushed commit. The review stores them in `tickets.follow_ups`; `pushToDefault` records the commit there straight after the push, then opens them (skipping any whose title an open ticket or this ticket's raised list has, or that `bestMatch` finds among open raised tickets) and lists them in the pushed comment. A retry after a failure there doesn't push again. Findings below the threshold stay in the comment only. A ticket that already has a pull request (the setting was turned on later) finishes through the pull request.
+
 ## Nominated tickets only
 
 Each repository has a "Tickets to work on" setting: all open tickets or only nominated ones (the default for newly enrolled repositories; repositories already on keep their setting). In a nominated-only repository, Workshop still syncs every ticket from an allowed author, but queues, merges and pushes only those with `workshop/nominated`. Add the label on GitHub or press Nominate on the Tickets page. Removing the label doesn't stop a run already in progress; it finishes its stage, then the ticket isn't picked up again. The author allowlist still applies.
@@ -140,7 +170,17 @@ A push lifts only the mode gate. Dependencies, model settings, allowance, the AP
 
 **Prioritise** on a ticket's card puts it ahead of every ticket you haven't prioritised, in every stage. A running agent isn't interrupted; the prioritised ticket is the next one picked up when an agent host is free. Among several prioritised tickets the usual order decides (repository priority, step, ticket order), and pushed tickets still go first.
 
-Priority only changes the order. It doesn't lift the operation mode or hours, or any other gate; it does skip waiting for higher-priority repositories to be classified. Unlike a push, it lasts through waits for you (questions, your review, failures and skip): once you act, the ticket goes first again. It's cleared when the ticket closes, or with **Remove priority**. Prioritised tickets show a "Prioritised" tag, a brown left edge and sit at the top of their column.
+Priority only changes the order. It doesn't lift the operation mode or hours, or any other gate; it does put the ticket ahead of higher-priority repositories' tickets. Unlike a push, it lasts through waits for you (questions, your review, failures and skip): once you act, the ticket goes first again. It's cleared when the ticket closes, or with **Remove priority**. Prioritised tickets show a "Prioritised" tag, a brown left edge and sit at the top of their column.
+
+**Implicit priority.** A prioritised ticket that depends on others can't start until they close, so the open tickets it waits for, directly or through other tickets, go first too. Workshop works this out each time from the stored blockers, so nothing extra is saved: remove the priority or close the ticket and its dependencies go back to the usual order. They're ordered like a prioritised ticket, ahead of higher-priority repositories, but no gate is lifted; a dependency that isn't nominated in a nominated-only repository still waits. Their cards show "Prioritised for #B" instead of the "Prioritised" tag and sit just below the prioritised cards; the ticket page lists what a ticket depends on and which prioritised tickets it goes first for. Sync re-reads the blockers of these tickets early, so a chain keeps moving as each blocker closes. Any ticket other open tickets wait on shows "Unblocks N open tickets" in the dashboard's queue.
+
+## Ignoring usage limits for a ticket
+
+**Ignore usage limits** on a ticket's card lets that ticket's agents start, keep running and resume while a Claude subscription is over your 5-hour or weekly limit. Every other ticket still waits for usage to drop under your limits. Use it for the one ticket you want now when the rest of the backlog can wait.
+
+Only your own limits are lifted. A usage limit Claude reports still stops the ticket's agents until it resets, and so does the rule that a subscription launch needs a fresh usage reading. The API daily cap, the operation mode and hours, the queue order and every other gate still apply. Combine it with **Prioritise** or a push if the ticket should also go first.
+
+It lasts through the ticket's whole lifecycle and is cleared when the ticket closes, or with **Respect usage limits**. Turning it off pauses a running agent at its next turn boundary if usage is still over your limits. Flagged tickets show an "Ignores limits" tag.
 
 ## Failures, pauses and stops
 
@@ -166,9 +206,9 @@ Every run is `claude -p` in `/work/repo` on the ticket's branch, with:
   - how to ask a question.
 - **Task** (stdin): the ticket title, body and labels, then the comments (only from ticket authors and Workshop's bot), then any review feedback, then a one-line task for this stage.
 - **Result:** a JSON schema per agent.
-  - Classifier: `{decision: accept|reject|needs_info|blocked, size?, reason, questions?, blocked_by?}`.
-  - Others: `{outcome: done|needs_info|failed, summary, questions?, tests?}`.
-  - Code reviewer: the same, plus `findings: [{severity: severe|moderate|minor, cause: design|implementation, title, detail, evidence, fix, file?, line?}]` (required when done).
+  - Classifier: `{decision: accept|reject|needs_info|blocked, size?, reason, questions?, blocked_by?, raise_blockers?: [{title, body}]}`.
+  - Others: `{outcome: done|needs_info|failed, summary, questions?, tests?}`. Design and Implementation may also return `outcome: blocked` with `blocked_by` or `raise_blockers` when the repository lets agents open tickets.
+  - Code reviewer: the same, plus `findings: [{severity: severe|moderate|minor, cause: design|implementation, title, detail, evidence, fix, consequence, file?, line?, repeat?}]` (required when done).
 - **Limits:** max turns and a time limit per agent; for API billing, `--max-budget-usd`.
 
 Flags: `--output-format stream-json --verbose --dangerously-skip-permissions --permission-prompts none --session-id <run id>`. Anything that would still prompt is denied rather than waited on.

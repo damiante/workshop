@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AllowanceView, Limits, Settings } from '../src/api-types.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
-import { allowanceBlock, clockTopics, thresholdBlock, dependencyBlock, inScope, isTransient, isUnclassified, modeBlock, priorityBlock, pickHost, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours } from '../src/scheduler/gates.ts';
+import { allowanceBlock, clockTopics, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
 
 const s = (over: Partial<Settings> = {}): Settings => ({ ...DEFAULT_SETTINGS, timezone: 'Australia/Melbourne', ...over });
 // 2026-10-13 is a Tuesday. Melbourne is UTC+11 (daylight time) on that date.
@@ -54,6 +54,7 @@ describe('allowance gate', () => {
     unknown: false,
     tokens: { fiveHour: 0, sevenDay: 0 },
     limits: { fiveHour: 70, weekly: 80 },
+    burndown: { enabled: false, ceiling: null, target: 97, otherPerHour: 0.15, workshopPerHour: null, duty: null, bound: null, basis: { otherHours: 0, workshopHours: 0 } },
     ...over,
   });
 
@@ -87,6 +88,15 @@ describe('allowance gate', () => {
     expect(allowanceBlock(a({ blockedUntil: now + 60_000 }), s(), now)).toMatch(/usage limit/);
   });
 
+  it("skips your limits for a ticket you let past them, but not Claude's or a stale reading", () => {
+    const over = a({ fiveHour: { pct: 95, resetsAt: null }, sevenDay: { pct: 95, resetsAt: null } });
+    expect(allowanceBlock(over, s(), now)).toMatch(/5-hour allowance at 95%/);
+    expect(allowanceBlock(over, s(), now, true)).toBeNull();
+    expect(allowanceBlock(a({ ...over, blockedUntil: now + 60_000 }), s(), now, true)).toMatch(/usage limit/);
+    expect(allowanceBlock(undefined, s(), now, true)).toBe('Checking allowance');
+    expect(allowanceBlock(a({ ...over, sampledAt: now - 11 * 60_000 }), s(), now, true)).toBe('Checking allowance');
+  });
+
   it('says which window is over the thresholds and when it resets, for pausing running agents', () => {
     const five = { pct: 74, resetsAt: now + 600_000 };
     const week = { pct: 81, resetsAt: now + 86400_000 };
@@ -97,16 +107,117 @@ describe('allowance gate', () => {
     expect(thresholdBlock({ fiveHour: { pct: 95, resetsAt: now - 1 }, sevenDay: null }, L, s(), now)).toBeNull();
     expect(thresholdBlock({ fiveHour: five, sevenDay: null }, { fiveHour: 80, weekly: 80 }, s(), now)).toBeNull();
   });
+
+  it('stops the weekly window at the lower of the set limit and the burndown, and names the line it hit', () => {
+    const L: Limits = { fiveHour: 70, weekly: 80 };
+    const w = (pct: number) => ({ fiveHour: null, sevenDay: { pct, resetsAt: now + 86400_000 } });
+    expect(thresholdBlock(w(52), L, s(), now, 50)?.reason).toMatch(/^Weekly allowance at 52%, over the burndown ceiling of 50%, resets /);
+    expect(thresholdBlock(w(49), L, s(), now, 50)).toBeNull();
+    // A burndown above the set limit leaves the set limit in charge.
+    expect(thresholdBlock(w(85), L, s(), now, 95)?.reason).toMatch(/^Weekly allowance at 85%, resets /);
+    expect(thresholdBlock(w(79), L, s(), now, 95)).toBeNull();
+  });
+
+  it('applies the burndown only when it is on, and never to a ticket you let past your limits', () => {
+    const on = (ceiling: number | null, enabled = true) => ({ ...a().burndown, enabled, ceiling });
+    expect(allowanceBlock(a({ burndown: on(40) }), s(), now)).toMatch(/over the burndown ceiling of 40%/);
+    expect(allowanceBlock(a({ burndown: on(40, false) }), s(), now)).toBeNull();
+    expect(allowanceBlock(a({ burndown: on(null) }), s(), now)).toBeNull();
+    expect(allowanceBlock(a({ burndown: on(40) }), s(), now, true)).toBeNull();
+    // A fresh reading from before the weekly reset needs a new one first.
+    const lastWeek = { sevenDay: { pct: 90, resetsAt: now - 60_000 } };
+    expect(allowanceBlock(a({ ...lastWeek, burndown: on(0.1) }), s(), now)).toBe('Checking allowance');
+    expect(allowanceBlock(a({ ...lastWeek, burndown: on(0.1, false) }), s(), now)).toBeNull();
+  });
 });
 
 describe('scheduling helpers', () => {
   it('picks the healthy host with the most free slots', () => {
-    expect(pickHost([])).toBeNull();
-    expect(pickHost([{ id: 1, healthy: true, available: true, slots: 1, busy: 1 }])).toBeNull();
-    expect(pickHost([{ id: 1, healthy: false, available: true, slots: 4, busy: 0 }, { id: 2, healthy: true, available: true, slots: 2, busy: 1 }])).toBe(2);
-    expect(pickHost([{ id: 1, healthy: true, available: true, slots: 2, busy: 1 }, { id: 2, healthy: true, available: true, slots: 3, busy: 0 }])).toBe(2);
-    expect(pickHost([{ id: 1, healthy: true, available: false, slots: 4, busy: 0 }])).toBeNull();
-    expect(pickHost([{ id: 1, healthy: true, available: false, slots: 4, busy: 0 }, { id: 2, healthy: true, available: true, slots: 1, busy: 0 }])).toBe(2);
+    const host = (id: number, slots: number, busy: number, more: Partial<HostLoad> = {}): HostLoad => ({ id, healthy: true, available: true, pools: { standard: { slots, busy, borrowed: 0 } }, ...more });
+    expect(place([])).toBeNull();
+    expect(place([host(1, 1, 1)])).toBeNull();
+    expect(place([host(1, 4, 0, { healthy: false }), host(2, 2, 1)])?.hostId).toBe(2);
+    expect(place([host(1, 2, 1), host(2, 3, 0)])?.hostId).toBe(2);
+    expect(place([host(1, 4, 0, { available: false })])).toBeNull();
+    expect(place([host(1, 4, 0, { available: false }), host(2, 1, 0)])?.hostId).toBe(2);
+  });
+
+  const pool = (slots: number, busy: number) => ({ slots, busy, borrowed: 0 });
+  const sizedHost = (id: number, small: [number, number], standard: [number, number], large?: [number, number]): HostLoad => ({
+    id,
+    healthy: true,
+    available: true,
+    pools: { small: pool(...small), standard: pool(...standard), ...(large && { large: pool(...large) }) },
+  });
+
+  it('lists the pools a size may use on a host, its own first and never a smaller one', () => {
+    const full = sizedHost(1, [1, 0], [1, 0], [1, 0]);
+    const noLarge = sizedHost(2, [1, 0], [1, 0]);
+    const plain: HostLoad = { id: 3, healthy: true, available: true, pools: { standard: pool(1, 0) } };
+    expect(slotsFor(full, 'small')).toEqual(['small', 'standard', 'large']);
+    expect(slotsFor(full, 'standard')).toEqual(['standard', 'large']);
+    expect(slotsFor(full, 'large')).toEqual(['large']);
+    expect(slotsFor(noLarge, 'small')).toEqual(['small', 'standard']);
+    expect(slotsFor(noLarge, 'large')).toEqual(['standard']);
+    expect(slotsFor({ pools: { standard: pool(1, 0), large: pool(1, 0) } }, 'small')).toEqual(['standard', 'large']);
+    for (const size of ['small', 'standard', 'large'] as const) expect(slotsFor(plain, size)).toEqual(['standard']);
+
+    expect(freeSlot(sizedHost(1, [1, 1], [1, 0], [1, 0]), 'small')).toBe('standard');
+    expect(freeSlot(sizedHost(1, [1, 1], [1, 1], [1, 0]), 'small')).toBe('large');
+    expect(freeSlot(sizedHost(1, [1, 0], [1, 0], [1, 1]), 'large')).toBeNull();
+    expect(freeSlot(sizedHost(1, [1, 0], [1, 0], [1, 0]), 'small')).toBe('small');
+  });
+
+  it('lets a size borrow a free larger slot when its own pool is full', () => {
+    const sized = sizedHost(1, [3, 1], [2, 2], [1, 1]);
+    const plain: HostLoad = { id: 2, healthy: true, available: true, pools: { standard: pool(1, 0) } };
+    expect(place([sized], 'small')).toEqual({ hostId: 1, slot: 'small' });
+    expect(place([sized], 'standard')).toBeNull();
+    expect(place([sized], 'large')).toBeNull();
+    // Small borrows standard, then large once standard is full.
+    expect(place([sizedHost(1, [1, 1], [1, 0], [1, 0])], 'small')).toEqual({ hostId: 1, slot: 'standard' });
+    expect(place([sizedHost(1, [1, 1], [1, 1], [1, 0])], 'small')).toEqual({ hostId: 1, slot: 'large' });
+    // Standard borrows large; large never squeezes into a smaller slot.
+    expect(place([sizedHost(1, [1, 0], [1, 1], [1, 0])], 'standard')).toEqual({ hostId: 1, slot: 'large' });
+    expect(place([sizedHost(1, [1, 0], [1, 0], [1, 1])], 'large')).toBeNull();
+    // A host with one pool runs every size in it.
+    expect(poolFor(plain, 'large')).toBe(plain.pools.standard);
+    for (const size of ['small', 'standard', 'large'] as const) expect(place([plain], size)).toEqual({ hostId: 2, slot: 'standard' });
+    expect(place([sized, plain], 'large')).toEqual({ hostId: 2, slot: 'standard' });
+    // Its own pool on any host comes before borrowing on any host.
+    const borrowable = sizedHost(1, [1, 1], [4, 0], [4, 0]);
+    const own = sizedHost(2, [1, 0], [1, 1]);
+    expect(place([borrowable, own], 'small')).toEqual({ hostId: 2, slot: 'small' });
+    expect(place([borrowable], 'small')).toEqual({ hostId: 1, slot: 'standard' });
+  });
+
+  it('leaves a larger slot to a larger ready candidate', () => {
+    const h = sizedHost(1, [1, 1], [1, 0], [1, 0]);
+    // Standard could borrow large too, so small leaves both to it.
+    expect(place([h], 'small', ['standard'])).toBeNull();
+    expect(place([h], 'small', ['standard', 'large'])).toBeNull();
+    expect(place([sizedHost(1, [1, 1], [1, 0])], 'small', ['standard'])).toBeNull();
+    // The waiting candidate itself still gets its own pool.
+    expect(place([h], 'standard', ['standard', 'small'])).toEqual({ hostId: 1, slot: 'standard' });
+    // A large candidate on a host without a large pool claims standard there.
+    expect(place([sizedHost(1, [1, 1], [1, 0])], 'small', ['large'])).toBeNull();
+    // A waiting small candidate claims nothing larger.
+    expect(place([h], 'small', ['small'])).toEqual({ hostId: 1, slot: 'standard' });
+  });
+
+  it('gives a slot two borrowers want to the larger one', () => {
+    // Small and standard full, one large slot free; small and standard ready, no large.
+    const h = sizedHost(1, [1, 1], [1, 1], [1, 0]);
+    const ready = ['small', 'small', 'small', 'standard', 'standard'] as const;
+    expect(place([h], 'standard', [...ready])).toEqual({ hostId: 1, slot: 'large' });
+    expect(place([h], 'small', [...ready])).toBeNull();
+    // Only small ready: it still borrows the large slot.
+    expect(place([h], 'small', ['small', 'small'])).toEqual({ hostId: 1, slot: 'large' });
+    // Standard and large ready, one large slot free: large gets it.
+    const full = sizedHost(1, [1, 0], [1, 1], [1, 0]);
+    const mixed = [...Array<'standard'>(5).fill('standard'), 'large', 'large'] as const;
+    expect(place([full], 'large', [...mixed])).toEqual({ hostId: 1, slot: 'large' });
+    expect(place([full], 'standard', [...mixed])).toBeNull();
   });
 
   it('finishes work in flight first', () => {
@@ -168,21 +279,10 @@ describe('hand pushes', () => {
 });
 
 describe('repository priority', () => {
-  it('counts only tickets the Classifier has yet to look at as unclassified', () => {
-    expect(isUnclassified([], true, [])).toBe(true);
-    for (const label of ['workshop/stage:design', 'workshop/stage:reclassify', 'workshop/skip', 'workshop/needs-info', 'workshop/failed']) {
-      expect(isUnclassified([label], true, [])).toBe(false);
-    }
-    expect(isUnclassified([], false, [])).toBe(false);
-    expect(isUnclassified([], true, ['#2'])).toBe(false);
-  });
-
-  it('is held only by strictly higher-priority repos, each named once', () => {
-    expect(priorityBlock(0, [])).toBeNull();
-    expect(priorityBlock(1, [{ repo: 'me/api', priority: 1 }, { repo: 'me/web', priority: 0 }])).toBeNull();
-    expect(priorityBlock(0, [{ repo: 'me/api', priority: 1 }])).toBe('Waiting for me/api to be classified first');
-    expect(priorityBlock(0, [{ repo: 'me/api', priority: 1 }, { repo: 'me/api', priority: 1 }])).toBe('Waiting for me/api to be classified first');
-    expect(priorityBlock(0, [{ repo: 'me/api', priority: 1 }, { repo: 'me/web', priority: 2 }])).toBe('Waiting for me/api and me/web to be classified first');
+  it('names strictly higher-priority repos once each, in queue order', () => {
+    expect(priorityAhead(0, [])).toEqual([]);
+    expect(priorityAhead(1, [{ repo: 'me/api', priority: 1 }, { repo: 'me/web', priority: 0 }])).toEqual([]);
+    expect(priorityAhead(0, [{ repo: 'me/web', priority: 2 }, { repo: 'me/api', priority: 1 }, { repo: 'me/web', priority: 2 }, { repo: 'me/app', priority: 0 }])).toEqual(['me/web', 'me/api']);
   });
 });
 
@@ -233,6 +333,11 @@ describe('publish retries', () => {
     }
   });
 
+  it('treats a GitHub rate limit as temporary', () => {
+    expect(isTransient({ status: 403, response: { headers: { 'x-ratelimit-remaining': '0' } } })).toBe(true);
+    expect(isTransient({ status: 403, response: { headers: { 'retry-after': '60' } } })).toBe(true);
+  });
+
   it('treats everything else as a real failure', () => {
     for (const err of [{ status: 422 }, { status: 403 }, new Error('The implementation agent finished without committing any changes.'), 'boom', null]) {
       expect(isTransient(err)).toBe(false);
@@ -241,5 +346,67 @@ describe('publish retries', () => {
 
   it('waits 1, 5 and 15 minutes, then every 30', () => {
     expect([0, 1, 2, 3, 4, 5].map(publishRetryMinutes)).toEqual([1, 5, 15, 30, 30, 30]);
+  });
+});
+
+describe('implicitPriority', () => {
+  const node = (key: string, blockers: string[] = [], prioritised = false) => ({ key, blockers, prioritised });
+  const of = (map: Map<string, string[]>) => Object.fromEntries(map);
+
+  it('follows a chain from the prioritised ticket', () => {
+    expect(of(implicitPriority([node('r#b', ['r#a'], true), node('r#a', ['r#c']), node('r#c')]))).toEqual({ 'r#a': ['r#b'], 'r#c': ['r#b'] });
+  });
+
+  it('reaches each ticket of a diamond once', () => {
+    const map = implicitPriority([node('r#d', ['r#b', 'r#c'], true), node('r#b', ['r#a']), node('r#c', ['r#a']), node('r#a')]);
+    expect(of(map)).toEqual({ 'r#a': ['r#d'], 'r#b': ['r#d'], 'r#c': ['r#d'] });
+  });
+
+  it('ends on a cycle without listing a ticket for itself', () => {
+    expect(of(implicitPriority([node('r#a', ['r#b']), node('r#b', ['r#a'], true)]))).toEqual({ 'r#a': ['r#b'] });
+  });
+
+  it('skips blockers it does not know', () => {
+    expect(of(implicitPriority([node('r#b', ['x#1', 'r#a'], true), node('r#a', ['x#2'])]))).toEqual({ 'r#a': ['r#b'] });
+  });
+
+  it('lists every prioritised ticket that waits on a shared blocker, sorted and once', () => {
+    const map = implicitPriority([node('r#c', ['r#a', 'r#b'], true), node('r#b', ['r#a'], true), node('r#a')]);
+    expect(of(map)).toEqual({ 'r#a': ['r#b', 'r#c'], 'r#b': ['r#c'] });
+  });
+
+  it('gives nothing without a prioritised ticket', () => {
+    expect(implicitPriority([node('r#b', ['r#a']), node('r#a')]).size).toBe(0);
+  });
+});
+
+describe('waitingCounts', () => {
+  const node = (key: string, blockers: string[] = []) => ({ key, blockers });
+  const of = (map: Map<string, number>) => Object.fromEntries(map);
+
+  it('counts a chain transitively', () => {
+    // r#a waits on r#b, which waits on r#c.
+    expect(of(waitingCounts([node('r#a', ['r#b']), node('r#b', ['r#c']), node('r#c')]))).toEqual({ 'r#c': 2, 'r#b': 1 });
+  });
+
+  it('counts each dependent of a diamond once', () => {
+    const map = waitingCounts([node('r#d', ['r#b', 'r#c']), node('r#b', ['r#a']), node('r#c', ['r#a']), node('r#a')]);
+    expect(of(map)).toEqual({ 'r#a': 3, 'r#b': 1, 'r#c': 1 });
+  });
+
+  it('ends on a cycle without counting a ticket for itself', () => {
+    expect(of(waitingCounts([node('r#a', ['r#b']), node('r#b', ['r#a']), node('r#c', ['r#c'])]))).toEqual({ 'r#a': 1, 'r#b': 1 });
+  });
+
+  it('skips blockers it does not know', () => {
+    expect(of(waitingCounts([node('r#b', ['x#1', 'r#a']), node('r#a', ['x#2'])]))).toEqual({ 'r#a': 1 });
+  });
+
+  it('counts across repositories', () => {
+    expect(of(waitingCounts([node('r/app#1', ['x/lib#5']), node('r/app#2', ['x/lib#5', 'x/lib#5']), node('x/lib#5')]))).toEqual({ 'x/lib#5': 2 });
+  });
+
+  it('gives nothing without links', () => {
+    expect(waitingCounts([node('r#a'), node('r#b')]).size).toBe(0);
   });
 });

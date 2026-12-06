@@ -1,4 +1,4 @@
-import type { AllowanceView, Limits, Topic, Push, RepoSelection, Settings, UsageWindow } from '../api-types.ts';
+import { AGENT_SIZES, type AgentSize, type AllowanceView, type Limits, type Topic, type Push, type RepoSelection, type Settings, type UsageWindow } from '../api-types.ts';
 import { label, nextStep, parseLabels, type Step } from '../workflow/labels.ts';
 
 /** Whether Workshop may work on a ticket: always for a whole-backlog repository, otherwise only when nominated. */
@@ -8,10 +8,23 @@ export function inScope(selection: RepoSelection, labels: string[]): boolean {
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
 export function localTime(now: Date, timeZone: string): { day: number; minutes: number } {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now);
+  let format = formatters.get(timeZone);
+  if (!format) {
+    format = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    formatters.set(timeZone, format);
+  }
+  const parts = format.formatToParts(now);
   const part = (type: string) => parts.find((p) => p.type === type)!.value;
   return { day: WEEKDAYS.indexOf(part('weekday')), minutes: Number(part('hour')) * 60 + Number(part('minute')) };
+}
+
+/** Local midnight today in the time zone, as epoch milliseconds. */
+export function startOfDay(now: number, timeZone: string) {
+  const { minutes } = localTime(new Date(now), timeZone);
+  return now - minutes * 60_000 - (now % 60_000);
 }
 
 const toMinutes = (hhmm: string) => {
@@ -50,25 +63,41 @@ const used = (w: UsageWindow | null, now: number) => (!w || (w.resetsAt !== null
 
 export const ALLOWANCE_MAX_AGE_MS = 10 * 60_000;
 
-/** Why the subscription allowance blocks a launch right now, or null. */
-export function allowanceBlock(a: AllowanceView | undefined, s: Settings, now: number): string | null {
+/**
+ * Why the subscription allowance blocks a launch right now, or null. With `ignoreLimits` (a ticket you let
+ * past your limits) only a limit Claude reported and a missing or stale reading hold it.
+ */
+export function allowanceBlock(a: AllowanceView | undefined, s: Settings, now: number, ignoreLimits = false): string | null {
   if (a?.blockedUntil && a.blockedUntil > now) return `Claude reported you're at or near a usage limit; resumes ${formatTime(a.blockedUntil, s.timezone, now)}`;
   if (!a?.sampledAt || now - a.sampledAt > ALLOWANCE_MAX_AGE_MS) return 'Checking allowance';
-  return thresholdBlock(a, a.limits, s, now)?.reason ?? null;
+  if (ignoreLimits) return null;
+  // Just after the weekly reset the reading is from last week: it reads 0% and the line is near 0, so without a
+  // new reading every free slot would start at once.
+  if (a.burndown?.enabled && a.sevenDay?.resetsAt != null && a.sevenDay.resetsAt <= now) return 'Checking allowance';
+  const burndown = a.burndown?.enabled ? a.burndown.ceiling : null;
+  return thresholdBlock(a, a.limits, s, now, burndown)?.reason ?? null;
 }
 
-/** Which usage window is over this subscription's limits, or null. Launches and running agents both stop on it. */
+/**
+ * Which usage window is over this subscription's limits, or null. Launches and running agents both stop on it.
+ * With a `burndown` line, the weekly window stops at the lower of it and the set limit.
+ */
 export function thresholdBlock(
   w: { fiveHour: UsageWindow | null; sevenDay: UsageWindow | null },
   limits: Limits,
   s: Pick<Settings, 'timezone'>,
   now: number,
+  burndown: number | null = null,
 ): { reason: string; resetsAt: number | null } | null {
   const resets = (u: UsageWindow | null) => (u?.resetsAt ? `, resets ${formatTime(u.resetsAt, s.timezone, now)}` : '');
   const five = used(w.fiveHour, now);
   if (five > limits.fiveHour) return { reason: `5-hour allowance at ${Math.round(five)}%${resets(w.fiveHour)}`, resetsAt: w.fiveHour?.resetsAt ?? null };
   const week = used(w.sevenDay, now);
-  if (week > limits.weekly) return { reason: `Weekly allowance at ${Math.round(week)}%${resets(w.sevenDay)}`, resetsAt: w.sevenDay?.resetsAt ?? null };
+  const resetsAt = w.sevenDay?.resetsAt ?? null;
+  if (burndown !== null && burndown < limits.weekly && week > burndown) {
+    return { reason: `Weekly allowance at ${Math.round(week)}%, over the burndown ceiling of ${Math.round(burndown)}%${resets(w.sevenDay)}`, resetsAt };
+  }
+  if (week > limits.weekly) return { reason: `Weekly allowance at ${Math.round(week)}%${resets(w.sevenDay)}`, resetsAt };
   return null;
 }
 
@@ -93,15 +122,58 @@ export interface HostLoad {
   healthy: boolean;
   /** Switched on for new agents. Off keeps the host connected and its running agents going. */
   available: boolean;
-  slots: number;
-  busy: number;
+  /** Slots and running agents by size. Small and large are present only when the host keeps slots for them. */
+  pools: Partial<Record<AgentSize, Pool>> & { standard: Pool };
 }
 
-/** The healthy, available host with the most free slots. */
-export function pickHost(hosts: HostLoad[]): number | null {
-  const free = hosts.filter((h) => h.healthy && h.available && h.busy < h.slots);
-  free.sort((a, b) => b.slots - b.busy - (a.slots - a.busy) || a.id - b.id);
-  return free[0]?.id ?? null;
+export interface Pool {
+  slots: number;
+  busy: number;
+  /** Runs of a smaller size holding slots here because they borrowed them. */
+  borrowed: number;
+}
+
+/** The pool an agent of this size runs in on a host: its own when the host keeps one, otherwise the standard one. */
+export const poolFor = (h: Pick<HostLoad, 'pools'>, size: AgentSize): Pool => h.pools[size] ?? h.pools.standard;
+
+/**
+ * The pools an agent of this size may use on a host, its own first: its size's when the host keeps
+ * one (standard otherwise), then the larger pools the host keeps. Never a smaller one.
+ */
+export function slotsFor(h: Pick<HostLoad, 'pools'>, size: AgentSize): AgentSize[] {
+  const own = h.pools[size] ? size : 'standard';
+  return [own, ...AGENT_SIZES.filter((k) => AGENT_SIZES.indexOf(k) > AGENT_SIZES.indexOf(own) && h.pools[k])];
+}
+
+const rank = (size: AgentSize) => AGENT_SIZES.indexOf(size);
+
+const free = (h: Pick<HostLoad, 'pools'>, slot: AgentSize) => h.pools[slot]!.slots - h.pools[slot]!.busy;
+
+/** The first pool with a free slot for an agent of this size on a host, its own first, or null. */
+export function freeSlot(h: Pick<HostLoad, 'pools'>, size: AgentSize): AgentSize | null {
+  return slotsFor(h, size).find((slot) => free(h, slot) > 0) ?? null;
+}
+
+/**
+ * Where an agent of this size starts: a healthy, available host and the pool it holds there. Its own
+ * pool on any host comes first (the host with the most free, then the lowest id). Only when every one
+ * is full does it borrow the next larger pool, then the one after. A borrower skips a pool that a
+ * larger ready candidate (a size in `waiting`) could use on that host, as its own or by borrowing,
+ * so the larger job gets a contested slot first. Same-size and smaller candidates don't hold it back.
+ */
+export function place(hosts: HostLoad[], size: AgentSize = 'standard', waiting: AgentSize[] = []): { hostId: number; slot: AgentSize } | null {
+  const usable = hosts.filter((h) => h.healthy && h.available);
+  for (let round = 0; round < AGENT_SIZES.length; round++) {
+    const options = usable.flatMap((h) => {
+      const slot = slotsFor(h, size)[round];
+      if (!slot || free(h, slot) <= 0) return [];
+      if (round > 0 && waiting.some((w) => rank(w) > rank(size) && slotsFor(h, w).includes(slot))) return [];
+      return [{ hostId: h.id, slot, free: free(h, slot) }];
+    });
+    options.sort((a, b) => b.free - a.free || a.hostId - b.hostId);
+    if (options[0]) return { hostId: options[0].hostId, slot: options[0].slot };
+  }
+  return null;
 }
 
 /** "#2", "#2 and #5", "#2, #5 and #7". */
@@ -114,17 +186,65 @@ export function dependencyBlock(refs: string[]): string | null {
   return refs.length ? `Depends on ${joinRefs(refs)}` : null;
 }
 
-/** A ticket the Classifier still has to look at: no stage yet, and nothing it waits on. */
-export function isUnclassified(labels: string[], open: boolean, blockers: string[]): boolean {
-  if (blockers.length) return false;
-  const step = nextStep(parseLabels(labels), open);
-  return step?.kind === 'agent' && step.agent === 'classifier' && step.mode === 'normal';
+/** For each ticket, the explicitly prioritised tickets that wait on it, directly or through others (sorted). Keys are `owner/repo#n`, lower case. */
+export function implicitPriority(nodes: { key: string; prioritised: boolean; blockers: string[] }[]): Map<string, string[]> {
+  const byKey = new Map(nodes.map((n) => [n.key, n]));
+  const found = new Map<string, Set<string>>();
+  for (const root of nodes) {
+    if (!root.prioritised) continue;
+    // Iterative DFS with its own visited set, so cycles and shared blockers end.
+    const seen = new Set([root.key]);
+    const stack = [...root.blockers];
+    while (stack.length) {
+      const key = stack.pop()!;
+      const node = byKey.get(key);
+      if (!node || seen.has(key)) continue;
+      seen.add(key);
+      if (!found.has(key)) found.set(key, new Set());
+      found.get(key)!.add(root.key);
+      stack.push(...node.blockers);
+    }
+  }
+  return new Map([...found].map(([k, v]) => [k, [...v].sort()]));
 }
 
-/** Why unclassified tickets in higher-priority repos hold a ticket back, or null. */
-export function priorityBlock(priority: number, waiting: { repo: string; priority: number }[]): string | null {
-  const names = [...new Set(waiting.filter((w) => w.priority > priority).map((w) => w.repo))];
-  return names.length ? `Waiting for ${joinRefs(names)} to be classified first` : null;
+/**
+ * The higher-priority repos whose queued tickets go ahead of one in a repo of this priority. It only
+ * orders the queue: a ticket that fits a free slot nothing ahead of it can use still starts.
+ */
+export function priorityAhead(priority: number, queued: { repo: string; priority: number }[]): string[] {
+  return [...new Set(queued.filter((q) => q.priority > priority).map((q) => q.repo))];
+}
+
+/**
+ * How many distinct open tickets wait on each ticket, directly or through others. Keys and blockers
+ * are `refKey`s; blockers Workshop doesn't know are skipped, and in a cycle no ticket counts itself.
+ * Only tickets something waits on are in the result.
+ */
+export function waitingCounts(nodes: { key: string; blockers: string[] }[]): Map<string, number> {
+  const known = new Set(nodes.map((n) => n.key));
+  const dependents = new Map<string, string[]>();
+  for (const n of nodes) {
+    for (const b of new Set(n.blockers)) {
+      if (!known.has(b) || b === n.key) continue;
+      if (!dependents.has(b)) dependents.set(b, []);
+      dependents.get(b)!.push(n.key);
+    }
+  }
+  const counts = new Map<string, number>();
+  for (const root of dependents.keys()) {
+    // Iterative DFS over the reverse edges, with its own visited set, so cycles and diamonds end.
+    const seen = new Set([root]);
+    const stack = [...dependents.get(root)!];
+    while (stack.length) {
+      const key = stack.pop()!;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      stack.push(...(dependents.get(key) ?? []));
+    }
+    counts.set(root, seen.size - 1);
+  }
+  return counts;
 }
 
 /** Finish work in flight before starting new work. */
@@ -183,11 +303,19 @@ export const publishRetryMinutes = (retries: number) => PUBLISH_RETRY_MIN[Math.m
 export const PUBLISH_GIVE_UP_MS = 6 * 3600_000;
 const NETWORK_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT']);
 
-/** A GitHub 5xx or 429, or a network error: worth retrying later rather than failing the run. */
+/** GitHub refused for its rate limit: a 429, or a 403 that says the quota is used up or to retry later. */
+export function isRateLimited(err: unknown): boolean {
+  const e = err as { status?: unknown; response?: { headers?: Record<string, unknown> } } | null;
+  if (e?.status === 429) return true;
+  const h = e?.response?.headers ?? {};
+  return e?.status === 403 && (String(h['x-ratelimit-remaining']) === '0' || h['retry-after'] !== undefined);
+}
+
+/** A GitHub 5xx or rate limit, or a network error: worth retrying later rather than failing the run. */
 export function isTransient(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false;
   const e = err as { status?: unknown; code?: unknown; name?: unknown; cause?: unknown };
-  if (typeof e.status === 'number') return e.status >= 500 || e.status === 429;
+  if (typeof e.status === 'number') return e.status >= 500 || isRateLimited(err);
   const cause = typeof e.cause === 'object' && e.cause !== null ? (e.cause as { code?: unknown }).code : undefined;
   return NETWORK_CODES.has(String(e.code)) || NETWORK_CODES.has(String(cause)) || e.name === 'TimeoutError';
 }

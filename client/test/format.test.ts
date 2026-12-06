@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RunView } from '../../server/src/api-types.ts';
-import { runStatus, taskState } from '../src/format.ts';
+import { clock, runStatus, taskState, tokens, when } from '../src/format.ts';
 
 describe('runStatus', () => {
   it('tells the reasons a run is paused apart', () => {
@@ -23,5 +23,26 @@ describe('taskState', () => {
   it("shows a run that failed or was stopped after the agent reported by how it ended", () => {
     expect(taskState({ closed: false, latest: run({ status: 'failed' }) })).toEqual({ label: 'Failed', tone: 'error' });
     expect(taskState({ closed: false, latest: run({ status: 'cancelled' }) }).label).toBe('Stopped');
+  });
+});
+
+describe('tokens', () => {
+  it('groups counts into thousands, millions and billions', () => {
+    expect(tokens(null)).toBe(null);
+    expect(tokens(950)).toBe('950 tokens');
+    expect(tokens(12_400)).toBe('12k tokens');
+    expect(tokens(134_700_000)).toBe('134.7M tokens');
+    expect(tokens(1_045_400_000)).toBe('1.05B tokens');
+    expect(tokens(1_040_000_000)).toBe('1.04B tokens');
+  });
+});
+
+describe('when', () => {
+  it('is a clock time within 6 days and has the date further out', () => {
+    const now = Date.now();
+    expect(when(now + 3600_000, now)).toBe(clock(now + 3600_000));
+    const far = new Date(now + 20 * 86400_000);
+    expect(when(far.getTime(), now)).toContain(String(far.getDate()));
+    expect(when(far.getTime(), now)).not.toBe(clock(far.getTime()));
   });
 });

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { AgentName, Billing } from '../api-types.ts';
+import type { AgentName, AgentSize, Billing } from '../api-types.ts';
 import { getAgent, promptFor, type AgentRow } from '../agents.ts';
 import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, DEFAULT_LIMITS, recordLimit, recordProbe } from '../allowance.ts';
@@ -7,44 +7,56 @@ import { config } from '../config.ts';
 import { all, run } from '../db.ts';
 import { publish } from '../events.ts';
 import { hitUsageLimit, readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
-import type { DockerConfig } from '../providers/docker/index.ts';
+import { limitsFor, type DockerConfig } from '../providers/docker/index.ts';
 import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
-import type { ContainerState, Environment, StepSpec } from '../providers/types.ts';
+import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
 import { collectAgentMedia, deleteMedia, fetchTicketImages, listMedia, mediaFiles, warn, type IssueImage } from '../media.ts';
 import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, taskResultOf, type RunRow } from '../runs.ts';
 import { getSettings } from '../settings.ts';
-import { recordSpend } from '../spend.ts';
+import { addTurns, setDiff } from '../run-stats.ts';
+import { estimateCost, recordSpend } from '../spend.ts';
 import { getTask, taskDocPath, touchTask, type TaskRow } from '../tasks.ts';
 import {
+  addLinks,
   branchOf,
   docPathOf,
   editLabels,
   getRepo,
   getTicket,
+  blockersOf,
   handoffOf,
   isAllowedAuthor,
   labelsOf,
   linkRef,
   markRunning,
   MAX_ATTEMPTS,
+  raisedOf,
+  refKey,
+  partsOf,
   repoRef,
   rescueOf,
   reworkOf,
   setBlockers,
   sourceFor,
+  splitDepth,
   vcsFor,
+  type Raised,
   type RepoRow,
   type TicketRow,
 } from '../tickets.ts';
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
-import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
-import { parseResult, schemaFor, taskSchemaFor, type AgentResult, type Handoff, type Rescue, type WorkResult } from '../workflow/schemas.ts';
+import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
+import { BLOCKING_AGENTS, isLarge, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
+import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
 import { check } from '../http/util.ts';
-import { ALLOWANCE_MAX_AGE_MS, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
+import { ALLOWANCE_MAX_AGE_MS, formatTime, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
 import { advanceMerge } from './merge.ts';
+import { checkRaiseRate, MAX_RAISED_BODY, MAX_RAISED_TITLE, sameTitle, score, storeCreated } from './raise.ts';
+
+export { checkRaiseRate };
 
 // A run moves starting (prepare) → running (claude) → publishing (push + ticket updates) → succeeded.
 // Each step is a container on the run's volume. Status, step and container id are persisted, so after
@@ -53,17 +65,33 @@ import { advanceMerge } from './merge.ts';
 type StepName = 'prepare' | 'run' | 'publish';
 
 class HostUnreachable extends Error {}
+/** The agent used up its turns or its time without finishing. */
+class LimitReached extends Error {}
+
+/** Whether the Classifier may break this ticket into smaller ones, and whether it has to. Never, with the setting off. */
+function splitRule(t: TicketRow, mode: 'normal' | 'delta'): SplitRule {
+  const allowed = getSettings().splitTickets && mode === 'normal' && !t.pr_number && splitDepth(t) < MAX_SPLIT_DEPTH;
+  return { allowed, required: allowed && labelsOf(t).includes(label.tooBig) };
+}
 
 const USAGE_RECORD_MS = 30_000;
 /** How long a run over its subscription's limits may wait for its open tool calls (a long subagent) before it's stopped anyway. */
 export const PAUSE_GRACE_MS = 10 * 60_000;
+/**
+ * How long the run container may stay up after the agent returns its result while no background task is listed.
+ * `claude -p` can linger after its result, and the result is all Workshop needs, so it then stops the container.
+ */
+export const RESULT_GRACE_MS = 5_000;
 const driving = new Set<string>();
 export const isDriving = (id: string) => driving.has(id);
 /** Running agents' "a pause was just requested" callbacks, so a request acts at once when the agent is between turns. */
 const pauseSignals = new Map<string, () => void>();
 
 let settled = () => {};
-/** Called whenever a run stops being driven (the scheduler uses it to look for the next job). */
+/**
+ * Called whenever a run frees its slot: its containers exit or it fails, publishes, pauses, waits to publish again
+ * or is cancelled. The scheduler uses it to look for the next job. Not called when only the host is out of reach.
+ */
 export function onRunSettled(fn: () => void) {
   settled = fn;
 }
@@ -177,15 +205,15 @@ async function runContainer(
   const reattached = Boolean(id);
   if (!id) {
     const spec = await makeSpec();
-    const memoryGb = ctx.host.cfg.memoryGb;
+    const limits = limitsFor(ctx.host.cfg, ctx.run.size ?? 'standard');
     await ctx.env.ensureImage(ctx.image);
     id = await ctx.env.start({
       ...spec,
       image: ctx.image,
       volume: ctx.run.volume ?? undefined,
       labels: { ...ctx.labels, 'workshop.step': step },
-      cpus: ctx.host.cfg.cpus,
-      memoryMb: memoryGb ? memoryGb * 1024 : undefined,
+      cpus: limits.cpus,
+      memoryMb: limits.memoryGb ? Math.round(limits.memoryGb * 1024) : undefined,
     });
     const startedAt = Date.now();
     setRun(ctx.run.id, { step, container_id: id, step_started_at: startedAt });
@@ -230,6 +258,8 @@ async function prepareSpec(ctx: Ctx) {
       CLEAN_URL: access.cleanUrl,
       BRANCH: branchFor(ctx),
       BASE_BRANCH: ctx.repo.default_branch,
+      // Reviewers judge the change as it was made, not a merge of the base into it.
+      MERGE_BASE: ctx.run.agent === 'code-review' || ctx.run.agent === 'design-review' ? '' : '1',
       GIT_NAME: access.name,
       GIT_EMAIL: access.email,
     },
@@ -249,7 +279,10 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     MAX_BUDGET_USD: r.billing === 'api' ? String(getSettings().apiRunCapUsd) : '',
     RESUME: r.resumes > 0 ? '1' : '',
   };
-  const files: Record<string, string | Buffer> = { '.workshop/': '', '.workshop/schema.json': JSON.stringify(ctx.task ? taskSchemaFor(r.agent) : schemaFor(r.agent)) };
+  // A task run has no ticket to raise from, and its own result schema.
+  const blockers = ctx.ticket ? mayRaiseBlockers(ctx.repo, ctx.ticket, r.agent) : false;
+  const schema = ctx.task ? taskSchemaFor(r.agent) : schemaFor(r.agent, { noticed: ctx.ticket ? mayRaise(ctx.repo, ctx.ticket, r.agent) : false, blockers });
+  const files: Record<string, string | Buffer> = { '.workshop/': '', '.workshop/schema.json': JSON.stringify(schema) };
   if (r.resumes === 0 && ctx.task) {
     // A task run: the task, its earlier runs' instructions and outcomes, and the owner's instructions. No ticket or media.
     const task = ctx.task;
@@ -290,17 +323,24 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const branch = branchOf(t);
     const docPath = docPathOf(t);
     const rescue = rescueOf(t);
-    const openTickets =
-      r.agent === 'classifier'
-        ? all<{ number: number; title: string; body: string; author: string }>(
-            "SELECT number, title, body, author FROM tickets WHERE repo_id = ? AND state = 'open' AND id != ? ORDER BY updated_at DESC",
-            ctx.repo.id,
-            t.id,
-          ).filter((o) => isAllowedAuthor(o.author))
-        : undefined;
+    // The Classifier sees the most recent in its prompt; it and agents that may raise prerequisites get all of them in the index.
+    const indexed = r.agent === 'classifier' || (blockers && BLOCKING_AGENTS.includes(r.agent));
+    const open = indexed
+      ? all<{ number: number; title: string; body: string; author: string; labels: string }>(
+          "SELECT number, title, body, author, labels FROM tickets WHERE repo_id = ? AND state = 'open' AND id != ? ORDER BY updated_at DESC",
+          ctx.repo.id,
+          t.id,
+        ).filter((o) => isAllowedAuthor(o.author))
+      : [];
+    if (indexed) {
+      files[INDEX_PATH.replace('/work/', '')] = open
+        .map((o) => JSON.stringify({ number: o.number, title: o.title, labels: JSON.parse(o.labels), body: o.body.slice(0, INDEX_BODY) }) + '\n')
+        .join('');
+    }
+    const openTickets = r.agent === 'classifier' ? open : undefined;
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL]);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent) })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined })}\n\n${environment}`;
     files['.workshop/prompt.md'] = taskPrompt({
       agent: r.agent,
       mode: r.mode,
@@ -313,14 +353,20 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       omittedComments: comments.length - included.length,
       review: review.map((x) => ({ ...x, body: local(x.body) })),
       openTickets,
+      indexed: indexed ? open.length : undefined,
+      raiseBlockers: blockers && r.agent === 'classifier',
       ui: Boolean(t.ui),
       media: stored.map((m) => ({ name: m.name, source: m.source, runId: m.run_id, caption: m.caption })),
       rescue: r.agent === 'merge' && parseLabels(labels).stage === 'reconcile' && rescue ? { branch: rescue.branch, agent: rescue.agent, summary: rescue.result.summary } : undefined,
       rework: reworkOf(t) ?? undefined,
+      reworkOn: ctx.repo.rework_on,
+      split: r.agent === 'classifier' ? splitRule(t, r.mode) : undefined,
     });
     Object.assign(files, mediaFiles(t.id));
   }
-  return { cmd: ['run'], env, files };
+  // An agent that isn't Claude Code (Codex) runs through its provider's own command, on the same files.
+  const own = modelsOf(model).step?.('run');
+  return own ? { ...own, env: { ...env, ...own.env }, files } : { cmd: ['run'], env, files };
 }
 
 async function publishSpec(ctx: Ctx) {
@@ -352,7 +398,10 @@ const summarize = (r: AgentResult) => {
       : r.decision === 'reject'
         ? 'Declined'
         : r.decision === 'blocked'
-          ? `Waiting for ${joinRefs((r.blocked_by ?? []).map((n) => `#${n}`))}`
+          ? `Waiting for ${joinRefs([
+              ...(r.blocked_by ?? []).map((n) => `#${n}`),
+              ...(r.raise_blockers?.length ? [`${r.raise_blockers.length} new ticket${r.raise_blockers.length === 1 ? '' : 's'}`] : []),
+            ])}`
           : 'Asked questions';
   return `${what}: ${r.reason}`;
 };
@@ -393,10 +442,13 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   // which other runs and probes keep current.
   const overThreshold = () => {
     if (r.billing !== 'subscription' || claude.result) return null;
+    if (ctx.ticket?.bypass_limits) return null; // you let this ticket past your limits
     const s = getSettings();
     const now = Date.now();
     const stored = r.model_connection_id ? allowanceOf(r.model_connection_id) : null;
     const limits = stored?.limits ?? DEFAULT_LIMITS;
+    // The weekly burndown line only holds launches: pausing a running agent for it would rebuild its prompt cache
+    // each time the line catches up. The 5-hour and weekly limits you set still pause it.
     const own = claude.usage ? thresholdBlock(claude.usage, limits, s, now) : null;
     if (own || !stored) return own;
     return stored.sampledAt && now - stored.sampledAt <= ALLOWANCE_MAX_AGE_MS ? thresholdBlock(stored, limits, s, now) : null;
@@ -440,6 +492,8 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   // Set while this segment continues a session another subscription started, until its first turn boundary.
   let switched = r.switched_from !== null;
   let trailing: NodeJS.Timeout | undefined;
+  // Stops the container once the result is in, nothing is running in the background, and the rest of the output has had time to flush.
+  let lingering: NodeJS.Timeout | undefined;
   // A new session records the limits it starts with; a re-attach keeps the ones it has.
   if (!(r.step === 'run' && r.container_id)) {
     setRun(r.id, { max_turns: agent.max_turns, timeout_min: agent.timeout_min });
@@ -482,17 +536,33 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
       } else if (claude.activity && claude.activity !== before) {
         activity.set(r.id, claude.activity);
         // Throttled, but never drop the latest change: a trailing publish catches up once the window ends.
+        // Only the activity text changed, so only the views that show it refetch.
         const wait = lastPublished + 3000 - Date.now();
         if (wait <= 0) {
           lastPublished = Date.now();
-          publish('runs');
+          publish('activity');
         } else if (!trailing) {
           trailing = setTimeout(() => {
             trailing = undefined;
             lastPublished = Date.now();
-            publish('runs');
+            publish('activity');
           }, wait);
         }
+      }
+      // Once the result is in and nothing the agent started is still running, stop the container: `claude -p`
+      // would otherwise wait on it. While a task is listed, a later result may replace this one, so wait.
+      // Also after a re-attach: a container that never exited is still holding the slot. Once a new turn starts
+      // after the result, wait for that turn's own result: stopping it mid-way would publish the stale one.
+      if (claude.result && !claude.superseded && !claude.backgroundTasks?.length) {
+        lingering ??= setTimeout(() => {
+          const id = getRun(r.id)?.container_id;
+          if (!id) return;
+          appendLog(r.id, { step: 'workshop', stream: 'stdout', text: 'Workshop stopped the container: the agent had returned its result, but Claude Code was still running.' });
+          void ctx.env.kill(id).catch(() => {});
+        }, RESULT_GRACE_MS);
+      } else if (lingering) {
+        clearTimeout(lingering);
+        lingering = undefined;
       }
     },
     timeoutMin * 60_000,
@@ -500,29 +570,33 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   // Record what the run reported even if the container failed.
   const state = await running.finally(() => {
     clearTimeout(grace);
+    clearTimeout(lingering);
     pauseSignals.delete(r.id);
     recordUsage();
   });
   clearTimeout(trailing);
   activity.delete(r.id);
   publish('runs');
-  if (getRun(r.id)!.status !== 'running') return false; // stopped while it ran
   const res = claude.result;
-  setRun(r.id, { exit_code: state.exitCode });
+  // A session that was killed or paused prints no result, so its usage comes from the responses counted on the way.
+  addTurns(r.id, res?.turns ?? claude.ownResponses ?? 0);
   if (res) recordSpend(r, res);
+  else if (claude.spent?.responses) recordSpend(r, { ...claude.spent, costUsd: estimateCost(r.model, claude.spent.inputTokens + claude.spent.outputTokens) });
+  if (getRun(r.id)!.status !== 'running') return false; // stopped while it ran
+  setRun(r.id, { exit_code: state.exitCode });
 
   if (claude.limit && r.model_connection_id) recordLimit(r.model_connection_id, claude.limit.resetsAt ?? Date.now() + 3600_000);
   if (pausedFor && res?.structured === undefined) {
-    // Killed between turns, so the session resumes cleanly. A killed segment prints no result, so its
-    // tokens and cost don't reach the spend ledger: acceptable for subscription runs, an undercount for
-    // API runs you pause by hand (see docs/workshop/80-feature-manual-pause.md).
+    // Killed between turns, so the session resumes cleanly. A killed segment prints no result; its usage was
+    // recorded above from the responses counted on the way (output and cost as estimates).
     setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: pausedFor.resetsAt, pause_reason: pausedFor.kind, pause_requested_at: null });
     if (ctx.ticket) await markRunning(ctx.ticket, false);
     return false;
   }
   if (state.oomKilled) {
     raiseAlert('warning', 'container-killed', `${ctx.what}: the ${name} agent ran out of memory on ${ctx.host.name}.`, `run:${r.id}`);
-    throw new Error(`Ran out of memory (limit ${ctx.host.cfg.memoryGb ?? '?'} GB per agent on ${ctx.host.name}).`);
+    const size = r.size ?? 'standard';
+    throw new Error(`Ran out of memory (limit ${limitsFor(ctx.host.cfg, size).memoryGb ?? '?'} GB per ${size} agent on ${ctx.host.name}).`);
   }
   if (hitUsageLimit(claude)) {
     setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: claude.limit?.resetsAt ?? Date.now() + 3600_000, pause_reason: 'limit' });
@@ -539,14 +613,14 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     raiseAlert('error', 'claude-auth', 'Claude rejected the credentials Workshop used. For a subscription, run "claude setup-token" again and update the Claude connection.', `model:${r.model_connection_id}`);
   }
   if (!res) {
-    if (state.timedOut) throw new Error(`Stopped after the ${timeoutMin}-minute time limit.`);
+    if (state.timedOut) throw new LimitReached(`Stopped after the ${timeoutMin}-minute time limit.`);
     if (state.exitCode === 137 || state.exitCode === 143) {
       raiseAlert('warning', 'container-killed', `${ctx.what}: the ${name} container was killed on ${ctx.host.name} (exit ${state.exitCode}).`, `run:${r.id}`);
     }
     throw new Error(`Claude Code exited (code ${state.exitCode}) without a result. See the run log.`);
   }
-  if (res.isError) throw new Error(describeError(res, maxTurns));
-  const parsed = parseResult(r.agent, res.structured);
+  if (res.isError) throw new (res.subtype === 'error_max_turns' ? LimitReached : Error)(describeError(res, maxTurns));
+  const parsed = parseResult(r.agent, res.structured, r.agent === 'classifier' ? splitRule(ctx.ticket!, r.mode) : undefined);
   if (typeof parsed === 'string') throw new Error(`The agent's result was invalid: ${parsed}`);
   await copyBackMedia(ctx, parsed);
   setRun(r.id, { status: 'publishing', step: null, container_id: null, result: JSON.stringify(parsed), summary: summarize(parsed), pause_requested_at: null });
@@ -609,6 +683,148 @@ interface PublishState {
   labels: string[];
   pushed?: Pushed;
   done: string[];
+  /** The prerequisite tickets the blockers step linked, for the comment of a retry. */
+  prerequisites?: Prerequisite[];
+}
+
+/**
+ * Whether this run may report work outside its ticket. Not the Classifier, which only sizes; and not on a ticket
+ * that was itself opened this way, so noticed work can't keep spawning more.
+ */
+const mayRaise = (repo: RepoRow, t: TicketRow, agent: AgentName) => Boolean(repo.raise_tickets) && agent !== 'classifier' && !labelsOf(t).includes(label.raised);
+
+/**
+ * Whether this run may open prerequisite tickets its ticket waits for: the Classifier and `BLOCKING_AGENTS`, under the
+ * same setting, and again not on a ticket that was itself raised, so prerequisites can't chain.
+ */
+const mayRaiseBlockers = (repo: RepoRow, t: TicketRow, agent: AgentName) =>
+  Boolean(repo.raise_tickets) && (agent === 'classifier' || BLOCKING_AGENTS.includes(agent)) && !labelsOf(t).includes(label.raised);
+
+/**
+ * Opens a ticket for each thing the agent noticed outside its ticket, and returns the ones this run opened.
+ * Each is recorded as soon as it exists, so a publish retried after a GitHub failure doesn't open it twice; one
+ * whose title an open ticket (or an earlier run on this ticket) already has is left out.
+ */
+async function raiseNoticed(ctx: Ctx, t: TicketRow, result: AgentResult): Promise<Raised[]> {
+  const r = ctx.run;
+  const noticed = (result as WorkResult).noticed ?? [];
+  if (!noticed.length || !mayRaise(ctx.repo, t, r.agent)) return [];
+  const source = sourceFor(ctx.repo);
+  for (const n of noticed.slice(0, MAX_NOTICED)) {
+    const title = n.title.trim().replace(/\s+/g, ' ').slice(0, MAX_RAISED_TITLE);
+    const before = raisedOf(getTicket(t.id)!);
+    const open = all<{ title: string }>("SELECT title FROM tickets WHERE repo_id = ? AND state = 'open'", t.repo_id);
+    if ([...before, ...open].some((x) => sameTitle(x.title, title))) continue;
+    const body = `${n.body.trim().slice(0, MAX_RAISED_BODY)}\n\n---\n_Workshop's ${AGENT_INFO[r.agent].label} agent noticed this while working on #${t.number}. It's outside that ticket, so nothing was changed for it there._`;
+    const made = await source.createTicket(repoRef(ctx.repo), { title, body, labels: [label.raised] });
+    storeCreated(ctx.repo, made, { title, body, labels: [label.raised] });
+    run('UPDATE tickets SET raised = ? WHERE id = ?', JSON.stringify([...before, { number: made.number, url: made.url, title, runId: r.id, at: Date.now() }]), t.id);
+    checkRaiseRate(ctx.repo);
+  }
+  // Prerequisites are listed on their own.
+  return raisedOf(getTicket(t.id)!).filter((x) => x.runId === r.id && !x.blocker);
+}
+
+interface Prerequisite {
+  number: number;
+  title: string;
+  /** An open ticket that already had this title, rather than one Workshop opened. */
+  existing: boolean;
+  /** Linked because it is similar to this proposed title, rather than the same. */
+  instead?: string;
+}
+
+/**
+ * Opens (or finds) a ticket for each prerequisite the agent says its ticket waits for. A prerequisite this ticket
+ * already raised with the same title, in this run or an earlier one, is reused, so a retried publish or a stage
+ * run again doesn't open it twice; so is an open ticket with the same title. Each new one is recorded as soon as it exists.
+ */
+async function raiseBlockers(ctx: Ctx, t: TicketRow, wanted: Noticed[], agent: AgentName): Promise<Prerequisite[]> {
+  const r = ctx.run;
+  // The setting as it is now: it may have been turned off since the run started.
+  if (!mayRaiseBlockers(getRepo(ctx.repo.id) ?? ctx.repo, t, agent)) return [];
+  const source = sourceFor(ctx.repo);
+  const made: Prerequisite[] = [];
+  for (const n of wanted.slice(0, MAX_NOTICED)) {
+    const title = n.title.trim().replace(/\s+/g, ' ').slice(0, MAX_RAISED_TITLE);
+    const before = raisedOf(getTicket(t.id)!);
+    // A prerequisite first, else a ticket noticed earlier that may not be synced yet.
+    const earlier = before.find((x) => x.blocker && sameTitle(x.title, title)) ?? before.find((x) => sameTitle(x.title, title));
+    if (earlier) {
+      made.push({ number: earlier.number, title: earlier.title, existing: false });
+      continue;
+    }
+    const others = all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND state = 'open' AND id != ?", t.repo_id, t.id);
+    const open = others.find((x) => sameTitle(x.title, title));
+    if (open) {
+      made.push({ number: open.number, title: open.title, existing: true });
+      continue;
+    }
+    // A similar open prerequisite-type ticket (one agents raised, including any opened moments ago by another run), or
+    // one raised here, is linked instead. Not one that waits for this ticket: that would be a cycle. Only local data: no GitHub requests.
+    const self = refKey(`#${t.number}`, ctx.repo.full_name);
+    const closed = new Set(all<{ number: number }>("SELECT number FROM tickets WHERE repo_id = ? AND state != 'open'", t.repo_id).map((x) => x.number));
+    const candidates = [
+      ...others
+        .filter((o) => labelsOf(o).includes(label.raised) && isAllowedAuthor(o.author) && !blockersOf(o).some((b) => refKey(b, ctx.repo.full_name) === self))
+        .map((o) => ({ number: o.number, title: o.title, body: o.body })),
+      ...before.filter((x) => x.number !== t.number && !closed.has(x.number)).map((x) => ({ number: x.number, title: x.title, body: '' })),
+    ];
+    const similar = bestMatch({ title, body: n.body }, candidates);
+    if (similar) {
+      const m = similar.match;
+      appendLog(r.id, { step: 'workshop', stream: 'stdout', text: `Linked existing #${m.number} "${m.title}" instead of opening "${title}" (${score(similar.score)}).` });
+      made.push({ number: m.number, title: m.title, existing: true, instead: title });
+      continue;
+    }
+    const body = `${n.body.trim().slice(0, MAX_RAISED_BODY)}\n\n---\n_Workshop's ${AGENT_INFO[agent].label} agent raised this as a prerequisite of #${t.number}, which waits until this ticket is closed._`;
+    const labels = [label.raised, ...(labelsOf(t).includes(label.nominated) ? [label.nominated] : [])];
+    const ticket = await source.createTicket(repoRef(ctx.repo), { title, body, labels });
+    storeCreated(ctx.repo, ticket, { title, body, labels });
+    run('UPDATE tickets SET raised = ? WHERE id = ?', JSON.stringify([...before, { number: ticket.number, url: ticket.url, title, runId: r.id, blocker: true, at: Date.now() }]), t.id);
+    checkRaiseRate(ctx.repo);
+    made.push({ number: ticket.number, title, existing: false });
+  }
+  return made.filter((m, i) => m.number !== t.number && made.findIndex((x) => x.number === m.number) === i);
+}
+
+const blockersLine = (made: Prerequisite[]) =>
+  made.length
+    ? `Prerequisite tickets this one waits for:\n${made
+        .map((m) => `- #${m.number} ${m.title}${m.instead ? ` (linked existing #${m.number} instead of opening a new ticket for "${m.instead}")` : m.existing ? ' (already open)' : ''}`)
+        .join('\n')}`
+    : '';
+
+const raisedLine = (raised: Raised[]) =>
+  raised.length ? `Noticed outside this ticket, and opened as ${raised.length === 1 ? 'its own ticket' : 'their own tickets'}:\n${raised.map((x) => `- #${x.number} ${x.title}`).join('\n')}` : '';
+
+const MAX_PART_TITLE = 200;
+const MAX_PART_BODY = 20_000;
+
+/**
+ * Opens the smaller tickets a large one is broken into, and links the ones that wait for another. Each ticket is
+ * recorded as soon as it exists, so a retry after a failure opens only the ones still missing.
+ */
+async function openParts(ctx: Ctx, t: TicketRow, parts: Part[]) {
+  const source = sourceFor(ctx.repo);
+  const repo = repoRef(ctx.repo);
+  const labels = labelsOf(t).includes(label.nominated) ? [label.nominated] : [];
+  for (const [index, p] of parts.entries()) {
+    const done = partsOf(getTicket(t.id)!);
+    if (done.some((d) => d.index === index)) continue;
+    const title = p.title.trim().replace(/\s+/g, ' ').slice(0, MAX_PART_TITLE);
+    const body = `${p.body.trim().slice(0, MAX_PART_BODY)}\n\n---\n_Part ${index + 1} of ${parts.length} of #${t.number}, which Workshop broke into smaller tickets._`;
+    const made = await source.createTicket(repo, { title, body, labels });
+    run('UPDATE tickets SET parts = ? WHERE id = ?', JSON.stringify([...done, { index, number: made.number, url: made.url, title }]), t.id);
+  }
+  const opened = partsOf(getTicket(t.id)!);
+  for (const [index, p] of parts.entries()) {
+    const part = opened.find((d) => d.index === index)!;
+    for (const n of p.after ?? []) {
+      const first = opened.find((d) => d.index === n - 1);
+      if (first) await source.addBlocker(repo, part.number, first.number);
+    }
+  }
 }
 
 async function publishRun(ctx: Ctx) {
@@ -637,6 +853,10 @@ async function publishRun(ctx: Ctx) {
         rework,
         handoffRunId: handoffOf(t)?.runId,
         mergeWithoutReview: Boolean(ctx.repo.merge_without_review),
+        pushToDefault: Boolean(ctx.repo.push_to_default),
+        hasPr: t.pr_number !== null,
+        reworkOn: ctx.repo.rework_on,
+        raiseTickets: Boolean(ctx.repo.raise_tickets),
       },
       result,
     );
@@ -670,6 +890,12 @@ async function publishRun(ctx: Ctx) {
       if (exitCode === 0 || pushed.rescued) {
         state.pushed = pushed;
         setRun(r.id, { publish_state: JSON.stringify(state) });
+        // How the ticket's branch differs from the default branch after this push, for the Runs page. Against the
+        // default branch rather than the push's own range, so merging the default branch in doesn't count as the
+        // agent's work. Never worth failing a publish over.
+        if (exitCode === 0 && pushed.after && pushed.after !== pushed.before) {
+          await vcs.diffStats?.(repo, ctx.repo.default_branch, pushed.after).then((diff) => setDiff(r.id, diff), (err) => warn(r.id, `Workshop couldn't count what this run changed: ${(err as Error).message}`));
+        }
       }
     }
     if (exitCode !== 0 && pushed.rescued) {
@@ -728,21 +954,49 @@ async function publishRun(ctx: Ctx) {
       run('UPDATE tickets SET handoff = ? WHERE id = ?', JSON.stringify(handoff), t.id);
     });
   }
-  if (plan.addBlockers) {
-    const addBlockers = plan.addBlockers;
+  let made: Prerequisite[] = [];
+  if (plan.addBlockers || plan.raiseBlockers) {
+    const by = plan.raisedBy ?? r.agent;
+    const name = AGENT_INFO[by].label;
+    // Safe to repeat: tickets already raised are reused. Outside the step, because the comment lists them; once
+    // linked they're kept with the publish, so a retry lists the same ones even if the setting changed since.
+    made = state.prerequisites ?? (plan.raiseBlockers ? await raiseBlockers(ctx, t, plan.raiseBlockers, by) : []);
+    const numbers = plan.addBlockers ?? [];
     await step('blockers', async () => {
+      if (plan.raiseBlockers && !made.length && !numbers.length) {
+        throw new Error(`The ${name} agent asked Workshop to open prerequisite tickets, but this repository doesn't let agents open tickets (or this ticket was itself raised by an agent).`);
+      }
+      const wanted = [...new Set([...numbers, ...made.map((m) => m.number)])].filter((n) => n !== t.number);
+      // Linking a ticket that already waits for this one would leave both waiting for ever.
+      const self = refKey(`#${t.number}`, ctx.repo.full_name);
+      const waiting = new Set(
+        all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND id != ?", t.repo_id, t.id)
+          .filter((o) => blockersOf(o).some((b) => refKey(b, ctx.repo.full_name) === self))
+          .map((o) => o.number),
+      );
       const source = sourceFor(ctx.repo);
-      const open = [];
-      for (const n of addBlockers.filter((n) => n !== t.number)) {
-        const link = await source.addBlocker(repo, t.number, n);
-        if (link.state === 'open') open.push(link);
+      const links = [];
+      const cycles = wanted.filter((n) => waiting.has(n));
+      for (const n of cycles) warn(r.id, `#${n} already waits for this ticket, so Workshop didn't link it as a blocker.`);
+      for (const n of wanted.filter((n) => !waiting.has(n))) links.push(await source.addBlocker(repo, t.number, n));
+      const open = links.filter((l) => l.state === 'open');
+      const refs = (ns: number[]) => joinRefs(ns.map((n) => `#${n}`));
+      // Nothing open would hold nothing, and the agent would run again straight away.
+      if (!open.length && !links.length && cycles.length) {
+        throw new Error(`The ${name} agent said this ticket waits for ${refs(cycles)}, but ${cycles.length === 1 ? 'that ticket already waits' : 'those tickets already wait'} for this one.`);
       }
-      // Nothing open would hold nothing, and the Classifier would run again straight away.
-      if (!open.length) {
-        throw new Error(`The Classifier said this ticket waits for ${joinRefs(addBlockers.map((n) => `#${n}`))}, but none of those is an open issue in ${ctx.repo.full_name}.`);
-      }
+      if (!open.length) throw new Error(`The ${name} agent said this ticket waits for ${refs(wanted)}, but none of those is an open issue in ${ctx.repo.full_name}.`);
       setBlockers(t, open.map((l) => linkRef(l, ctx.repo)));
+      addLinks(t, links);
+      state.prerequisites = made;
     });
+  }
+  let partsLine = '';
+  if (plan.split) {
+    const parts = plan.split;
+    await step('split', () => openParts(ctx, t, parts));
+    const opened = partsOf(getTicket(t.id)!);
+    partsLine = `${opened.map((p) => `- [ ] #${p.number}`).join('\n')}\n\nWorkshop works on those and leaves this ticket alone, then closes it when they are all closed.`;
   }
   if (plan.createBranch) {
     await step('branch', async () => {
@@ -761,16 +1015,24 @@ async function publishRun(ctx: Ctx) {
   // partial failure sends the ticket back again (planReview doesn't count a rework with no new handoff), and
   // an exhausted one opens the pull request rather than sending it back.
   if (plan.rework) run('UPDATE tickets SET rework = ? WHERE id = ?', JSON.stringify(plan.rework), t.id);
+  // Raised once the work is pushed to the default branch, when the commit they name exists. A newer review replaces them.
+  if (plan.followUps !== undefined) {
+    const followUps: FollowUps | null = plan.followUps?.length ? { runId: r.id, findings: plan.followUps } : null;
+    run('UPDATE tickets SET follow_ups = ? WHERE id = ?', followUps && JSON.stringify(followUps), t.id);
+  }
   if (plan.deleteBranch) await vcs.deleteBranch(repo, plan.deleteBranch).catch((err) => warn(r.id, `Workshop couldn't delete ${plan.deleteBranch}: ${(err as Error).message}`));
   if (plan.clearRescue) run('UPDATE tickets SET rescue = NULL WHERE id = ?', t.id);
+  const raised = await raiseNoticed(ctx, t, result);
   await step('labels', () => editLabels(t, plan.add, [...plan.remove, label.running]));
-  const comment = plan.comment;
+  const comment = [plan.comment, partsLine, blockersLine(made), raisedLine(raised)].filter(Boolean).join('\n\n');
   if (comment) await step('comment', () => sourceFor(ctx.repo).comment(repo, t.number, comment));
   // The handoff goes last too, so a retry after a partial failure still has the Implementation summary.
-  run(`UPDATE tickets SET failures = 0${plan.rework === null ? ', rework = NULL' : ''}${plan.openPr ? ', handoff = NULL' : ''} WHERE id = ?`, t.id);
+  run(`UPDATE tickets SET failures = 0${plan.rework === null ? ', rework = NULL' : ''}${plan.openPr || plan.noPr ? ', handoff = NULL' : ''} WHERE id = ?`, t.id);
   setRun(r.id, { status: 'succeeded', step: null, container_id: null, ended_at: Date.now(), error: null, publish_retry_at: null });
   if (r.volume) await ctx.env.removeVolume(r.volume).then(() => setRun(r.id, { volume: null }), () => {});
   if (plan.merge) {
+    // The conflict is resolved, so the next merge pass checks the pull request again even if this check fails.
+    if (r.agent === 'merge') run("UPDATE tickets SET pr_status = NULL WHERE id = ? AND pr_status = 'conflict'", t.id);
     // The scheduler retries merges every tick, so a failure here isn't a failed run.
     await advanceMerge(getTicket(t.id)!).catch((err) => console.warn(`[merge] ${err.message}`));
   }
@@ -810,6 +1072,12 @@ async function publishTask(ctx: Ctx) {
         .catch((err) => warn(r.id, `Workshop couldn't delete ${branch}, which has no new commits: ${(err as Error).message}`));
     }
     if (pushed.ahead) run('UPDATE tasks SET pushed = 1 WHERE id = ?', ctx.task!.id);
+    // How the branch differs from the default branch after this push, for the Runs page. Never worth failing a publish over.
+    if (pushed.ahead && pushed.after && pushed.after !== pushed.before) {
+      await vcsFor(ctx.repo)
+        .diffStats?.(repoRef(ctx.repo), ctx.repo.default_branch, pushed.after)
+        .then((diff) => setDiff(r.id, diff), (err) => warn(r.id, `Workshop couldn't count what this run changed: ${(err as Error).message}`));
+    }
     setRun(r.id, { publish_state: JSON.stringify({ pushed }) });
   }
   const failed = result.outcome === 'failed';
@@ -821,6 +1089,7 @@ async function publishTask(ctx: Ctx) {
 export async function drive(runId: string) {
   if (driving.has(runId)) return;
   driving.add(runId);
+  let lost = false;
   try {
     const r = getRun(runId);
     if (!r || !ACTIVE_STATUSES.includes(r.status) || r.status === 'paused') return;
@@ -856,14 +1125,16 @@ export async function drive(runId: string) {
     }
   } catch (err) {
     if (err instanceof HostUnreachable) {
+      // The run still holds its slot, and kicking here would only re-attach to the unreachable host again.
+      lost = true;
       raiseAlert('warning', 'run-detached', `${err.message} The agent may still be working; Workshop reconnects when the host is back.`, `run:${runId}`);
       return;
     }
     console.error(`[run ${runId}]`, err);
-    await fail(runId, errorText(err));
+    await fail(runId, errorText(err), err instanceof LimitReached);
   } finally {
     driving.delete(runId);
-    settled();
+    if (!lost) settled();
   }
 }
 
@@ -894,8 +1165,12 @@ async function deferPublish(r: RunRow, err: unknown) {
     return;
   }
   const minutes = publishRetryMinutes(r.publish_retries);
-  const text = `GitHub didn't answer (${detail}). Workshop tries publishing again in ${minutes} minute${minutes === 1 ? '' : 's'}.`;
-  setRun(r.id, { error: text, step: null, container_id: null, publish_retries: r.publish_retries + 1, publish_retry_at: now + minutes * 60_000, publish_failing_since: since });
+  // At a rate limit, try again just after GitHub says it resets, not on the usual schedule.
+  const resets = isRateLimited(err) ? vcsFor(getRepo(r.repo_id)!).rateLimitedUntil?.() : null;
+  const at = resets ? resets + 30_000 : now + minutes * 60_000;
+  const when = resets ? `after GitHub's rate limit resets at ${formatTime(at, getSettings().timezone, now)}` : `in ${minutes} minute${minutes === 1 ? '' : 's'}`;
+  const text = `GitHub didn't answer (${detail}). Workshop tries publishing again ${when}.`;
+  setRun(r.id, { error: text, step: null, container_id: null, publish_retries: r.publish_retries + 1, publish_retry_at: at, publish_failing_since: since });
   appendLog(r.id, { step: 'workshop', stream: 'stdout', text });
 }
 
@@ -911,6 +1186,10 @@ export function launch(p: {
   mode: 'normal' | 'delta';
   attempt: number;
   environmentId: number;
+  /** The container size, which picks the host's limits and the slot the run holds. Standard when left out. */
+  size?: AgentSize;
+  /** The host pool it holds: its size's own when left out, or a larger one it borrows. */
+  slot?: AgentSize;
   modelConnectionId: number;
   model: string;
   billing: Billing;
@@ -918,8 +1197,8 @@ export function launch(p: {
   const id = crypto.randomUUID();
   try {
     run(
-      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, volume, started_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)`,
+      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, environment_id, size, slot, model_connection_id, model, billing, status, volume, started_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)`,
       id,
       p.ticketId,
       p.taskId ?? null,
@@ -930,6 +1209,8 @@ export function launch(p: {
       p.mode,
       p.attempt,
       p.environmentId,
+      p.size ?? 'standard',
+      p.slot ?? null,
       p.modelConnectionId,
       p.model,
       p.billing,
@@ -951,10 +1232,10 @@ export function launch(p: {
  * Continues a paused run (usage limit, its subscription's limits, by hand or a paused subscription) in the same Claude session
  * on the same host, with the credentials of the connection it's on now (another subscription, after a move).
  */
-export function resume(runId: string) {
+export function resume(runId: string, slot?: AgentSize) {
   const r = getRun(runId);
   if (r?.status !== 'paused') return;
-  setRun(runId, { status: 'running', step: 'run', container_id: null, resets_at: null, pause_reason: null, pause_requested_at: null, resumes: r.resumes + 1 });
+  setRun(runId, { status: 'running', step: 'run', container_id: null, resets_at: null, pause_reason: null, pause_requested_at: null, resumes: r.resumes + 1, ...(slot && { slot }) });
   void drive(runId);
 }
 
@@ -1018,7 +1299,31 @@ export function cancelPause(runId: string): boolean {
   return true;
 }
 
-export async function fail(runId: string, message: string) {
+/**
+ * An agent ran out of turns or time on an L or XL ticket: trying the whole thing again would run out again, so the
+ * ticket goes back to the Classifier, which must break it into smaller ones. Returns false when that doesn't apply.
+ */
+async function sendBackToSplit(r: RunRow, t: TicketRow, message: string): Promise<boolean> {
+  const labels = labelsOf(t);
+  if (r.agent === 'classifier' || !isLarge(parseLabels(labels).size) || !splitRule(t, r.mode).allowed) return false;
+  const repo = getRepo(t.repo_id)!;
+  const name = AGENT_INFO[r.agent].label;
+  try {
+    await editLabels(t, [label.tooBig], [...moveTo(labels, null).remove, label.running]);
+    run('UPDATE tickets SET failures = 0 WHERE id = ?', t.id);
+    await sourceFor(repo).comment(
+      repoRef(repo),
+      t.number,
+      `**${name}** couldn't finish this ticket in one go:\n\n> ${message}\n\nIt's too big to work on as one ticket, so the Classifier will break it into smaller ones next.`,
+    );
+    return true;
+  } catch (err) {
+    console.warn(`Couldn't send #${t.number} back to be broken down: ${(err as Error).message}`);
+    return labelsOf(getTicket(t.id)!).includes(label.tooBig);
+  }
+}
+
+export async function fail(runId: string, message: string, limitReached = false) {
   const r = getRun(runId);
   if (!r || !ACTIVE_STATUSES.includes(r.status)) return;
   setRun(runId, { status: 'failed', error: message, step: null, container_id: null, ended_at: Date.now() });
@@ -1026,6 +1331,7 @@ export async function fail(runId: string, message: string) {
   touchTask(r.task_id);
   const t = r.ticket_id === null ? undefined : getTicket(r.ticket_id);
   if (!t) return;
+  if (limitReached && (await sendBackToSplit(r, t, message))) return;
   const failures = t.failures + 1;
   run('UPDATE tickets SET failures = ? WHERE id = ?', failures, t.id);
   await markRunning(t, false);
@@ -1054,6 +1360,8 @@ export async function stopRun(runId: string, reason: string, hold: boolean) {
   touchTask(r.task_id);
   const conn = getConnection(r.environment_id);
   if (conn && r.container_id) await environmentOf(conn).kill(r.container_id).catch(() => {});
+  // A paused run or one waiting to publish isn't being driven, so nothing else tells the scheduler.
+  settled();
   const t = r.ticket_id === null ? undefined : getTicket(r.ticket_id);
   if (!t) return;
   await markRunning(t, false);

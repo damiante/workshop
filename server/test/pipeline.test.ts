@@ -7,6 +7,8 @@ import type { StepSpec } from '../src/providers/types.ts';
 
 // The providers are replaced with fakes; everything else (DB, runner, transitions) is real.
 // `modelsFor`, when set, gives each connection its own models provider (its token and model list).
+/** What the fake Claude connection offers: agents name a model, and a connection must offer it to run it. */
+const OFFERED = ['claude-sonnet-5-5', 'claude-opus-5-5'].map((id) => ({ id, label: id }));
 const fake = vi.hoisted(() => ({ env: null as any, vcs: null as any, tickets: null as any, models: null as any, modelsFor: null as ((c: any) => any) | null }));
 vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -17,21 +19,25 @@ vi.mock('../src/providers/index.ts', async (importOriginal) => ({
 }));
 
 const { seedAgents, updateAgent } = await import('../src/agents.ts');
-const { allowanceOf, recordLimit, recordProbe } = await import('../src/allowance.ts');
+const { allowanceOf, closeWeeks, forgetRates, recordLimit, recordProbe } = await import('../src/allowance.ts');
+const { allowanceBlock } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
 const { initCrypto } = await import('../src/crypto.ts');
 const { all, initDb, one, run } = await import('../src/db.ts');
-const { createConnection, reorderConnections, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
-const { bus } = await import('../src/events.ts');
+const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
+const { bus, publish } = await import('../src/events.ts');
 const { activity, appendLog, getRun, readLog, runView } = await import('../src/runs.ts');
 const { createTask, getTask, setTaskClosed, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
-const { connectionPaused, drive, isDriving, launch, PAUSE_GRACE_MS, requestPause, resume } = await import('../src/scheduler/runner.ts');
-const { buildQueue, cleanup, forgetProbe, hostLoads, launchNow, mergeApproved, newTask, startTaskRun, probeAllowance, reattachRuns, refreshNow, resumeNow, resumePaused, settleManual } = await import('../src/scheduler/loop.ts');
-const { setPrioritised, setPush, getTicket, ticketView, getRepo } = await import('../src/tickets.ts');
-const { syncRepo } = await import('../src/scheduler/sync.ts');
+const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
+const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
+const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
+const { checkingBlockers, closeFinishedSplits, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
+const { pushMessage } = await import('../src/scheduler/merge.ts');
 const { getSettings, saveSettings } = await import('../src/settings.ts');
 const { label } = await import('../src/workflow/labels.ts');
+/** The repository a ticket belongs to, for runs inserted by hand. */
+const repoOf = (ticketId: number) => one<{ repo_id: number }>('SELECT repo_id FROM tickets WHERE id = ?', ticketId)!.repo_id;
 
 const line = (event: object) => JSON.stringify(event);
 const RATE = line({
@@ -107,9 +113,11 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
-  run("UPDATE tickets SET labels = ?, failures = 0, pr_number = NULL, blocked_by = '[]', push = NULL, push_stage = NULL, branch = NULL, state = 'open', pr_status = NULL, rescue = NULL, handoff = NULL, rework = NULL, prioritised = 0 WHERE id = 1", JSON.stringify([label.size('s'), label.stage('implement')]));
+  publish('tickets'); // tests write rows directly, so drop the cached priority graph
+  cancelKicks(); // a kick left by the last test would allocate (and move paused runs) in this one
+  run("UPDATE tickets SET labels = ?, failures = 0, pr_number = NULL, blocked_by = '[]', push = NULL, push_stage = NULL, branch = NULL, state = 'open', pr_status = NULL, rescue = NULL, handoff = NULL, rework = NULL, follow_ups = NULL, prioritised = 0, bypass_limits = 0 WHERE id = 1", JSON.stringify([label.size('s'), label.stage('implement')]));
   run('DELETE FROM runs');
-  fake.models = { launchEnv: () => ({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-test' }), billing: () => ['subscription'], models: () => [] };
+  fake.models = { launchEnv: () => ({ CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-test' }), billing: () => ['subscription'], models: () => OFFERED };
   fake.modelsFor = null;
   fake.tickets = {
     selfLogin: () => 'bot[bot]',
@@ -158,6 +166,7 @@ const finding = (over: object = {}) => ({
   detail: 'The theme toggle has no test.',
   evidence: 'Read test/theme.test.ts.',
   fix: 'Add one.',
+  consequence: 'Breaking the toggle goes unnoticed.',
   ...over,
 });
 const severe = (over: object = {}) => finding({ severity: 'severe', title: 'Toggle crashes', detail: 'Clicking it throws.', evidence: 'Ran npm test: 1 failed.', fix: 'Guard the null.', ...over });
@@ -173,7 +182,7 @@ async function review(findings: object[] = [], over: object = {}) {
 const ticketLabels = () => JSON.parse(getTicket(1)!.labels) as string[];
 
 describe('runner', () => {
-  it('publishes runs when the agent finishes, even if its last activity was throttled', async () => {
+  it('publishes activity, not runs, for activity-only changes, and runs when the agent finishes', async () => {
     const tool = (command: string) => line({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command } }] } });
     fake.env = new FakeEnv({
       prepare: ['ok'],
@@ -188,8 +197,12 @@ describe('runner', () => {
     } finally {
       bus.off('topic', listener);
     }
-    // The second tool call fell inside the 3s throttle window; the runner must still announce it.
-    expect(topics.filter((t) => t === 'runs').length).toBeGreaterThanOrEqual(3);
+    // The first tool call only changes the activity text. The second falls inside the 3s throttle window,
+    // and the result line, a state change, announces it with 'runs' straight after.
+    expect(topics.filter((t) => t === 'activity')).toHaveLength(1);
+    const at = topics.indexOf('activity');
+    expect(topics.slice(0, at)).toContain('runs'); // starting
+    expect(topics[at + 1]).toBe('runs');
   });
 
   it.each([
@@ -226,6 +239,7 @@ describe('runner', () => {
     const [prepare, agent, publish] = fake.env.started as StepSpec[];
     expect(fake.env.started.map((s: StepSpec) => s.cmd[0])).toEqual(['prepare', 'run', 'publish']);
     expect(prepare.env.REPO_URL).toContain('READ');
+    expect(prepare.env.MERGE_BASE).toBe('1');
     expect(publish.env.PUSH_URL).toContain('WRITE');
     expect(JSON.stringify(agent.env)).not.toMatch(/READ|WRITE|x-access-token/);
     expect(agent.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('sk-ant-oat01-test');
@@ -248,6 +262,7 @@ describe('runner', () => {
     const { r: reviewed, env } = await review([finding()], { tests: 'npm test: 12 passed, tsc: clean' });
     expect(reviewed.status).toBe('succeeded');
     expect(env.started.map((s: StepSpec) => s.cmd[0])).toEqual(['prepare', 'run']);
+    expect(env.spec('prepare')!.env.MERGE_BASE).toBe('');
     const system = env.spec('run')!.files!['.workshop/system.md'] as string;
     expect(system).toContain('You are the Code reviewer.');
     expect(system).not.toContain('Workshop pushes it');
@@ -749,6 +764,128 @@ describe('runner', () => {
       expect(state.killedAt).toBe(3);
     });
 
+    describe('on a ticket you let past your limits', () => {
+      afterEach(() => setBypassLimits(getTicket(1)!, false));
+
+      it('keeps running over the threshold', async () => {
+        setBypassLimits(getTicket(1)!, true);
+        const { env, state } = killable([rate(0.75), toolUse('a'), toolResult('a'), DONE]);
+        fake.env = env;
+        expect((await settle(go())).status).toBe('succeeded');
+        expect(state.killedAt).toBe(-1);
+      });
+
+      it('resumes a threshold pause over the threshold once flagged, but a usage limit still waits for its reset', async () => {
+        const { env } = killable([rate(0.75), toolUse('a'), toolResult('a'), DONE]);
+        fake.env = env;
+        const id = go();
+        expect(await settle(id)).toMatchObject({ status: 'paused', pause_reason: 'threshold' });
+        recordProbe(ids.model, { pct: 75, resetsAt: Date.now() + 3600_000 }, null);
+        fake.env = new FakeEnv({ prepare: ['ok'], run: [DONE], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+        resumePaused(getSettings(), Date.now());
+        expect(getRun(id)!.status).toBe('paused');
+        setBypassLimits(getTicket(1)!, true);
+        resumePaused(getSettings(), Date.now());
+        await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
+
+        fake.env = new FakeEnv({
+          prepare: ['ok'],
+          run: [line({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: resetsAt() } }), line({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Usage limit reached'] })],
+        });
+        const limited = go();
+        expect(await settle(limited)).toMatchObject({ status: 'paused', pause_reason: 'limit' });
+        run("DELETE FROM allowance_samples WHERE source = 'limit'");
+        low();
+        resumePaused(getSettings(), Date.now());
+        expect(getRun(limited)!.status).toBe('paused');
+      });
+    });
+
+    describe('with the weekly burndown on', () => {
+      const W = (RESET + 86400) * 1000;
+      const week = (pct: number) => recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct, resetsAt: W });
+      const rateWeek = (pct: number) =>
+        line({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.1, resetsAt: resetsAt() }, seven_day: { utilization: pct / 100, resetsAt: W / 1000 } } } });
+      const ceiling = () => allowanceOf(ids.model).burndown.ceiling!;
+      const gate = (ignoreLimits = false) => allowanceBlock(allowanceOf(ids.model), getSettings(), Date.now(), ignoreLimits);
+      const round = (n: number) => Math.round(n * 10) / 10;
+
+      beforeEach(() => {
+        forgetRates();
+        setLimits(ids.model, { fiveHour: 70, weekly: 100 });
+        setBurndown(ids.model, true);
+        week(10);
+      });
+      afterEach(() => {
+        setBurndown(ids.model, false);
+        forgetRates();
+      });
+
+      it('holds new launches at the line, except a ticket you let past your limits', () => {
+        const c = ceiling();
+        expect(c).toBeGreaterThan(70); // about a day before the reset
+        expect(c).toBeLessThan(97);
+        week(round(c + 1));
+        expect(gate()).toMatch(/over the burndown ceiling/);
+        expect(gate(true)).toBeNull();
+        setBurndown(ids.model, false);
+        expect(gate()).toBeNull();
+      });
+
+      it('lets a running agent carry on however far over the line, up to the weekly limit you set', async () => {
+        const c = ceiling();
+        week(round(c + 3));
+        const { env, state } = killable([rateWeek(round(c + 3)), toolUse('a'), toolResult('a'), DONE]);
+        fake.env = env;
+        expect((await settle(go())).status).toBe('succeeded');
+        expect(state.killedAt).toBe(-1);
+      });
+
+      it('still pauses a running agent over the 5-hour limit, and resumes it after that resets even though usage is over the line', async () => {
+        const c = ceiling();
+        const over = line({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.75, resetsAt: resetsAt() }, seven_day: { utilization: (c + 3) / 100, resetsAt: W / 1000 } } } });
+        const { env, state } = killable([over, toolUse('a'), toolResult('a'), DONE]);
+        fake.env = env;
+        const id = go();
+        expect(await settle(id)).toMatchObject({ status: 'paused', pause_reason: 'threshold' });
+        expect(state.killedAt).toBe(3);
+        fake.env = new FakeEnv({ prepare: ['ok'], run: [DONE], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+        week(round(c + 3)); // the 5-hour window is back at 10%
+        expect(gate()).toMatch(/over the burndown ceiling/);
+        resumePaused(getSettings(), Date.now());
+        await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
+      });
+
+      it('stores who was running and the line with each reading, without re-reading the rates', async () => {
+        const { env } = killable([rateWeek(20), toolUse('a'), toolResult('a'), DONE]);
+        fake.env = env;
+        await settle(go());
+        const rows = all<{ active: number; ceiling: number; burndown: number; bound: string; seven_day: number }>(
+          "SELECT active, ceiling, burndown, bound, seven_day FROM allowance_samples WHERE connection_id = ? AND source = 'probe' ORDER BY ts, rowid",
+          ids.model,
+        );
+        expect(rows[rows.length - 2]).toMatchObject({ active: 0, burndown: 1, bound: 'linear', seven_day: 10 });
+        expect(rows[rows.length - 1]).toMatchObject({ active: 1, burndown: 1, bound: 'linear', seven_day: 20, ceiling: ceiling() });
+
+        // Readings that would change your own use don't count until the rates are re-read.
+        const before = allowanceOf(ids.model).burndown.otherPerHour;
+        const t = Date.now() - 4 * 3600_000;
+        for (let h = 0; h < 4; h++) {
+          run("INSERT INTO allowance_samples (connection_id, ts, source, seven_day, seven_day_resets, active) VALUES (?, ?, 'probe', ?, ?, 0)", ids.model, t + h * 3600_000 - 60_000, 2 * h, W);
+        }
+        week(20);
+        expect(allowanceOf(ids.model).burndown.otherPerHour).toBe(before);
+        forgetRates();
+        expect(allowanceOf(ids.model).burndown.otherPerHour).toBeGreaterThan(before);
+      });
+
+      it('waits for a new reading when the latest is from before the weekly reset', () => {
+        recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 90, resetsAt: Date.now() - 60_000 });
+        expect(allowanceOf(ids.model).burndown.ceiling).toBeLessThan(0.1);
+        expect(gate()).toBe('Checking allowance');
+      });
+    });
+
     it('resumes a threshold pause once a fresh reading is under the threshold', async () => {
       const { env } = killable([rate(0.75), toolUse('a'), toolResult('a'), DONE]);
       fake.env = env;
@@ -766,6 +903,9 @@ describe('runner', () => {
     const toolResult = (id: string) => line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } });
     const DONE = result({ outcome: 'done', summary: 'Done.' });
     const PUSHED = line({ before: '', after: 'def5678', ahead: 1 });
+    const STOPPED = 'Workshop stopped the container: the agent had returned its result, but Claude Code was still running.';
+    const tasks = (...ids: string[]) =>
+      line({ type: 'system', subtype: 'background_tasks_changed', tasks: ids.map((task_id) => ({ task_id, task_type: 'local_bash', description: 'npm test' })) });
 
     /** A host whose run container prints what the test says, when it says it, until it's killed or finishes. */
     const live = () => {
@@ -825,7 +965,7 @@ describe('runner', () => {
       expect(r).toMatchObject({ status: 'paused', step: 'run', pause_reason: 'manual', resets_at: null, pause_requested_at: null, container_id: null });
       expect(fake.env.spec('publish')).toBeUndefined();
       expect(JSON.parse(getTicket(1)!.labels)).not.toContain(label.running);
-      expect(hostLoads().find((h) => h.id === ids.env)!.busy).toBe(0);
+      expect(hostLoads().find((h) => h.id === ids.env)!.pools.standard.busy).toBe(0);
       expect(readLog(id).map((e) => e.text)).toContain('Pause requested from Workshop. The agent stops after its current step.');
     });
 
@@ -864,6 +1004,146 @@ describe('runner', () => {
       stream.end();
       expect(await settle(id)).toMatchObject({ status: 'succeeded', pause_requested_at: null });
       expect(stream.killed).toBe(false);
+    });
+
+    it('stops a container that stays up after a successful result, and publishes as normal', async () => {
+      const { stream, say } = live();
+      const id = go();
+      await say(toolUse('a'), toolResult('a'));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await say(DONE); // a background command keeps claude -p, and the container, alive
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS - 1000);
+        expect(stream.killed).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stream.killed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      const r = await settle(id);
+      expect(r).toMatchObject({ status: 'succeeded', summary: 'Done.' });
+      expect(fake.env.spec('publish')).toBeDefined();
+      expect(all("SELECT id FROM alerts WHERE kind = 'container-killed'")).toHaveLength(0);
+      expect(readLog(id).map((e) => e.text)).toContain(STOPPED);
+    });
+
+    it('keeps a container running while a background task is listed, and publishes the later result', async () => {
+      const { stream, say } = live();
+      const id = go();
+      await say(toolUse('a'), toolResult('a'));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await say(tasks('bg1'), result({ outcome: 'failed', summary: 'Not committed yet.' }));
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS * 10);
+        expect(stream.killed).toBe(false);
+        // The task finishes and wakes the agent, which finishes the work and reports again, then exits.
+        await say(tasks('bg1'), toolUse('b'), toolResult('b'), DONE);
+      } finally {
+        vi.useRealTimers();
+      }
+      stream.end();
+      const r = await settle(id);
+      expect(r).toMatchObject({ status: 'succeeded', summary: 'Done.' });
+      expect(readLog(id).map((e) => e.text)).not.toContain(STOPPED);
+    });
+
+    it('stops the container once the background task list empties after the result', async () => {
+      const { stream, say } = live();
+      const id = go();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await say(tasks('bg1'), DONE);
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS * 2);
+        expect(stream.killed).toBe(false);
+        await say(tasks());
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS - 1000);
+        expect(stream.killed).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stream.killed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await settle(id)).toMatchObject({ status: 'succeeded', summary: 'Done.' });
+    });
+
+    it("doesn't stop the turn a finished background task wakes, and stops the container after that turn's result", async () => {
+      const { stream, say } = live();
+      const id = go();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await say(tasks('bg1'), DONE);
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS * 2);
+        // The background npm test fails: the empty list and the new turn arrive together.
+        await say(tasks(), line({ type: 'system', subtype: 'init', session_id: 's' }));
+        await vi.advanceTimersByTimeAsync(1000);
+        await say(toolUse('fix'));
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS * 10);
+        expect(stream.killed).toBe(false);
+        await say(toolResult('fix'), result({ outcome: 'done', summary: 'Fixed the failing test.' }));
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS - 1000);
+        expect(stream.killed).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stream.killed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await settle(id)).toMatchObject({ status: 'succeeded', summary: 'Fixed the failing test.' });
+      expect(readLog(id).map((e) => e.text)).toContain(STOPPED);
+    });
+
+    it('publishes the last result when the container exits during the woken turn without another', async () => {
+      const { stream, say } = live();
+      const id = go();
+      await say(tasks('bg1'), DONE, tasks(), line({ type: 'system', subtype: 'init', session_id: 's' }), toolUse('b'));
+      stream.end();
+      expect(await settle(id)).toMatchObject({ status: 'succeeded', summary: 'Done.' });
+      expect(stream.killed).toBe(false);
+    });
+
+    it('stops a re-attached container whose log already ends with a result and no background tasks', async () => {
+      const { env, stream } = live();
+      env.inspect = async () => ({ running: true, exitCode: 0, oomKilled: false });
+      const id = 'reattach-result';
+      run(
+        `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+         VALUES (?, 1, 1, 'implement', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 60, ?, ?)`,
+        id,
+        ids.env,
+        ids.model,
+        Date.now() - 60_000,
+        Date.now() - 2 * 60_000,
+      );
+      for (const text of [tasks('bg1'), DONE, tasks()]) appendLog(id, { step: 'run', stream: 'stdout', text, container: 'run-containe' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let driven: Promise<unknown>;
+      try {
+        driven = drive(id);
+        await vi.waitFor(() => expect(stream.emit).not.toBeNull());
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS - 1000);
+        expect(stream.killed).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stream.killed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      await driven;
+      expect(readLog(id).map((e) => e.text)).toContain(STOPPED);
+      expect(getRun(id)).toMatchObject({ status: 'succeeded', summary: 'Done.' });
+    });
+
+    it("stops a container that stays up after an error result, and reports the agent's own error", async () => {
+      const { stream, say } = live();
+      const id = go();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await say(line({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['The API went away.'] }));
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS);
+        expect(stream.killed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await settle(id)).toMatchObject({ status: 'failed', error: 'The API went away.' });
+      expect(all("SELECT id FROM alerts WHERE kind = 'container-killed'")).toHaveLength(0);
     });
 
     it('honours a request made while the run is starting at the first boundary of the run step', async () => {
@@ -945,6 +1225,16 @@ describe('runner', () => {
         recordProbe(ids.model, { pct: 95, resetsAt: Date.now() + 3600_000 }, null);
         expect(() => resumeNow(id)).toThrow(/^Can't resume yet: /);
         expect(getRun(id)!.status).toBe('paused');
+      });
+
+      it('resumes over the thresholds when you let the ticket past your limits', async () => {
+        const id = await pausedRun();
+        recordProbe(ids.model, { pct: 95, resetsAt: Date.now() + 3600_000 }, null);
+        setBypassLimits(getTicket(1)!, true);
+        fake.env = new FakeEnv({ prepare: ['ok'], run: [DONE], publish: [PUSHED] });
+        resumeNow(id);
+        expect(getRun(id)!.status).toBe('running');
+        await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
       });
 
       it('refuses a run you did not pause', async () => {
@@ -1192,7 +1482,7 @@ describe('code review', () => {
   const steps = (env: FakeEnv) => env.started.map((s) => s.cmd[0]);
   const promptOf = (env: FakeEnv) => env.spec('run')!.files!['.workshop/prompt.md'] as string;
 
-  it('sends severe problems back to implementation once with the findings, then opens the pull request flagged', async () => {
+  it('sends severe problems back to implementation with the findings, then opens the pull request flagged when one still holds', async () => {
     await implement('Added a dark theme.');
     const first = await review([severe(), finding()]);
     expect(first.r.status).toBe('succeeded');
@@ -1210,7 +1500,7 @@ describe('code review', () => {
     expect(promptOf(fix)).toContain('describe the whole change');
     expect(JSON.parse(getTicket(1)!.handoff!)).toMatchObject({ before: 'aaa', after: 'ccc', result: { summary: 'Added a dark theme, with a guarded toggle.' } });
 
-    const second = await review([severe()]);
+    const second = await review([severe({ repeat: true })]);
     expect(promptOf(second.env)).toContain('## Severe findings from the previous code review');
     const body = fake.vcs.openPullRequest.mock.calls[0][1].body as string;
     expect(body).toMatch(/^### Code review\n\n\*\*The code review still found severe problems/);
@@ -1277,10 +1567,10 @@ describe('code review', () => {
     expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
     expect(ticketLabels()).toContain(label.stage('implement'));
     expect(JSON.parse(getTicket(1)!.rework!)).toMatchObject({ count: 1 });
-    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('rework 1 of 1'));
+    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('rework 1 of 3'));
 
     await implement('Added a dark theme, with a guarded toggle.', { before: 'bbb', after: 'ccc', ahead: 2 });
-    await review([severe()]);
+    await review([severe({ repeat: true })]);
     expect(fake.vcs.openPullRequest.mock.calls[0][1].body).toMatch(/still found severe problems[\s\S]*with a guarded toggle\./);
     expect(ticketLabels()).toContain(label.stage('pr-review'));
   });
@@ -1302,10 +1592,10 @@ describe('code review', () => {
     expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
     expect(ticketLabels()).toContain(label.stage('implement'));
     expect(JSON.parse(getTicket(1)!.rework!)).toMatchObject({ count: 1 });
-    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('rework 1 of 1'));
+    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('rework 1 of 3'));
 
     await implement('Added a dark theme, with a guarded toggle.', { before: 'bbb', after: 'ccc', ahead: 2 });
-    await review([severe()]);
+    await review([severe({ repeat: true })]);
     expect(fake.vcs.openPullRequest.mock.calls[0][1].body).toMatch(/still found severe problems[\s\S]*with a guarded toggle\./);
     expect(ticketLabels()).toContain(label.stage('pr-review'));
   });
@@ -1317,13 +1607,13 @@ describe('code review', () => {
     fake.tickets.setLabels.mockImplementation(async (_repo: unknown, _n: number, add: string[]) => {
       if (add.includes(label.stage('pr-review'))) throw new Error('GitHub is down');
     });
-    expect((await review([severe()])).r.status).toBe('failed');
+    expect((await review([severe({ repeat: true })])).r.status).toBe('failed');
     expect(getTicket(1)!.pr_number).toBe(7);
     expect(JSON.parse(getTicket(1)!.rework!)).toMatchObject({ count: 1 });
     expect(getTicket(1)!.handoff).not.toBeNull();
     fake.tickets.setLabels.mockImplementation(async () => {});
 
-    await review([severe()]);
+    await review([severe({ repeat: true })]);
     expect(ticketLabels()).toContain(label.stage('pr-review'));
     expect(fake.vcs.commentOnPullRequest.mock.calls[0][2]).toMatch(/^Updated after review\.\n\n### Code review\n\n\*\*The code review still found[\s\S]*Tried again\./);
     expect(getTicket(1)!.rework).toBeNull();
@@ -1336,7 +1626,7 @@ describe('code review', () => {
       await implement('Added a dark theme.');
       await review([severe()]);
       await implement('Tried again.', { before: 'bbb', after: 'ccc', ahead: 2 });
-      await review([severe()]);
+      await review([severe({ repeat: true })]);
       expect(ticketLabels()).toEqual(expect.arrayContaining([label.stage('pr-review'), label.needsInfo]));
       expect(fake.tickets.comment).toHaveBeenLastCalledWith(expect.anything(), 3, expect.stringMatching(/^@me .*won't merge this pull request without you/));
 
@@ -1385,6 +1675,23 @@ describe('publish retries', () => {
     run('DELETE FROM alerts');
   });
 
+  it('at a GitHub rate limit, publishes again just after it resets and holds new launches until then', async () => {
+    const resets = Date.now() + 40 * 60_000;
+    fake.vcs.rateLimitedUntil = () => resets;
+    try {
+      failOnce(fake.tickets.setLabels, Object.assign(new Error('API rate limit exceeded'), { status: 403, response: { headers: { 'x-ratelimit-remaining': '0' } } }), toCodeReview);
+      fake.env = work();
+      const r = await deferred(go());
+      expect(r.status).toBe('publishing');
+      expect(r.publish_retry_at).toBe(resets + 30_000);
+      expect(r.error).toContain("after GitHub's rate limit resets at");
+      expect(r.result).not.toBeNull(); // the agent's work is kept for the retry
+      expect(buildQueue().every((c) => /GitHub's rate limit/.test(c.blockedBy ?? '') || /Depends/.test(c.blockedBy ?? ''))).toBe(true);
+    } finally {
+      delete fake.vcs.rateLimitedUntil;
+    }
+  });
+
   it('publishes again after GitHub fails, without running the agent again or counting a failure', async () => {
     failOnce(fake.tickets.setLabels, gatewayError(), toCodeReview);
     const env = work();
@@ -1398,7 +1705,7 @@ describe('publish retries', () => {
     expect(getTicket(1)!.failures).toBe(0);
     expect(readLog(id).some((l) => l.text === r.error)).toBe(true);
     expect(ticketLabels()).toContain(label.stage('implement'));
-    expect(hostLoads()[0].busy).toBe(0); // a waiting run doesn't hold a slot
+    expect(hostLoads()[0].pools.standard.busy).toBe(0); // a waiting run doesn't hold a slot
 
     // Not due yet: nothing happens.
     reattachRuns();
@@ -1496,6 +1803,116 @@ describe('publish retries', () => {
   });
 });
 
+describe('freeing a slot', () => {
+  // The scheduler kicks a tick from this hook; each call records the run's status at that moment.
+  let calls: (string | undefined)[] = [];
+  let watched = '';
+  const PUSHED = line({ before: '', after: 'def5678', ahead: 1 });
+  const work = (over: Record<string, string[]> = {}) => new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.' })], publish: [PUSHED], ...over });
+  /** A host whose agent keeps working until its container is killed. `env.say` prints a line from it. */
+  const busy = () => {
+    const env = Object.assign(work(), { say: null as ((text: string) => void) | null });
+    let end = () => {};
+    let killed = false;
+    env.follow = async (id: string, _skip: number, onLine: (l: { stream: 'stdout'; text: string }) => void) => {
+      if (!id.startsWith('run')) return onLine({ stream: 'stdout', text: id.startsWith('publish') ? PUSHED : 'ok' });
+      env.say = (text) => onLine({ stream: 'stdout', text });
+      await new Promise<void>((resolve) => (end = resolve));
+    };
+    env.kill = async () => {
+      killed = true;
+      end();
+    };
+    env.wait = async (id: string) => ({ running: false, exitCode: id.startsWith('run') && killed ? 137 : 0, oomKilled: false });
+    return env;
+  };
+
+  beforeEach(() => {
+    setConnectionStatus(ids.env, 'ok');
+    calls = [];
+    watched = '';
+    onRunSettled(() => calls.push(getRun(watched)?.status));
+  });
+  afterEach(() => onRunSettled(() => {}));
+
+  it('tells the scheduler once a run has published, not before', async () => {
+    fake.env = work();
+    watched = go();
+    await settle(watched);
+    await vi.waitFor(() => expect(isDriving(watched)).toBe(false));
+    expect(calls).toEqual(['succeeded']);
+  });
+
+  it('tells the scheduler when the agent fails', async () => {
+    const env = work();
+    env.exitCodes = { prepare: 1 };
+    fake.env = env;
+    watched = go();
+    await vi.waitFor(() => expect(isDriving(watched)).toBe(false));
+    expect(calls).toEqual(['failed']);
+  });
+
+  it('tells the scheduler when publishing fails for now and the run waits to try again', async () => {
+    failOnce(fake.tickets.setLabels, Object.assign(new Error(''), { status: 502 }), (_repo: unknown, _n: number, add: string[]) => add.includes(label.stage('code-review')));
+    fake.env = work();
+    watched = go();
+    await deferred(watched);
+    expect(calls).toEqual(['publishing']);
+    expect(hostLoads()[0].pools.standard.busy).toBe(0);
+  });
+
+  it('tells the scheduler when you stop a running agent', async () => {
+    fake.env = busy();
+    watched = go();
+    await vi.waitFor(() => expect(getRun(watched)!.step).toBe('run'));
+    await stopRun(watched, 'Stopped from Workshop.', false);
+    await vi.waitFor(() => expect(isDriving(watched)).toBe(false));
+    expect(calls.length).toBeGreaterThanOrEqual(1);
+    expect(calls.every((s) => s === 'cancelled')).toBe(true);
+  });
+
+  it('tells the scheduler when you stop a paused run, which nothing is driving', async () => {
+    fake.env = work();
+    watched = go();
+    await settle(watched);
+    run("UPDATE runs SET status = 'paused', ended_at = NULL WHERE id = ?", watched);
+    calls = [];
+    await stopRun(watched, 'Stopped from Workshop.', false);
+    expect(calls).toEqual(['cancelled']);
+  });
+
+  it('tells the scheduler when an agent pauses', async () => {
+    const env = busy();
+    fake.env = env;
+    watched = go();
+    await vi.waitFor(() => expect(env.say).not.toBeNull());
+    const tool = { type: 'tool_use', id: 'a', name: 'Bash', input: { command: 'npm test' } };
+    env.say!(line({ type: 'assistant', message: { content: [tool] } }));
+    env.say!(line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: 'ok' }] } }));
+    requestPause(watched); // between turns, so it stops at once
+    await vi.waitFor(() => expect(isDriving(watched)).toBe(false));
+    expect(calls).toEqual(['paused']);
+  });
+
+  it("doesn't when only the host is out of reach, so a lost run isn't re-attached in a loop", async () => {
+    const env = busy();
+    fake.env = env;
+    watched = go();
+    await vi.waitFor(() => expect(getRun(watched)!.step).toBe('run'));
+    env.ping = async () => {
+      throw new Error('connection refused');
+    };
+    env.wait = async () => {
+      throw new Error('connection refused');
+    };
+    await env.kill('');
+    await vi.waitFor(() => expect(isDriving(watched)).toBe(false));
+    expect(getRun(watched)!.status).toBe('running');
+    expect(calls).toEqual([]);
+    await stopRun(watched, 'Stopped from Workshop.', false);
+  });
+});
+
 describe('dependencies', () => {
   const classifyBlocked = (blocked_by: number[]) => {
     run("UPDATE tickets SET labels = '[]', branch = NULL WHERE id = 1");
@@ -1513,6 +1930,8 @@ describe('dependencies', () => {
     expect(fake.vcs.createBranch).not.toHaveBeenCalled();
     expect(one<{ blocked_by: string; branch: string | null }>('SELECT blocked_by, branch FROM tickets WHERE id = 1')).toEqual({ blocked_by: '["#2"]', branch: null });
     expect(buildQueue().find((c) => c.ticket.id === 1)?.blockedBy).toBe('Depends on #2');
+    expect(all('SELECT blocker_repo, blocker_number, blocker_state FROM ticket_links WHERE ticket_id = 1')).toEqual([{ blocker_repo: 'me/app', blocker_number: 2, blocker_state: 'open' }]);
+    run('DELETE FROM ticket_links');
   });
 
   it('fails readably when none of the named blockers is open', async () => {
@@ -1539,6 +1958,305 @@ describe('dependencies', () => {
   });
 });
 
+describe('breaking large tickets down', () => {
+  const parts = [
+    { title: 'Add the event bus', body: 'Build it.' },
+    { title: 'Move the mixer onto it', body: 'Port it.', after: [1] },
+    { title: 'Remove the old mixer', body: 'Delete it.', after: [1, 2] },
+  ];
+  const split = () => new FakeEnv({ prepare: ['ok'], run: [result({ decision: 'split', reason: 'Three separable pieces.', parts })] });
+  const outOfTurns = () => new FakeEnv({ prepare: ['ok'], run: [line({ type: 'result', subtype: 'error_max_turns', is_error: true, errors: [] })] });
+  const setLabels = (...labels: string[]) => run('UPDATE tickets SET labels = ?, parts = NULL WHERE id = 1', JSON.stringify(labels));
+  const labels = () => JSON.parse(getTicket(1)!.labels) as string[];
+  let next: number;
+
+  beforeEach(() => {
+    next = 40;
+    fake.tickets.createTicket = vi.fn(async () => ({ number: ++next, url: `https://github.com/me/app/issues/${next}` }));
+    fake.tickets.setLabels = vi.fn(async () => {});
+  });
+  afterEach(() => run('UPDATE tickets SET parts = NULL WHERE id = 1'));
+
+  it('opens the parts in place of the ticket, links their order, and leaves the ticket alone', async () => {
+    setLabels(label.nominated);
+    fake.env = split();
+    expect((await settle(go('classifier'))).status).toBe('succeeded');
+    expect(fake.env.spec('run')!.files!['.workshop/prompt.md']).toContain('A ticket you would size L or XL must be broken down');
+
+    expect(fake.tickets.createTicket.mock.calls.map((c: any[]) => c[1])).toEqual([
+      { title: 'Add the event bus', body: expect.stringContaining('Build it.\n\n---\n_Part 1 of 3 of #3'), labels: [label.nominated] },
+      { title: 'Move the mixer onto it', body: expect.stringContaining('_Part 2 of 3 of #3'), labels: [label.nominated] },
+      { title: 'Remove the old mixer', body: expect.stringContaining('_Part 3 of 3 of #3'), labels: [label.nominated] },
+    ]);
+    // The second waits for the first, the third for both.
+    expect(fake.tickets.addBlocker.mock.calls.map((c: any[]) => [c[1], c[2]])).toEqual([[42, 41], [43, 41], [43, 42]]);
+    expect(labels()).toEqual(expect.arrayContaining([label.skip, label.split]));
+    expect(fake.vcs.createBranch).not.toHaveBeenCalled();
+    const comment = fake.tickets.comment.mock.calls.at(-1)![2] as string;
+    expect(comment).toContain('Workshop broke this ticket into smaller ones: Three separable pieces.');
+    expect(comment).toContain('- [ ] #41\n- [ ] #42\n- [ ] #43');
+    expect(buildQueue().find((c) => c.ticket.id === 1)).toBeUndefined();
+  });
+
+  it('works on a large ticket whole when breaking tickets down is switched off', async () => {
+    saveSettings({ splitTickets: false });
+    try {
+      setLabels(label.nominated);
+      fake.env = split();
+      const refused = await settle(go('classifier'));
+      expect(fake.env.spec('run')!.files!['.workshop/prompt.md']).toContain('Do not return "split" for this ticket.');
+      expect(refused).toMatchObject({ status: 'failed', error: expect.stringContaining("can't be split") });
+      expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+
+      run('DELETE FROM runs');
+      setLabels(label.nominated);
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ decision: 'accept', size: 'xl', reason: 'x' })] });
+      expect((await settle(go('classifier'))).status).toBe('succeeded');
+      expect(labels()).toContain(label.size('xl'));
+
+      // And an agent that runs out of turns on it fails like any other: nothing sends it back to be split.
+      run('DELETE FROM runs');
+      setLabels(label.size('xl'), label.stage('implement'));
+      fake.env = outOfTurns();
+      await settle(go());
+      expect(labels()).not.toContain(label.tooBig);
+    } finally {
+      saveSettings({ splitTickets: true });
+    }
+  });
+
+  it("doesn't nominate the parts of a ticket that wasn't, or open one twice when publishing is retried", async () => {
+    setLabels();
+    fake.env = split();
+    let calls = 0;
+    fake.tickets.createTicket = vi.fn(async () => {
+      if (++calls === 2) throw Object.assign(new Error('boom'), { status: 422 });
+      return { number: ++next, url: 'u' };
+    });
+    expect((await settle(go('classifier'))).status).toBe('failed');
+    expect(partsOf(getTicket(1)!).map((p) => p.number)).toEqual([41]);
+
+    fake.env = split();
+    run('DELETE FROM runs');
+    expect((await settle(go('classifier'))).status).toBe('succeeded');
+    expect(partsOf(getTicket(1)!).map((p) => [p.index, p.number])).toEqual([[0, 41], [1, 42], [2, 43]]);
+    expect(fake.tickets.createTicket).toHaveBeenCalledTimes(4);
+    expect(fake.tickets.createTicket.mock.calls.every((c: any[]) => c[1].labels.length === 0)).toBe(true);
+  });
+
+  it('sends a large ticket back to be broken down when its agent runs out of turns', async () => {
+    setLabels(label.size('xl'), label.stage('implement'));
+    fake.env = outOfTurns();
+    expect(await settle(go())).toMatchObject({ status: 'failed', error: 'Reached the 300-turn limit.' });
+    expect(labels()).toEqual([label.size('xl'), label.tooBig]);
+    expect(getTicket(1)!.failures).toBe(0);
+    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('the Classifier will break it into smaller ones next'));
+    expect(fake.tickets.setLabels).not.toHaveBeenCalledWith(expect.anything(), 3, [label.failed], []);
+    updateAgent('classifier', { model: 'claude-sonnet-5-5' });
+    expect(buildQueue().find((c) => c.ticket.id === 1)).toMatchObject({ agent: 'classifier', mode: 'normal' });
+
+    // The Classifier is then told it has to split, and an accept is refused.
+    run('DELETE FROM runs');
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ decision: 'accept', size: 'l', reason: 'x', one_change: 'One change.' })] });
+    const refused = await settle(go('classifier'));
+    expect(fake.env.spec('run')!.files!['.workshop/prompt.md']).toContain('ran out of turns or time');
+    expect(refused).toMatchObject({ status: 'failed', error: expect.stringContaining('must be broken down') });
+
+    run('DELETE FROM runs');
+    fake.env = split();
+    expect((await settle(go('classifier'))).status).toBe('succeeded');
+    expect(labels()).toEqual(expect.arrayContaining([label.skip, label.split]));
+    expect(labels()).not.toContain(label.tooBig);
+  });
+
+  it('does the same on the time limit', async () => {
+    setLabels(label.size('l'), label.stage('design'));
+    const env = new FakeEnv({});
+    let release = () => {};
+    env.inspect = async () => ({ running: true, exitCode: 0, oomKilled: false });
+    env.follow = () => new Promise<void>((done) => (release = done));
+    env.kill = async () => release();
+    env.wait = async () => ({ running: false, exitCode: 137, oomKilled: false });
+    fake.env = env;
+    run(
+      `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+       VALUES ('slow', 1, 1, 'design', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
+      ids.env,
+      ids.model,
+      Date.now() - 5 * 60_000,
+      Date.now() - 6 * 60_000,
+    );
+    await drive('slow');
+    expect(getRun('slow')).toMatchObject({ status: 'failed', error: 'Stopped after the 1-minute time limit.' });
+    expect(labels()).toEqual([label.size('l'), label.tooBig]);
+  });
+
+  it('closes the ticket once every part is closed, and not before', async () => {
+    const two = JSON.stringify([{ index: 0, number: 41, url: 'u', title: 'a' }, { index: 1, number: 42, url: 'u', title: 'b' }]);
+    run('UPDATE tickets SET labels = ?, parts = ? WHERE id = 1', JSON.stringify([label.skip, label.split]), two);
+    run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 41, 'a', '', 'u', 'me', 'closed', '[]', '2026-10-13T00:00:00Z'), (1, 42, 'b', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z')");
+    try {
+      fake.tickets.close.mockClear();
+      await closeFinishedSplits(getRepo(1)!);
+      expect(fake.tickets.close).not.toHaveBeenCalled();
+      expect(getTicket(1)!.state).toBe('open');
+
+      run("UPDATE tickets SET state = 'closed' WHERE number = 42");
+      await closeFinishedSplits(getRepo(1)!);
+      expect(fake.tickets.close.mock.calls.map((c: any[]) => c[1])).toEqual([3]);
+      expect(getTicket(1)!.state).toBe('closed');
+      expect(fake.tickets.comment.mock.calls.at(-1)![2]).toBe('Every ticket this one was broken into is closed (#41, #42), so Workshop closed it.');
+
+      // Without the split label (you took it off to keep the ticket), it is left alone.
+      run("UPDATE tickets SET state = 'open', labels = '[]' WHERE id = 1");
+      fake.tickets.close.mockClear();
+      await closeFinishedSplits(getRepo(1)!);
+      expect(fake.tickets.close).not.toHaveBeenCalled();
+    } finally {
+      run('DELETE FROM tickets WHERE number IN (41, 42)');
+      run("UPDATE tickets SET state = 'open' WHERE id = 1");
+    }
+  });
+
+  it('leaves a part of a part, and a ticket with a pull request, to fail as usual', async () => {
+    // #3 is a part of #8, which is a part of #9.
+    run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, parts) VALUES (1, 8, 'Mid', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z', ?), (1, 9, 'Top', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z', ?)", JSON.stringify([{ index: 0, number: 3, url: 'u', title: 'x' }]), JSON.stringify([{ index: 0, number: 8, url: 'u', title: 'x' }]));
+    try {
+      setLabels(label.size('xl'), label.stage('implement'));
+      fake.env = outOfTurns();
+      await settle(go());
+      expect(labels()).toEqual([label.size('xl'), label.stage('implement')]);
+      expect(getTicket(1)!.failures).toBe(1);
+      // The Classifier can't split it either, so a large size goes through.
+      run('DELETE FROM runs');
+      setLabels();
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ decision: 'accept', size: 'l', reason: 'Big.' })] });
+      expect((await settle(go('classifier'))).status).toBe('succeeded');
+      expect(fake.env.spec('run')!.files!['.workshop/prompt.md']).toContain('Do not return "split"');
+    } finally {
+      run('DELETE FROM tickets WHERE number IN (8, 9)');
+    }
+
+    run('DELETE FROM runs');
+    setLabels(label.size('xl'), label.stage('implement'));
+    run('UPDATE tickets SET pr_number = 7, failures = 0 WHERE id = 1');
+    fake.env = outOfTurns();
+    await settle(go());
+    expect(labels()).not.toContain(label.tooBig);
+    expect(getTicket(1)!.failures).toBe(1);
+  });
+});
+
+describe('usage of a session that ends without a result', () => {
+  const reply = (id: string, read: number, text: string) => line({ type: 'assistant', parent_tool_use_id: null, message: { id, usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: read, output_tokens: 1 }, content: [{ type: 'text', text }] } });
+  const spend = (id: string) => all<{ input_tokens: number; output_tokens: number; cost_usd: number }>('SELECT input_tokens, output_tokens, cost_usd FROM spend WHERE run_id = ?', id);
+
+  it('records what the agent used before it ran out of time', async () => {
+    // An earlier run of this model sets the price: $1 for 1,000,000 tokens.
+    run("INSERT INTO spend (run_id, ts, model, billing, input_tokens, output_tokens, cost_usd) VALUES ('earlier', 1, 'claude-priced', 'subscription', 990000, 10000, 1)");
+    const env = new FakeEnv({});
+    let release = () => {};
+    env.inspect = async () => ({ running: true, exitCode: 0, oomKilled: false });
+    env.follow = (_id: string, _skip: number, onLine: (l: { stream: 'stdout'; text: string }) => void) => {
+      for (const text of [reply('m1', 990, 'x'.repeat(220)), reply('m1', 990, 'y'.repeat(110)), reply('m2', 1990, '')]) onLine({ stream: 'stdout', text });
+      return new Promise<void>((done) => (release = done));
+    };
+    env.kill = async () => release();
+    env.wait = async () => ({ running: false, exitCode: 137, oomKilled: false });
+    fake.env = env;
+    run(
+      `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+       VALUES ('cut-short', 1, 1, 'implement', 'normal', 1, ?, ?, 'claude-priced', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
+      ids.env,
+      ids.model,
+      Date.now() - 5 * 60_000,
+      Date.now() - 6 * 60_000,
+    );
+    try {
+      await drive('cut-short');
+      expect(getRun('cut-short')).toMatchObject({ status: 'failed', error: 'Stopped after the 1-minute time limit.', input_tokens: 3000, output_tokens: 300 });
+      const [row] = spend('cut-short');
+      expect(row).toMatchObject({ input_tokens: 3000, output_tokens: 300 });
+      expect(row.cost_usd).toBeCloseTo(0.0033, 6);
+    } finally {
+      run("DELETE FROM spend WHERE run_id IN ('earlier', 'cut-short')");
+    }
+  });
+
+  it("leaves a run that printed a result to the result's own figures", async () => {
+    fake.env = new FakeEnv({
+      prepare: ['ok'],
+      run: [reply('m1', 990, 'hello'), line({ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.5, structured_output: { outcome: 'done', summary: 'ok', tests: 'ok' }, usage: { input_tokens: 10, output_tokens: 5 } })],
+      publish: [line({ before: '', after: 'def5678', ahead: 1 })],
+    });
+    const id = go();
+    await settle(id);
+    expect(spend(id)).toEqual([{ input_tokens: 10, output_tokens: 5, cost_usd: 0.5 }]);
+  });
+});
+
+describe('run statistics', () => {
+  it('keeps the turns each session took and what the run pushed', async () => {
+    fake.vcs.diffStats = vi.fn(async () => ({ files: 3, additions: 120, deletions: 14 }));
+    fake.env = new FakeEnv({
+      prepare: ['ok'],
+      run: [line({ type: 'result', subtype: 'success', is_error: false, num_turns: 42, structured_output: { outcome: 'done', summary: 'ok', tests: 'ok' }, usage: { input_tokens: 10, output_tokens: 5 } })],
+      publish: [line({ before: 'abc1234', after: 'def5678', ahead: 1 })],
+    });
+    const id = go();
+    await settle(id);
+    expect(fake.vcs.diffStats).toHaveBeenCalledWith(expect.anything(), 'main', 'def5678');
+    expect(runView(id)).toMatchObject({ turns: 42, diff: { files: 3, additions: 120, deletions: 14 } });
+  });
+
+  it('shrugs off a host that cannot count', async () => {
+    fake.vcs.diffStats = vi.fn(async () => {
+      throw new Error('nope');
+    });
+    fake.env = new FakeEnv({
+      prepare: ['ok'],
+      run: [result({ outcome: 'done', summary: 'ok', tests: 'ok' })],
+      publish: [line({ before: '', after: 'def5678', ahead: 1 })],
+    });
+    const id = go();
+    expect((await settle(id)).status).toBe('succeeded');
+    expect(fake.vcs.diffStats).toHaveBeenCalledWith(expect.anything(), 'main', 'def5678');
+    expect(runView(id)).toMatchObject({ turns: null, diff: null });
+  });
+});
+
+describe('ticket totals', () => {
+  it("adds up a ticket's runs and takes the diff from its last push", async () => {
+    const { ticketTotals } = await import('../src/ticket-totals.ts');
+    run('DELETE FROM runs');
+    const add = (id: string, status: string, start: number, end: number | null, cost: number) =>
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at, cost_usd, input_tokens, output_tokens) VALUES (?, 1, 1, 'implement', 1, 'm', 'subscription', ?, ?, ?, ?, 1000, 10)", id, status, start, end, cost);
+    add('one', 'failed', 1000, 61_000, 0.5);
+    add('two', 'succeeded', 100_000, 400_000, 1.25);
+    add('three', 'succeeded', 500_000, 560_000, 0.25);
+    run("INSERT INTO run_stats (run_id, turns, files, additions, deletions) VALUES ('one', 10, NULL, NULL, NULL), ('two', 40, 3, 120, 14), ('three', 5, NULL, NULL, NULL)");
+    try {
+      const [t] = ticketTotals(600_000).filter((x) => x.ticketId === 1);
+      expect(t).toMatchObject({
+        ticket: 'me/app#3',
+        runs: 3,
+        failedRuns: 1,
+        working: false,
+        agentMs: 60_000 + 300_000 + 60_000,
+        costUsd: 2,
+        tokens: 3030,
+        turns: 55,
+        firstStartedAt: 1000,
+        lastEndedAt: 560_000,
+        diff: { files: 3, additions: 120, deletions: 14 },
+      });
+    } finally {
+      run("DELETE FROM run_stats WHERE run_id IN ('one', 'two', 'three')");
+      run('DELETE FROM runs');
+    }
+  });
+});
+
 describe('launchNow', () => {
   const script = () => ({ prepare: ['ok'], run: [RATE, result({ outcome: 'done', summary: 'Done.', tests: 'ok' })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
 
@@ -1547,8 +2265,7 @@ describe('launchNow', () => {
     recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
     setConnectionStatus(ids.env, 'ok');
     fake.env = new FakeEnv(script());
-    fake.models.models = () => [];
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model });
+    updateAgent('implement', { model: 'claude-sonnet-5-5' });
     const id = launchNow(1);
     expect(getRun(id)).toMatchObject({ ticket_id: 1, agent: 'implement' });
     expect(() => launchNow(1)).toThrow("An agent is already working on this ticket.");
@@ -1566,6 +2283,439 @@ describe('launchNow', () => {
   });
 });
 
+describe('agent sizes', () => {
+  const done = () => new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.', tests: 'ok' })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+  const configure = (cfg: object) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, ...cfg }), ids.env);
+  const sized = { smallSlots: 3, smallCpus: 1, smallMemoryGb: 0.5, largeSlots: 1, largeCpus: 4, largeMemoryGb: 8 };
+  const limits = () => fake.env.started.map((s: StepSpec) => [s.cpus, s.memoryMb]);
+  const candidate = () => buildQueue().find((c) => c.ticket.id === 1)!;
+
+  beforeEach(() => {
+    saveSettings({ mode: 'always' });
+    setConnectionStatus(ids.env, 'ok');
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    updateAgent('implement', { model: 'claude-sonnet-5-5' });
+    fake.env = done();
+  });
+  afterEach(() => configure({}));
+
+  it("starts every step of a run with its size's limits", async () => {
+    configure(sized);
+    const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'large', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+    expect((await settle(id)).size).toBe('large');
+    expect(limits()).toEqual([[4, 8192], [4, 8192], [4, 8192]]);
+
+    fake.env = done();
+    run('DELETE FROM runs');
+    const small = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'small', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+    await settle(small);
+    expect(limits()[0]).toEqual([1, 512]);
+  });
+
+  it('uses the standard limits for a size the host keeps no slots for, and for runs with no size', async () => {
+    const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'large', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+    await settle(id);
+    expect(limits()[0]).toEqual([2, 4096]);
+    // Limits set for a size without slots are ignored too.
+    configure({ largeCpus: 8, largeMemoryGb: 16 });
+    fake.env = done();
+    run('DELETE FROM runs');
+    await settle(go());
+    expect(getRun(one<{ id: string }>('SELECT id FROM runs')!.id)!.size).toBe('standard');
+    expect(limits()[0]).toEqual([2, 4096]);
+  });
+
+  it('sizes a queued ticket, and holds it only when its own slots are taken', () => {
+    configure(sized);
+    expect(candidate()).toMatchObject({ agent: 'implement', size: 'standard', blockedBy: null, hostId: ids.env });
+
+    // An XL ticket is large: a busy standard slot doesn't hold it, a busy large one does.
+    run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('xl'), label.stage('implement')]));
+    expect(candidate()).toMatchObject({ size: 'large', blockedBy: null });
+    run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 9, 'Other', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z')");
+    const other = one<{ id: number }>('SELECT id FROM tickets WHERE number = 9')!.id;
+    const occupy = (size: string) =>
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES (?, ?, ?, 'implement', 1, ?, ?, 'm', 'subscription', 'running', 0)", `busy-${size}`, other, repoOf(other), ids.env, size);
+    try {
+      occupy('standard');
+      expect(hostLoads().find((h) => h.id === ids.env)!.pools).toEqual({ standard: { slots: 1, busy: 1, borrowed: 0 }, small: { slots: 3, busy: 0, borrowed: 0 }, large: { slots: 1, busy: 0, borrowed: 0 } });
+      expect(candidate().blockedBy).toBeNull();
+      run("DELETE FROM runs WHERE id = 'busy-standard'");
+      occupy('large');
+      expect(candidate().blockedBy).toBe('Every agent host is busy or offline');
+      // Without large slots, the large run holds the standard slot instead.
+      configure({});
+      expect(hostLoads().find((h) => h.id === ids.env)!.pools).toEqual({ standard: { slots: 1, busy: 1, borrowed: 0 } });
+      expect(candidate().blockedBy).toBe('Every agent host is busy or offline');
+    } finally {
+      run('DELETE FROM tickets WHERE number = 9');
+    }
+  });
+
+  describe('borrowing a larger slot', () => {
+    let other: number;
+    const pools = () => hostLoads().find((h) => h.id === ids.env)!.pools;
+    const occupy = (id: string, size: string, slot: string | null = null, ticketId = other) =>
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, slot, model, billing, status, started_at) VALUES (?, ?, ?, 'implement', 1, ?, ?, ?, 'm', 'subscription', 'running', 0)", id, ticketId, repoOf(ticketId), ids.env, size, slot);
+    const ticket = (number: number, labels: string[]) =>
+      Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, ?, 'More', '', 'u', 'me', 'open', ?, '2026-10-14T00:00:00Z')", number, JSON.stringify(labels)).lastInsertRowid);
+
+    beforeEach(() => {
+      updateAgent('classifier', { model: 'claude-sonnet-5-5' });
+      configure({ smallSlots: 1 });
+      // Not ready itself: it only owns the runs that fill slots.
+      other = ticket(9, [label.failed]);
+      run('UPDATE tickets SET labels = ? WHERE id = 1', '[]'); // ready for the Classifier: small
+    });
+    afterEach(() => {
+      run('DELETE FROM runs');
+      run('DELETE FROM tickets WHERE number IN (9, 10)');
+    });
+
+    it('starts a small agent in a free standard slot when the small one is taken and no standard work is ready', async () => {
+      occupy('busy-small', 'small');
+      expect(candidate()).toMatchObject({ agent: 'classifier', size: 'small', slot: 'standard', blockedBy: null, hostId: ids.env });
+      allocate(getSettings(), Date.now());
+      const started = one<{ id: string; slot: string; size: string }>("SELECT id, slot, size FROM runs WHERE ticket_id = 1")!;
+      expect(started).toMatchObject({ size: 'small', slot: 'standard' });
+      expect(pools()).toEqual({ small: { slots: 1, busy: 1, borrowed: 0 }, standard: { slots: 1, busy: 1, borrowed: 1 } });
+      expect(hostViews().find((h) => h.id === ids.env)!.pools).toEqual([
+        { size: 'small', slots: 1, busy: 1, borrowed: 0 },
+        { size: 'standard', slots: 1, busy: 1, borrowed: 1 },
+      ]);
+      await settle(started.id);
+    });
+
+    it('gives a contested standard slot to the ready standard ticket', async () => {
+      occupy('busy-small', 'small');
+      const standard = ticket(10, [label.size('s'), label.stage('implement')]);
+      const q = buildQueue();
+      expect(q.find((c) => c.ticket.id === standard)).toMatchObject({ size: 'standard', slot: 'standard', blockedBy: null });
+      expect(candidate()).toMatchObject({ size: 'small', blockedBy: 'Every agent host is busy or offline' });
+      allocate(getSettings(), Date.now());
+      const started = all<{ id: string; ticket_id: number }>("SELECT id, ticket_id FROM runs WHERE id NOT LIKE 'busy-%'");
+      expect(started.map((r) => r.ticket_id)).toEqual([standard]);
+      await settle(started[0].id);
+    });
+
+    it('never starts a large agent in a smaller slot', () => {
+      configure({ smallSlots: 1, largeSlots: 1 });
+      run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('xl'), label.stage('implement')]));
+      expect(candidate()).toMatchObject({ size: 'large', slot: 'large', blockedBy: null });
+      occupy('busy-large', 'large');
+      expect(candidate()).toMatchObject({ size: 'large', slot: null, hostId: null, blockedBy: 'Every agent host is busy or offline' });
+      expect(pools().standard).toEqual({ slots: 1, busy: 0, borrowed: 0 });
+    });
+
+    it('counts a borrowed slot where it was taken, and in standard once the host drops that pool', () => {
+      configure({ smallSlots: 1, largeSlots: 1 });
+      occupy('busy-borrow', 'standard', 'large');
+      expect(pools()).toMatchObject({ standard: { busy: 0, borrowed: 0 }, large: { busy: 1, borrowed: 1 } });
+      configure({ smallSlots: 1 });
+      expect(pools()).toMatchObject({ standard: { busy: 1, borrowed: 0 } });
+    });
+
+    it('resumes a paused small run in a free standard slot, and refuses when that is taken too', async () => {
+      occupy('busy-small', 'small');
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, model_connection_id, billing, status, step, pause_reason, started_at) VALUES ('paused', 1, 1, 'classifier', 1, ?, 'small', 'claude-sonnet-5-5', ?, 'subscription', 'paused', 'run', 'manual', 0)", ids.env, ids.model);
+      occupy('busy-standard', 'standard', null, ticket(10, [label.failed]));
+      expect(() => resumeNow('paused')).toThrow('box has no free agent slot.');
+      run("DELETE FROM runs WHERE id = 'busy-standard'");
+      fake.env = done();
+      resumeNow('paused');
+      expect(getRun('paused')).toMatchObject({ status: 'running', slot: 'standard' });
+      expect(pools().standard).toEqual({ slots: 1, busy: 1, borrowed: 1 });
+      await settle('paused');
+    });
+  });
+});
+
+describe('allocation', () => {
+  const script = () => ({ usage: [RATE, result({})], prepare: ['ok'], run: [RATE, result({ outcome: 'done', summary: 'Done.', tests: 'ok' })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+  const configure = (slots: number) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots, cpus: 2, memoryGb: 4 }), ids.env);
+  const started = () => all<{ id: string; ticket_id: number }>("SELECT id, ticket_id FROM runs WHERE id NOT LIKE 'busy-%'");
+  const ticketIds = () => all<{ id: number }>('SELECT id FROM tickets ORDER BY id').map((t) => t.id);
+
+  beforeEach(() => {
+    saveSettings({ mode: 'always' });
+    setConnectionStatus(ids.env, 'ok');
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
+    fake.tickets.listChanged = async () => [];
+    fake.env = new FakeEnv(script());
+    for (const n of [20, 21, 22]) {
+      run(
+        `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, ?, 'Ready', '', 'u', 'me', 'open', ?, '2026-10-14T00:00:00Z')`,
+        n,
+        JSON.stringify([label.size('s'), label.stage('implement')]),
+      );
+    }
+  });
+  afterEach(async () => {
+    await new Promise((done) => setTimeout(done, 700)); // let ticks kicked by Refresh and the probes run before cleaning up
+    for (const r of all<{ id: string }>("SELECT id FROM runs WHERE id NOT LIKE 'busy-%'")) await settle(r.id);
+    run('DELETE FROM runs');
+    run('DELETE FROM tickets WHERE number IN (20, 21, 22)');
+    configure(1);
+  });
+
+  it('starts an agent in every free slot in one pass, and holds the rest', async () => {
+    configure(3);
+    const queue = allocate(getSettings(), Date.now());
+    expect(started()).toHaveLength(3);
+    expect(hostLoads().find((h) => h.id === ids.env)!.pools.standard).toEqual({ slots: 3, busy: 3, borrowed: 0 });
+    expect(queue).toHaveLength(1);
+    expect(queue[0].blockedBy).toBe('Every agent host is busy or offline');
+    expect(ticketIds()).toContain(queue[0].ticket.id);
+  });
+
+  it('fills every free slot on a regular tick', async () => {
+    configure(3);
+    await tick();
+    expect(started()).toHaveLength(3);
+  });
+
+  it('counts slots already in use', () => {
+    configure(3);
+    const other = one<{ id: number }>('SELECT id FROM tickets WHERE number = 22')!.id;
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES ('busy-standard', ?, ?, 'implement', 1, ?, 'standard', 'm', 'subscription', 'running', 0)", other, repoOf(other), ids.env);
+    const queue = allocate(getSettings(), Date.now());
+    expect(started()).toHaveLength(2);
+    expect(hostLoads().find((h) => h.id === ids.env)!.pools.standard).toEqual({ slots: 3, busy: 3, borrowed: 0 });
+    expect(queue.map((c) => c.blockedBy)).toEqual(['Every agent host is busy or offline']);
+  });
+
+  it('waits on Refresh for the allowance check, then fills the free slots', async () => {
+    configure(2);
+    run('DELETE FROM allowance_samples');
+    forgetProbe(ids.model);
+    expect(buildQueue().every((c) => c.blockedBy === 'Checking allowance')).toBe(true);
+    await refreshNow();
+    expect(fake.env.started.filter((spec: StepSpec) => spec.labels?.['workshop.probe'] === String(ids.model))).toHaveLength(1);
+    expect(started()).toHaveLength(2);
+  });
+
+  describe('while a GitHub sync is running', () => {
+    let release = () => {};
+    let gate = Promise.resolve();
+    let sync: Promise<unknown> = Promise.resolve();
+    const ticket20 = () => one<{ id: number }>('SELECT id FROM tickets WHERE number = 20')!.id;
+    beforeEach(() => {
+      gate = new Promise<void>((r) => (release = r));
+      sync = Promise.resolve();
+    });
+    afterEach(async () => {
+      release();
+      await sync; // the sync left running ends before the fakes change
+      onRunSettled(() => {});
+    });
+
+    it('reuses a freed slot before the sync completes', async () => {
+      configure(1);
+      let listed = 0;
+      let synced = false;
+      fake.tickets.listChanged = async () => {
+        listed++;
+        await gate;
+        return [];
+      };
+      onRunSettled(kick);
+      sync = syncSoon().then(() => (synced = true));
+      await vi.waitFor(() => expect(listed).toBe(1));
+      await tick(); // the timer's tick allocates without waiting for the sync
+      expect(started()).toHaveLength(1);
+      await settle(started()[0].id);
+      await vi.waitFor(() => expect(started()).toHaveLength(2), { timeout: 2000 });
+      expect(synced).toBe(false);
+      release();
+      await sync;
+    });
+
+    it('fills a free slot on syncSoon before the sync completes', async () => {
+      configure(1);
+      let listed = 0;
+      let synced = false;
+      fake.tickets.listChanged = async () => {
+        listed++;
+        await gate;
+        return [];
+      };
+      sync = syncSoon().then(() => (synced = true));
+      expect(started()).toHaveLength(1); // the allocation pass starts before its first await
+      await vi.waitFor(() => expect(listed).toBe(1));
+      expect(synced).toBe(false);
+      release();
+      await sync;
+      expect(started()).toHaveLength(1);
+    });
+
+    it("doesn't launch a ticket whose blockers it hasn't read yet", async () => {
+      configure(3);
+      const labels = [label.size('s'), label.stage('implement')];
+      fake.tickets.listChanged = async () => [{ number: 20, title: 'Ready', body: '', state: 'open', author: 'me', url: 'u', updatedAt: '2026-10-14T00:00:00Z', labels, openBlockers: 1 }];
+      fake.tickets.blockers = vi.fn(async (_r: unknown, n: number) => {
+        await gate;
+        return n === 20 ? [{ repo: 'me/app', number: 2, state: 'open', url: '' }] : [];
+      });
+      // Not syncSoon(): its up-front allocation would start ticket 20 before the sync sees it.
+      sync = syncRepo(getRepo(1)!);
+      await vi.waitFor(() => expect(checkingBlockers.has(ticket20())).toBe(true));
+      expect(buildQueue().find((c) => c.ticket.id === ticket20())?.blockedBy).toBe('Checking what it depends on');
+      allocate(getSettings(), Date.now());
+      expect(started().map((r) => r.ticket_id)).not.toContain(ticket20());
+      release();
+      await sync;
+      expect(checkingBlockers.size).toBe(0);
+      expect(buildQueue().find((c) => c.ticket.id === ticket20())?.blockedBy).toBe('Depends on #2');
+    });
+  });
+
+  it('never overlaps allocation passes, and runs one more for calls made during one', async () => {
+    configure(3);
+    run('DELETE FROM tickets WHERE number IN (21, 22)');
+    const a = allocatePass();
+    expect(started()).toHaveLength(2); // tickets 1 and 20, started before the first await
+    run(
+      `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 21, 'Ready', '', 'u', 'me', 'open', ?, '2026-10-14T00:00:00Z')`,
+      JSON.stringify([label.size('s'), label.stage('implement')]),
+    );
+    const b = allocatePass();
+    const c = allocatePass();
+    expect(b).toBe(a);
+    expect(c).toBe(a);
+    expect(started()).toHaveLength(2);
+    await a;
+    expect(started()).toHaveLength(3); // ticket 21, picked up by the single re-run
+    const d = allocatePass();
+    expect(d).not.toBe(a);
+    await d;
+  });
+
+  it('shares an allowance check that is already running', async () => {
+    run('DELETE FROM allowance_samples');
+    const first = probeAllowance(ids.model, true);
+    const second = probeAllowance(ids.model, true);
+    expect(second).toBe(first);
+    expect(await second).toEqual(await first);
+    expect(fake.env.started.filter((spec: StepSpec) => spec.cmd[0] === 'usage-probe')).toHaveLength(1);
+  });
+});
+
+describe('sync progress', () => {
+  type Progress = ReturnType<typeof syncProgress>;
+  let seen: Progress[] = [];
+  const record = (t: string) => t === 'sync' && seen.push(syncProgress());
+  let release = () => {};
+  let gate = Promise.resolve();
+  let mode: ReturnType<typeof getSettings>['mode'] = 'paused';
+
+  beforeEach(() => {
+    mode = getSettings().mode;
+    saveSettings({ mode: 'paused' }); // nothing launches: only the sync is under test
+    const r = getRepo(1)!;
+    run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (?, ?, 'me/other', 'main', 'u', 1)", r.vcs_connection_id, r.ticket_connection_id);
+    gate = new Promise<void>((done) => (release = done));
+    fake.tickets.listChanged = async () => [];
+    resetSyncProgress();
+    seen = [];
+    bus.on('topic', record);
+  });
+  afterEach(async () => {
+    release();
+    bus.off('topic', record);
+    await syncSoon(); // nothing left running when the fakes change
+    run("DELETE FROM repos WHERE full_name = 'me/other'");
+    saveSettings({ mode });
+  });
+
+  it('steps from requested through each repository to idle', async () => {
+    const before = Date.now();
+    await syncSoon();
+    expect(seen[0]).toMatchObject({ state: 'requested', kind: 'sync' });
+    const syncing = seen.filter((p) => p.state === 'running' && p.phase === 'sync');
+    expect(syncing.every((p) => p.total === 2 && p.kind === 'sync')).toBe(true);
+    expect([...new Set(syncing.map((p) => p.done))]).toEqual([0, 1, 2]);
+    expect(syncing.map((p) => p.repo)).toEqual(expect.arrayContaining(['me/app', 'me/other']));
+    expect(seen.at(-1)).toMatchObject({ state: 'idle', kind: 'sync', phase: null, lastError: null });
+    expect(seen.at(-1)!.lastFinishedAt).toBeGreaterThanOrEqual(before);
+  });
+
+  it('shows a request made during a running pass as waiting, then runs it', async () => {
+    let listed = 0;
+    fake.tickets.listChanged = async () => {
+      listed++;
+      await gate;
+      return [];
+    };
+    const first = syncSoon();
+    await vi.waitFor(() => expect(listed).toBe(1));
+    expect(syncProgress()).toMatchObject({ state: 'running', repo: 'me/app' });
+    void syncSoon();
+    expect(syncProgress()).toMatchObject({ state: 'waiting', kind: 'sync' });
+    seen = [];
+    release();
+    await first;
+    expect(listed).toBe(3); // me/other was read after the click, so only me/app runs again
+    const states = seen.map((p) => p.state).filter((s, i, a) => s !== a[i - 1]);
+    expect(states).toEqual(['waiting', 'running', 'idle']);
+  });
+
+  it('goes through the sync, the usage checks and starting work on Refresh, and resolves after its sync', async () => {
+    run('DELETE FROM allowance_samples');
+    forgetProbe(ids.model);
+    fake.env = new FakeEnv({ usage: [RATE, result({})] });
+    let listed = 0;
+    fake.tickets.listChanged = async () => {
+      listed++;
+      await gate;
+      return [];
+    };
+    let done = false;
+    const refresh = refreshNow().then(() => (done = true));
+    expect(refreshNow()).toBe(refreshNow()); // a second Refresh joins the first
+    await vi.waitFor(() => expect(listed).toBe(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(done).toBe(false);
+    expect(syncProgress()).toMatchObject({ state: 'running', kind: 'refresh', phase: 'sync' });
+    release();
+    await refresh;
+    expect(fake.env.started.filter((spec: StepSpec) => spec.cmd[0] === 'usage-probe')).toHaveLength(1);
+    const phases = seen.map((p) => p.phase).filter((p, i, a) => p !== a[i - 1]);
+    expect(phases).toEqual([null, 'sync', 'usage', 'allocate', null]);
+    const usage = seen.filter((p) => p.phase === 'usage');
+    expect(usage.every((p) => p.total === 1)).toBe(true);
+    expect(usage.at(-1)!.done).toBe(1);
+    expect(seen.every((p) => p.kind === 'refresh')).toBe(true);
+    expect(seen.at(-1)).toMatchObject({ state: 'idle', kind: 'refresh' });
+  });
+
+  it('records a failing repository and still finishes', async () => {
+    const other = one<{ id: number }>("SELECT id FROM repos WHERE full_name = 'me/other'")!.id;
+    const synced: string[] = [];
+    fake.tickets.listChanged = async (r: { fullName: string }) => {
+      if (r.fullName === 'me/app') throw new Error('Bad credentials');
+      synced.push(r.fullName);
+      return [];
+    };
+    await syncSoon();
+    expect(synced).toEqual(['me/other']);
+    expect(seen.filter((p) => p.state === 'running').at(-1)).toMatchObject({ done: 2, total: 2 });
+    expect(syncProgress()).toMatchObject({ state: 'idle', lastError: "Couldn't sync me/app: Bad credentials" });
+    expect(one('SELECT id FROM alerts WHERE kind = ? AND ref = ?', 'sync-failed', `repo:${other}`)).toBeUndefined();
+    run("DELETE FROM alerts WHERE kind = 'sync-failed'");
+  });
+
+  it('leaves the record alone on a tick with nothing due', async () => {
+    await syncSoon();
+    const last = syncProgress().lastFinishedAt;
+    seen = [];
+    await tick();
+    await new Promise((r) => setTimeout(r, 20)); // the tick's sync runs in the background
+    expect(seen).toEqual([]);
+    expect(syncProgress().lastFinishedAt).toBe(last);
+  });
+});
+
 describe('subscription order', () => {
   const pick = () => buildQueue().find((c) => c.ticket.id === 1)!;
   const reading = (conn: number, pct: number) => recordProbe(conn, { pct, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
@@ -1575,7 +2725,7 @@ describe('subscription order', () => {
     saveSettings({ mode: 'always' });
     setConnectionStatus(ids.env, 'ok');
     fake.env = new FakeEnv({});
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model, billing: 'subscription' });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
     second = createConnection('model', 'anthropic', 'Claude 2', {}, { oauthToken: 'sk-ant-oat01-two' });
     fake.models.models = () => [{ id: 'claude-sonnet-5-5', label: 'Sonnet' }];
   });
@@ -1630,8 +2780,9 @@ describe('subscription order', () => {
     setConnectionPaused(second, true);
     expect(pick().blockedBy).toBe('Every Claude subscription is paused. Resume one on the Connections page');
     setConnectionPaused(ids.model, false);
-    // The agent's own connection counts as offering its model.
-    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    // No connection is the agent's own: one that doesn't offer the model never runs it.
+    expect(pick().blockedBy).toBe("No Claude subscription that isn't paused offers claude-sonnet-5-5. Resume one on the Connections page");
+    fake.models.models = () => [{ id: 'claude-sonnet-5-5', label: 'Sonnet' }];
 
     fake.models.billing = () => ['subscription', 'api'];
     updateAgent('implement', { billing: 'api' });
@@ -1641,6 +2792,33 @@ describe('subscription order', () => {
     setConnectionPaused(second, false);
     updateAgent('implement', { billing: 'subscription' });
     fake.models.billing = () => ['subscription'];
+  });
+
+  it('picks the connection from the model alone: your order decides, for subscriptions and API keys', () => {
+    reading(ids.model, 10);
+    reading(second, 10);
+    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    reorderConnections([second, ids.model]);
+    expect(pick()).toMatchObject({ modelConnectionId: second, blockedBy: null });
+    // A model only the lower one offers goes to it.
+    fake.modelsFor = (c: { id: number }) => ({ ...fake.models, models: () => (c.id === second ? [] : [{ id: 'claude-sonnet-5-5', label: 'Sonnet' }]) });
+    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    fake.modelsFor = null;
+    // API keys follow the same order.
+    fake.models.billing = () => ['subscription', 'api'];
+    updateAgent('implement', { billing: 'api' });
+    expect(pick()).toMatchObject({ modelConnectionId: second, blockedBy: null });
+    reorderConnections([ids.model, second]);
+    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    // Removing a connection leaves nothing to repair: the next one in your order runs the agent.
+    fake.models.billing = () => ['subscription'];
+    updateAgent('implement', { billing: 'subscription' });
+    const first = createConnection('model', 'anthropic', 'Claude 3', {}, { oauthToken: 'sk-ant-oat01-three' });
+    reading(first, 10);
+    reorderConnections([first, ids.model, second]);
+    expect(pick()).toMatchObject({ modelConnectionId: first, blockedBy: null });
+    run('DELETE FROM connections WHERE id = ?', first);
+    expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
   });
 
   it('uses a subscription with unknown usage in its place', () => {
@@ -1715,7 +2893,7 @@ describe('moving off a paused subscription', () => {
       billing: () => [...(c.secret.oauthToken ? ['subscription'] : []), ...(c.secret.apiKey ? ['api'] : [])],
       models: () => (offers[c.id] ?? ['claude-sonnet-5-5']).map((id) => ({ id, label: id })),
     });
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model, billing: 'subscription' });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
     reading(ids.model, 10);
     reading(second, 10);
   });
@@ -2063,6 +3241,7 @@ describe('sync', () => {
       fake.vcs.closePullRequest = vi.fn(async () => {
         throw new Error('boom');
       });
+      run("UPDATE repos SET synced_at = '2026-01-01T00:00:00.000Z' WHERE id = 1"); // the last sync may share this millisecond
       const before = repo().synced_at;
       await syncRepo(repo());
       expect(one<{ message: string }>("SELECT message FROM alerts WHERE kind = 'close-cleanup' AND ack_at IS NULL")?.message).toContain('boom');
@@ -2136,6 +3315,26 @@ describe('sync', () => {
       expect(buildQueue().find((c) => c.ticket.id === 1)?.blockedBy).toBe('Depends on #2');
     });
 
+    it('rebuilds the cached priority graph when a sync changes what a ticket waits on', async () => {
+      const blocker = Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 2, 'Expose the API', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z')").lastInsertRowid);
+      publish('tickets');
+      try {
+        const before = priorityGraph();
+        expect(before.unblocks(getTicket(blocker)!, repo())).toBe(0);
+        expect(priorityGraph()).toBe(before); // kept while nothing changes
+        fake.tickets.listChanged = async () => [remote({ labels: [], openBlockers: 1 })];
+        fake.tickets.blockers = vi.fn(async () => [open(2)]);
+        await syncRepo(repo());
+        expect(priorityGraph()).not.toBe(before);
+        expect(priorityGraph().unblocks(getTicket(blocker)!, repo())).toBe(1);
+        expect(ticketView(getTicket(1)!, repo()).dependsOn).toEqual([{ ref: '#2', ticketId: blocker }]);
+      } finally {
+        run("UPDATE tickets SET blocked_by = '[]' WHERE id = 1");
+        run('DELETE FROM tickets WHERE id = ?', blocker);
+        publish('tickets');
+      }
+    });
+
     it('releases a held ticket when its blocker closes, even though the ticket did not change', async () => {
       run(`UPDATE tickets SET blocked_by = '["#2"]' WHERE id = 1`);
       fake.tickets.listChanged = async () => [];
@@ -2169,6 +3368,237 @@ describe('sync', () => {
       } finally {
         run('DELETE FROM tickets WHERE number = 8');
       }
+    });
+
+    describe('stored links', () => {
+      const linkRows = (ticketId = 1) => all<{ blocker_number: number; blocker_state: string; blocker_title: string | null }>(
+        'SELECT blocker_number, blocker_state, blocker_title FROM ticket_links WHERE ticket_id = ? ORDER BY blocker_number', ticketId);
+      const checkedAt = (n = 3) => one<{ links_checked_at: number | null }>('SELECT links_checked_at FROM tickets WHERE number = ?', n)?.links_checked_at;
+      const reads = () => (fake.tickets.blockers as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[1] as number);
+      const add = (n: number, state = 'open', linksCheckedAt: number | null = null) =>
+        run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, links_checked_at, updated_at) VALUES (1, ?, 'T', '', 'u', 'me', ?, '[]', ?, '2026-10-13T00:00:00Z')", n, state, linksCheckedAt);
+      beforeEach(() => {
+        run('DELETE FROM ticket_links');
+        run('UPDATE tickets SET links_checked_at = 1 WHERE id = 1');
+      });
+      afterEach(() => run('DELETE FROM tickets WHERE number >= 500'));
+
+      it('keeps the link of a held ticket whose blocker closes, as closed', async () => {
+        run(`UPDATE tickets SET blocked_by = '["#2"]' WHERE id = 1`);
+        fake.tickets.listChanged = async () => [];
+        fake.tickets.blockers = vi.fn(async () => [{ ...open(2), state: 'closed', title: 'Expose the API' }]);
+        await syncRepo(repo());
+        expect(held()).toBe('[]');
+        expect(linkRows()).toEqual([{ blocker_number: 2, blocker_state: 'closed', blocker_title: 'Expose the API' }]);
+      });
+
+      it('reads a listed ticket whose link count differs from what is stored, and not again once it matches', async () => {
+        fake.tickets.listChanged = async () => [remote({ labels: [], openBlockers: 0, totalBlockers: 1 })];
+        fake.tickets.blockers = vi.fn(async () => [{ ...open(2), state: 'closed' }]);
+        await syncRepo(repo());
+        expect(reads()).toEqual([3]);
+        expect(linkRows()).toEqual([{ blocker_number: 2, blocker_state: 'closed', blocker_title: null }]);
+        expect(held()).toBe('[]');
+        fake.tickets.blockers = vi.fn(async () => []);
+        await syncRepo(repo());
+        expect(reads()).toEqual([]);
+      });
+
+      it('hands a failed re-read of a changed count to the backfill, which reads it next sync', async () => {
+        fake.tickets.listChanged = async () => [remote({ labels: [], openBlockers: 0, totalBlockers: 1 })];
+        fake.tickets.blockers = vi.fn(async () => {
+          throw Object.assign(new Error('Server Error'), { status: 502 });
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await syncRepo(repo());
+        expect(checkedAt()).toBeNull();
+        fake.tickets.listChanged = async () => [];
+        fake.tickets.blockers = vi.fn(async () => [open(2)]);
+        await syncRepo(repo());
+        expect(reads()).toEqual([3]);
+        expect(checkedAt()).toBeGreaterThan(1);
+        expect(linkRows().map((l) => l.blocker_number)).toEqual([2]);
+      });
+
+      it('hands a changed count back even when the held round read it and failed', async () => {
+        run(`UPDATE tickets SET blocked_by = '["#2"]' WHERE id = 1`);
+        fake.tickets.listChanged = async () => [remote({ labels: [], openBlockers: 1, totalBlockers: 2 })];
+        fake.tickets.blockers = vi.fn(async () => {
+          throw Object.assign(new Error('Server Error'), { status: 502 });
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await syncRepo(repo());
+        expect(reads()).toEqual([3]);
+        expect(checkedAt()).toBeNull();
+        expect(held()).toBe('["#2"]');
+      });
+
+      it('moves the backfill past a ticket whose links can never be read', async () => {
+        add(500);
+        add(501);
+        fake.tickets.listChanged = async () => [];
+        fake.tickets.blockers = vi.fn(async (_r: unknown, n: number) => {
+          if (n === 501) throw Object.assign(new Error('Not Found'), { status: 404 });
+          return [];
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await syncRepo(repo());
+        expect(checkedAt(501)).toBeGreaterThan(1);
+        expect(linkRows(one<{ id: number }>('SELECT id FROM tickets WHERE number = 501')!.id)).toEqual([]);
+        fake.tickets.blockers = vi.fn(async () => []);
+        await syncRepo(repo());
+        expect(reads()).toEqual([]);
+      });
+
+      it('hands changed counts a rate limit stopped to the backfill', async () => {
+        add(500, 'open', 1);
+        const limited = Object.assign(new Error('API rate limit exceeded'), { status: 429 });
+        fake.tickets.listChanged = async () => [remote({ labels: [], openBlockers: 0, totalBlockers: 1 }), remote({ number: 500, labels: [], totalBlockers: 2 })];
+        fake.tickets.blockers = vi.fn(async () => {
+          throw limited;
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        await syncRepo(repo());
+        expect(reads()).toEqual([3]);
+        expect(checkedAt(3)).toBeNull();
+        expect(checkedAt(500)).toBeNull();
+      });
+
+      it('publishes tickets once for a sync that changes several tickets\' links', async () => {
+        add(500);
+        add(501);
+        fake.tickets.listChanged = async () => [];
+        fake.tickets.blockers = vi.fn(async () => [{ ...open(2), state: 'closed' }]);
+        const topics: string[] = [];
+        const listener = (t: string) => topics.push(t);
+        bus.on('topic', listener);
+        try {
+          await syncRepo(repo());
+        } finally {
+          bus.off('topic', listener);
+        }
+        expect(reads().sort()).toEqual([500, 501]);
+        expect(topics.filter((t) => t === 'tickets')).toHaveLength(1);
+      });
+
+      it('backfills a limited batch of never-read tickets, open first and closed ones included', async () => {
+        for (let n = 500; n < 500 + LINK_BACKFILL_PER_SYNC; n++) add(n, 'closed');
+        add(600);
+        fake.tickets.listChanged = async () => [];
+        fake.tickets.blockers = vi.fn(async (_r: unknown, n: number) => (n === 519 ? [{ ...open(2), state: 'closed' }] : []));
+        await syncRepo(repo());
+        expect(reads()).toHaveLength(LINK_BACKFILL_PER_SYNC);
+        expect(reads()[0]).toBe(600);
+        expect(reads()[1]).toBe(519); // then closed, newest first
+        expect(checkedAt(519)).toBeGreaterThan(1);
+        expect(checkedAt(500)).toBeNull(); // next sync
+        expect(linkRows(one<{ id: number }>('SELECT id FROM tickets WHERE number = 519')!.id).map((l) => l.blocker_state)).toEqual(['closed']);
+        expect(one<{ blocked_by: string }>('SELECT blocked_by FROM tickets WHERE number = 519')?.blocked_by).toBe('[]');
+      });
+
+      it('completes the sync when a rate limit stops the backfill', async () => {
+        add(500);
+        const limited = Object.assign(new Error('API rate limit exceeded'), { status: 429 });
+        fake.tickets.listChanged = async () => [];
+        fake.tickets.blockers = vi.fn(async () => {
+          throw limited;
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        run("UPDATE repos SET synced_at = '2026-10-13T00:00:00Z' WHERE id = 1");
+        await syncRepo(repo());
+        expect(reads()).toEqual([500]);
+        expect(repo().synced_at).not.toBe('2026-10-13T00:00:00Z');
+        expect(checkedAt(500)).toBeNull();
+      });
+    });
+
+    describe('with many held tickets', () => {
+      // Links already read, so the link backfill stays out of these rotations.
+      const add = (n: number, blockedBy: string, state = 'open') =>
+        run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, blocked_by, links_checked_at, updated_at) VALUES (1, ?, 'T', '', 'u', 'me', ?, '[]', ?, 1, '2026-10-13T00:00:00Z')", n, state, blockedBy);
+      const holdOf = (n: number) => one<{ blocked_by: string }>('SELECT blocked_by FROM tickets WHERE number = ?', n)?.blocked_by;
+      const checked = () => (fake.tickets.blockers as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[1] as number);
+      beforeEach(() => {
+        fake.tickets.listChanged = async () => [];
+        for (let n = 1000; n < 1000 + HELD_CHECKS_PER_SYNC + 50; n++) add(n, '["#900"]');
+      });
+      afterEach(() => run('DELETE FROM tickets WHERE number >= 900'));
+
+      it('reads a limited round, least recently read first, and rotates', async () => {
+        fake.tickets.blockers = vi.fn(async () => [open(900)]);
+        await syncRepo(repo());
+        expect(checked()).toHaveLength(HELD_CHECKS_PER_SYNC);
+        expect(checked()).toContain(1000);
+        fake.tickets.blockers = vi.fn(async () => [open(900)]);
+        await syncRepo(repo());
+        // The 50 never read come first.
+        expect(checked().slice(0, 50)).toEqual(Array.from({ length: 50 }, (_, i) => 1000 + HELD_CHECKS_PER_SYNC + i));
+      });
+
+      it('reads first the tickets whose blocker closed, and those you prioritised', async () => {
+        add(950, '[]', 'closed');
+        add(2000, '["#950"]');
+        run(`UPDATE tickets SET blocked_by = '["#901"]', prioritised = 1 WHERE number = 1149`);
+        run('UPDATE tickets SET blockers_checked_at = 1'); // everything else was read longer ago than these two
+        run('UPDATE tickets SET blockers_checked_at = 2 WHERE number IN (1149, 2000)');
+        fake.tickets.blockers = vi.fn(async (_r: unknown, n: number) => (n === 2000 || n === 1149 ? [] : [open(900)]));
+        await syncRepo(repo());
+        expect(checked().slice(0, 2).sort()).toEqual([1149, 2000]);
+        expect(holdOf(2000)).toBe('[]');
+        expect(holdOf(1149)).toBe('[]');
+      });
+
+      it('reads first the tickets a prioritised ticket waits on', async () => {
+        add(2100, '["#1148"]');
+        run('UPDATE tickets SET prioritised = 1 WHERE number = 2100');
+        run('UPDATE tickets SET blockers_checked_at = 1');
+        run('UPDATE tickets SET blockers_checked_at = 2 WHERE number IN (1148, 2100)');
+        fake.tickets.blockers = vi.fn(async (_r: unknown, n: number) => (n === 1148 ? [] : [open(900)]));
+        await syncRepo(repo());
+        expect(checked().slice(0, 2).sort()).toEqual([1148, 2100]);
+        expect(holdOf(1148)).toBe('[]');
+      });
+
+      it('caps the tickets whose blocker closed, after every ticket you prioritised or pushed', async () => {
+        // Many blockers closing at once (gate tickets) used to make one sync read every held ticket.
+        add(950, '[]', 'closed');
+        run(`UPDATE tickets SET blocked_by = '["#950"]' WHERE number >= 1000`);
+        run('UPDATE tickets SET prioritised = 1, blockers_checked_at = 9 WHERE number = 1149');
+        run(`UPDATE tickets SET push = 'stage', blockers_checked_at = 9 WHERE number = 1148`);
+        fake.tickets.blockers = vi.fn(async () => []);
+        await syncRepo(repo());
+        expect(checked()).toHaveLength(HELD_CHECKS_PER_SYNC + 2);
+        expect(checked().slice(0, 2).sort()).toEqual([1148, 1149]);
+      });
+
+      it('stops the round at a rate limit, keeping what it read', async () => {
+        const limited = Object.assign(new Error('API rate limit exceeded'), { status: 403, response: { headers: { 'x-ratelimit-remaining': '0' } } });
+        let calls = 0;
+        fake.tickets.blockers = vi.fn(async () => {
+          if (++calls > 3) throw limited;
+          return [];
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        run("UPDATE repos SET synced_at = '2026-10-13T00:00:00Z' WHERE id = 1");
+        await syncRepo(repo());
+        expect(checked()).toHaveLength(4);
+        expect(holdOf(1000)).toBe('[]');
+        expect(holdOf(1010)).toBe('["#900"]');
+        expect(repo().synced_at).not.toBe('2026-10-13T00:00:00Z'); // only held tickets were missed: they come round again anyway
+      });
+
+      it('lists newly blocked tickets again when a rate limit stopped their reads', async () => {
+        const limited = Object.assign(new Error('API rate limit exceeded'), { status: 429 });
+        fake.tickets.listChanged = async () => [remote({ labels: [], openBlockers: 1 })];
+        fake.tickets.blockers = vi.fn(async () => {
+          throw limited;
+        });
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        run("UPDATE repos SET synced_at = '2026-10-13T00:00:00Z' WHERE id = 1");
+        await syncRepo(repo());
+        expect(checked()).toEqual([3]);
+        expect(repo().synced_at).toBe('2026-10-13T00:00:00Z');
+      });
     });
   });
 });
@@ -2212,6 +3642,710 @@ describe('merge step', () => {
     fake.vcs.pullRequestState = vi.fn(async () => pr({}));
     await mergeApproved(false);
     expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 7);
+  });
+
+  it('keeps a known conflict through the review sync, so the Merge agent is queued', async () => {
+    fake.vcs.pullRequestState = vi.fn(async () => pr({ mergeable: 'conflict' }));
+    await mergeApproved(false);
+    expect(getTicket(1)!.pr_status).toBe('conflict');
+    fake.tickets.listChanged = async () => [];
+    await syncRepo(one<any>('SELECT * FROM repos WHERE id = 1'));
+    expect(getTicket(1)!.pr_status).toBe('conflict');
+    expect(buildQueue().find((c) => c.ticket.id === 1)).toMatchObject({ agent: 'merge' });
+  });
+
+  it("doesn't ask GitHub about a pull request already known to conflict, or while GitHub's rate limit is used up", async () => {
+    fake.vcs.pullRequestState = vi.fn(async () => pr({ mergeable: 'conflict' }));
+    await mergeApproved(false);
+    await mergeApproved(false);
+    expect(fake.vcs.pullRequestState).toHaveBeenCalledTimes(1); // only the Merge agent can help now
+
+    run('UPDATE tickets SET pr_status = NULL WHERE id = 1');
+    fake.vcs.rateLimitedUntil = () => Date.now() + 60_000;
+    try {
+      await mergeApproved(false);
+      expect(fake.vcs.pullRequestState).toHaveBeenCalledTimes(1);
+      expect(one("SELECT id FROM alerts WHERE kind = 'merge-failed'")).toBeUndefined();
+    } finally {
+      delete fake.vcs.rateLimitedUntil;
+    }
+  });
+
+  it('checks the pull request again after the Merge agent resolves its conflicts', async () => {
+    run("UPDATE tickets SET pr_status = 'conflict' WHERE id = 1");
+    updateAgent('merge', { model: 'claude-sonnet-5-5' });
+    setConnectionStatus(ids.env, 'ok');
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    // The check straight after the run fails; the next pass must still look, not wait for another Merge agent.
+    fake.vcs.pullRequestState = vi.fn().mockRejectedValueOnce(new Error('Server Error')).mockResolvedValue(pr({ mergeable: 'clean' }));
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Resolved.' })], publish: [line({ before: 'abc', after: 'def', ahead: 1 })] });
+    expect((await settle(launchNow(1))).status).toBe('succeeded');
+    expect(getTicket(1)!.pr_status).not.toBe('conflict');
+    await mergeApproved(false);
+    expect(fake.vcs.pullRequestState).toHaveBeenCalledTimes(2); // after the run, and again on the next pass
+    expect(getTicket(1)!.state).toBe('closed'); // merged
+    run("UPDATE tickets SET state = 'open' WHERE id = 1");
+    updateAgent('merge', { model: null });
+  });
+});
+
+describe('tickets for what agents notice', () => {
+  const noticed = [
+    { title: 'Login page crashes on an empty password', body: 'src/login.ts:40 reads password.length without a guard.' },
+    { title: 'Add  dark mode', body: 'The same as this ticket, so it is left out.' },
+  ];
+  const env = (n: object[] = noticed) => new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.', noticed: n })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+  const file = (e: InstanceType<typeof FakeEnv>, name: string) => String(e.started.find((s) => s.cmd?.[0] === 'run')!.files![name]);
+
+  beforeEach(() => {
+    run('UPDATE repos SET raise_tickets = 1 WHERE id = 1');
+    run('UPDATE tickets SET raised = NULL WHERE id = 1');
+    let next = 40;
+    fake.tickets.createTicket = vi.fn(async () => ({ number: ++next, url: `https://github.com/me/app/issues/${next}` }));
+  });
+  afterEach(() => {
+    run('UPDATE repos SET raise_tickets = 0 WHERE id = 1');
+    run('DELETE FROM tickets WHERE id != 1');
+  });
+
+  it('opens a ticket for each, labelled and traced back, and says so on the ticket', async () => {
+    fake.env = env();
+    expect((await settle(go())).status).toBe('succeeded');
+    expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1); // the second has an open ticket's title
+    const [, made] = fake.tickets.createTicket.mock.calls[0];
+    expect(made).toMatchObject({ title: 'Login page crashes on an empty password', labels: [label.raised] });
+    expect(made.body).toContain('src/login.ts:40');
+    expect(made.body).toContain("Workshop's Implementation agent noticed this while working on #3");
+    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('opened as its own ticket:\n- #41 Login page crashes on an empty password'));
+  });
+
+  it('asks the agent for them in its schema and its rules', async () => {
+    fake.env = env([]);
+    await settle(go());
+    expect(JSON.parse(file(fake.env, '.workshop/schema.json')).properties.noticed).toMatchObject({ type: 'array', maxItems: 3 });
+    expect(file(fake.env, '.workshop/system.md')).toContain('List it under "noticed"');
+    expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+  });
+
+  it("doesn't open the same one again from a later run on the ticket", async () => {
+    fake.env = env();
+    await settle(go());
+    run('DELETE FROM runs');
+    fake.env = env();
+    await settle(go());
+    expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens at most three from one run', async () => {
+    fake.env = env([1, 2, 3, 4, 5].map((i) => ({ title: `Problem ${i}`, body: 'b' })));
+    await settle(go());
+    expect(fake.tickets.createTicket).toHaveBeenCalledTimes(3);
+  });
+
+  it("doesn't ask, or open any, on a ticket that was itself opened this way", async () => {
+    run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.raised]));
+    fake.env = env();
+    await settle(go());
+    expect(JSON.parse(file(fake.env, '.workshop/schema.json')).properties.noticed).toBeUndefined();
+    expect(file(fake.env, '.workshop/system.md')).not.toContain('"noticed"');
+    expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+  });
+
+  it("doesn't ask, or open any, with the setting off", async () => {
+    run('UPDATE repos SET raise_tickets = 0 WHERE id = 1');
+    fake.env = env();
+    await settle(go());
+    expect(JSON.parse(file(fake.env, '.workshop/schema.json')).properties.noticed).toBeUndefined();
+    expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+  });
+});
+
+describe('raising blockers', () => {
+  const prerequisite = { title: 'Save outcome modifiers', body: 'The engine needs a hook that changes a save outcome.' };
+  const file = (e: InstanceType<typeof FakeEnv>, name: string) => String(e.started.find((s) => s.cmd?.[0] === 'run')!.files![name]);
+  const classify = (over: object = {}) => {
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ decision: 'blocked', raise_blockers: [prerequisite], reason: 'Needs save modifiers.', ...over })] });
+    return go('classifier');
+  };
+  const insert = (n: number, title: string, blockedBy = '[]') =>
+    run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, blocked_by, updated_at) VALUES (1, ?, ?, '', 'u', 'me', 'open', '[]', ?, '2026-10-13T00:00:00Z')", n, title, blockedBy);
+  const blockedBy = () => getTicket(1)!.blocked_by;
+
+  beforeEach(() => {
+    run('UPDATE repos SET raise_tickets = 1 WHERE id = 1');
+    run("UPDATE tickets SET raised = NULL, labels = '[]' WHERE id = 1");
+    run('DELETE FROM ticket_links');
+    run('DELETE FROM alerts');
+    setConnectionStatus(ids.env, 'ok');
+    let next = 40;
+    fake.tickets.createTicket = vi.fn(async () => ({ number: ++next, url: `https://github.com/me/app/issues/${next}` }));
+  });
+  afterEach(() => {
+    run('UPDATE repos SET raise_tickets = 0 WHERE id = 1');
+    run('DELETE FROM tickets WHERE id != 1');
+  });
+
+  it('opens the prerequisite, links it, parks the ticket and picks it up again once it closes', async () => {
+    const r = await settle(classify());
+    expect(r).toMatchObject({ status: 'succeeded', summary: 'Waiting for 1 new ticket: Needs save modifiers.' });
+    expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+    const [, made] = fake.tickets.createTicket.mock.calls[0];
+    expect(made).toMatchObject({ title: 'Save outcome modifiers', labels: [label.raised] });
+    expect(made.body).toContain('changes a save outcome');
+    expect(made.body).toContain("Workshop's Classifier agent raised this as a prerequisite of #3, which waits until this ticket is closed.");
+    expect(fake.tickets.addBlocker).toHaveBeenCalledTimes(1);
+    expect(fake.tickets.addBlocker).toHaveBeenCalledWith(expect.anything(), 3, 41);
+    expect(blockedBy()).toBe('["#41"]');
+    expect(ticketLabels()).toEqual([]);
+    expect(buildQueue().find((c) => c.ticket.id === 1)?.blockedBy).toBe('Depends on #41');
+    const comment = fake.tickets.comment.mock.calls[0][2] as string;
+    expect(comment).toContain('Workshop will wait for the prerequisite tickets listed below');
+    expect(comment).toContain('Prerequisite tickets this one waits for:\n- #41 Save outcome modifiers');
+    expect(comment).not.toContain('Noticed outside this ticket');
+    expect(JSON.parse(getTicket(1)!.raised!)).toEqual([{ number: 41, url: 'https://github.com/me/app/issues/41', title: 'Save outcome modifiers', runId: r.id, blocker: true, at: expect.any(Number) }]);
+
+    fake.tickets.listChanged = async () => [];
+    fake.tickets.blockers = vi.fn(async () => [{ repo: 'me/app', number: 41, state: 'closed', url: '' }]);
+    fake.vcs.pullRequestState = async () => null;
+    await syncRepo(one<any>('SELECT * FROM repos WHERE id = 1'));
+    expect(blockedBy()).toBe('[]');
+    expect(buildQueue().find((c) => c.ticket.id === 1)?.blockedBy ?? '').not.toMatch(/Depends/);
+  });
+
+  it('asks the Classifier for prerequisites in its schema and task', async () => {
+    await settle(classify());
+    expect(JSON.parse(file(fake.env, '.workshop/schema.json')).properties.raise_blockers).toMatchObject({ type: 'array', maxItems: 3 });
+    expect(file(fake.env, '.workshop/prompt.md')).toContain('describe that work under raise_blockers');
+    expect(file(fake.env, '.workshop/system.md')).not.toContain('"raise_blockers"');
+  });
+
+  it('links an open ticket with the same title instead of opening one', async () => {
+    insert(12, 'save  outcome Modifiers');
+    await settle(classify());
+    expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+    expect(fake.tickets.addBlocker).toHaveBeenCalledWith(expect.anything(), 3, 12);
+    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('- #12 save  outcome Modifiers (already open)'));
+    expect(getTicket(1)!.raised).toBeNull();
+  });
+
+  it('opens no duplicate issue or link when the publish is retried after a GitHub failure', async () => {
+    let failed = false;
+    fake.tickets.addBlocker = vi.fn(async (_repo: unknown, _n: number, blocker: number) => {
+      if (!failed) {
+        failed = true;
+        throw Object.assign(new Error(''), { status: 502 });
+      }
+      return { repo: 'me/app', number: blocker, state: 'open', url: '' };
+    });
+    const id = classify();
+    await deferred(id);
+    expect(getRun(id)!.status).toBe('publishing');
+    due(id);
+    reattachRuns();
+    expect(await settle(id)).toMatchObject({ status: 'succeeded' });
+    expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+    expect(fake.tickets.addBlocker.mock.calls.map((c: unknown[]) => c[2])).toEqual([41, 41]);
+    expect(fake.tickets.comment).toHaveBeenCalledTimes(1);
+    expect(blockedBy()).toBe('["#41"]');
+  });
+
+  it('reuses the prerequisite from an earlier run on the ticket', async () => {
+    await settle(classify());
+    run('DELETE FROM runs');
+    run("UPDATE tickets SET blocked_by = '[]' WHERE id = 1");
+    expect((await settle(classify())).status).toBe('succeeded');
+    expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+    expect(fake.tickets.addBlocker.mock.calls.map((c: unknown[]) => c[2])).toEqual([41, 41]);
+  });
+
+  it('lists a prerequisite only as a prerequisite, and noticed work only as noticed', async () => {
+    run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('l'), label.stage('design')]));
+    fake.env = new FakeEnv({
+      prepare: ['ok'],
+      run: [result({ outcome: 'blocked', summary: 'Needs save modifiers.', raise_blockers: [prerequisite], noticed: [{ title: 'Typo in README', body: 'README.md:3.' }] })],
+      publish: [line({ before: 'aaa', after: 'bbb', ahead: 1 })],
+    });
+    expect((await settle(go('design'))).status).toBe('succeeded');
+    const comment = fake.tickets.comment.mock.calls[0][2] as string;
+    expect(comment).toContain('Prerequisite tickets this one waits for:\n- #41 Save outcome modifiers');
+    expect(comment).toContain('opened as its own ticket:\n- #42 Typo in README');
+    expect(comment.match(/Save outcome modifiers/g)).toHaveLength(1);
+  });
+
+  it("doesn't link a ticket that already waits for this one", async () => {
+    insert(4, 'The raised one', '["#3"]');
+    const r = await settle(classify({ raise_blockers: undefined, blocked_by: [4] }));
+    expect(r.status).toBe('failed');
+    expect(r.error).toBe('The Classifier agent said this ticket waits for #4, but that ticket already waits for this one.');
+    expect(fake.tickets.addBlocker).not.toHaveBeenCalled();
+    expect(readLog(r.id).map((e) => e.text)).toContain("#4 already waits for this ticket, so Workshop didn't link it as a blocker.");
+  });
+
+  it('fails readably when the setting is turned off before the run publishes', async () => {
+    const id = classify();
+    const follow = fake.env.follow;
+    fake.env.follow = async (cid: string, skip: number, onLine: (l: { stream: 'stdout'; text: string }) => void) => {
+      await follow(cid, skip, onLine);
+      if (cid.startsWith('run')) run('UPDATE repos SET raise_tickets = 0 WHERE id = 1');
+    };
+    const r = await settle(id);
+    expect(r.status).toBe('failed');
+    expect(r.error).toContain("The Classifier agent asked Workshop to open prerequisite tickets, but this repository doesn't let agents open tickets");
+    expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+    expect(fake.tickets.addBlocker).not.toHaveBeenCalled();
+  });
+
+  it('raises the prerequisites of a blocked Implementation run once the Merge agent reconciles its rescued push', async () => {
+    run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('l'), label.stage('implement')]));
+    fake.env = new FakeEnv({
+      prepare: ['ok'],
+      run: [result({ outcome: 'blocked', summary: 'Needs save modifiers first.', raise_blockers: [prerequisite] })],
+      publish: [line({ rescued: 'workshop/3-x-unmerged-abc1234' })],
+    });
+    fake.env.exitCodes.publish = 3;
+    await settle(go());
+    expect(ticketLabels()).toContain(label.stage('reconcile'));
+    expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Merged.' })], publish: [line({ before: 'bbb', after: 'ccc', ahead: 2 })] });
+    const r = await settle(go('merge'));
+    expect(r.status).toBe('succeeded');
+    expect(fake.tickets.createTicket.mock.calls[0][1].body).toContain("Workshop's Implementation agent raised this");
+    expect(fake.tickets.addBlocker).toHaveBeenCalledWith(expect.anything(), 3, 41);
+    expect(ticketLabels()).toContain(label.stage('implement'));
+    expect(getTicket(1)!.rescue).toBeNull();
+  });
+
+  it('lists the linked prerequisites on a retried comment even if the setting was turned off meanwhile', async () => {
+    failOnce(fake.tickets.comment, Object.assign(new Error(''), { status: 502 }));
+    const id = classify();
+    await deferred(id);
+    run('UPDATE repos SET raise_tickets = 0 WHERE id = 1');
+    due(id);
+    reattachRuns();
+    expect(await settle(id)).toMatchObject({ status: 'succeeded' });
+    expect(fake.tickets.comment).toHaveBeenLastCalledWith(expect.anything(), 3, expect.stringContaining('- #41 Save outcome modifiers'));
+  });
+
+  describe('the open-ticket index', () => {
+    const index = (e: InstanceType<typeof FakeEnv>) => e.started.find((s) => s.cmd?.[0] === 'run')!.files!['.workshop/open-tickets.jsonl'];
+    beforeEach(() => {
+      for (let i = 0; i < 35; i++) {
+        run(
+          "INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, ?, ?, ?, 'u', 'me', 'open', ?, ?)",
+          100 + i,
+          `Open ticket ${100 + i}`,
+          'b'.repeat(600),
+          JSON.stringify(i === 0 ? [label.raised] : []),
+          `2026-10-${String(10 + Math.floor(i / 10)).padStart(2, '0')}T00:00:${String(i).padStart(2, '0')}Z`,
+        );
+      }
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 99, 'From a stranger', '', 'u', 'stranger', 'open', '[]', '2026-10-20T00:00:00Z')");
+    });
+
+    it('gives the Classifier every open ticket, beyond the ones in its prompt', async () => {
+      await settle(classify({ raise_blockers: undefined, blocked_by: [2] }));
+      const lines = String(index(fake.env)).trim().split('\n').map((l) => JSON.parse(l));
+      expect(lines).toHaveLength(35);
+      expect(lines[0].number).toBe(134); // most recently updated first
+      expect(lines.at(-1)).toEqual({ number: 100, title: 'Open ticket 100', labels: [label.raised], body: 'b'.repeat(500) });
+      const prompt = file(fake.env, '.workshop/prompt.md');
+      expect(prompt).not.toContain('#100: Open ticket 100');
+      expect(prompt).toContain('#134: Open ticket 134');
+      expect(prompt).toContain('All 35 open tickets are in `/work/.workshop/open-tickets.jsonl`.');
+      expect(prompt).toContain('search `/work/.workshop/open-tickets.jsonl`');
+    });
+
+    it('gives it to Design when it may raise prerequisites, and not otherwise', async () => {
+      run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('l'), label.stage('design')]));
+      const design = () => {
+        fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.' })], publish: [line({ before: 'aaa', after: 'bbb', ahead: 1 })] });
+        return settle(go('design'));
+      };
+      await design();
+      expect(String(index(fake.env)).trim().split('\n')).toHaveLength(35);
+      expect(file(fake.env, '.workshop/system.md')).toContain('search `/work/.workshop/open-tickets.jsonl`');
+      run('DELETE FROM runs');
+      run('UPDATE repos SET raise_tickets = 0 WHERE id = 1');
+      run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('l'), label.stage('design')]));
+      await design();
+      expect(index(fake.env)).toBeUndefined();
+    });
+
+    it("doesn't give it to the Code reviewer", async () => {
+      await review();
+      expect(index(fake.env)).toBeUndefined();
+    });
+  });
+
+  describe('similar open tickets', () => {
+    const insertWith = (n: number, title: string, body: string, labels: string[] = [label.raised], blocked = '[]') =>
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, blocked_by, updated_at) VALUES (1, ?, ?, ?, 'u', 'me', 'open', ?, ?, '2026-10-13T00:00:00Z')", n, title, body, JSON.stringify(labels), blocked);
+
+    it('links a similar open raised ticket instead of opening one, and logs the match', async () => {
+      insertWith(12, 'Outcome modifiers for saving throws', 'Effects change what a save does.');
+      const r = await settle(classify());
+      expect(r.status).toBe('succeeded');
+      expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+      expect(fake.tickets.addBlocker).toHaveBeenCalledWith(expect.anything(), 3, 12);
+      expect(blockedBy()).toBe('["#12"]');
+      expect(fake.tickets.comment).toHaveBeenCalledWith(
+        expect.anything(),
+        3,
+        expect.stringContaining('- #12 Outcome modifiers for saving throws (linked existing #12 instead of opening a new ticket for "Save outcome modifiers")'),
+      );
+      expect(readLog(r.id).map((e) => e.text)).toContainEqual(expect.stringMatching(/^Linked existing #12 "Outcome modifiers for saving throws" instead of opening "Save outcome modifiers" \(title 0\.75 with 3 shared keywords, text 0\.\d\d\)\.$/));
+      expect(getTicket(1)!.raised).toBeNull();
+    });
+
+    it('still opens a ticket for a clearly different mechanism', async () => {
+      insertWith(12, 'Login page crashes on an empty password', 'src/login.ts:40 reads password.length without a guard.');
+      await settle(classify());
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+      expect(fake.tickets.addBlocker).toHaveBeenCalledWith(expect.anything(), 3, 41);
+    });
+
+    it("doesn't match a similar ticket that already waits for this one", async () => {
+      insertWith(13, 'Outcome modifiers for saving throws', '', [label.raised], '["#3"]');
+      await settle(classify());
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+      expect(fake.tickets.addBlocker.mock.calls.map((c: unknown[]) => c[2])).toEqual([41]);
+    });
+
+    it("doesn't match a similar ticket from an author outside the allowlist", async () => {
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 14, 'Outcome modifiers for saving throws', '', 'u', 'stranger', 'open', '[]', '2026-10-13T00:00:00Z')");
+      await settle(classify());
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+    });
+
+    it("doesn't match a similar ticket that agents didn't raise", async () => {
+      insertWith(12, 'Outcome modifiers for saving throws', 'Effects change what a save does.', []);
+      await settle(classify());
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+      expect(fake.tickets.addBlocker.mock.calls.map((c: unknown[]) => c[2])).toEqual([41]);
+    });
+
+    it('stores a ticket it opens at once, from the reply, so a raise from another ticket before the next sync links it', async () => {
+      fake.tickets.createTicket = vi.fn(async () => ({ number: 41, url: 'https://github.com/me/app/issues/41', nodeId: 'I_41', author: 'bot[bot]', createdAt: '2026-11-28T00:00:00Z', updatedAt: '2026-11-28T00:00:01Z' }));
+      await settle(classify());
+      expect(one<any>('SELECT * FROM tickets WHERE repo_id = 1 AND number = 41')).toMatchObject({
+        node_id: 'I_41',
+        title: 'Save outcome modifiers',
+        body: expect.stringContaining('changes a save outcome'),
+        url: 'https://github.com/me/app/issues/41',
+        author: 'bot[bot]',
+        state: 'open',
+        labels: JSON.stringify([label.raised]),
+        created_at: '2026-11-28T00:00:00Z',
+        updated_at: '2026-11-28T00:00:01Z',
+      });
+
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 4, 'Add a cleric domain', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z')");
+      const other = one<{ id: number }>('SELECT id FROM tickets WHERE repo_id = 1 AND number = 4')!.id;
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ decision: 'blocked', raise_blockers: [{ title: 'Modifiers for the outcome of a saving throw', body: 'Same thing.' }], reason: 'Needs it.' })] });
+      const r = await settle(launch({ ticketId: other, repoId: 1, agent: 'classifier', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!);
+      expect(r.status).toBe('succeeded');
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+      expect(fake.tickets.addBlocker).toHaveBeenLastCalledWith(expect.anything(), 4, 41);
+      expect(readLog(r.id).map((e) => e.text)).toContainEqual(expect.stringMatching(/^Linked existing #41 "Save outcome modifiers"/));
+    });
+
+    it('falls back to its own login and the current time when the reply lacks them', async () => {
+      await settle(classify());
+      expect(one<any>('SELECT author, state, created_at FROM tickets WHERE repo_id = 1 AND number = 41')).toMatchObject({ author: 'bot[bot]', state: 'open', created_at: expect.any(String) });
+    });
+
+    it('makes no GitHub request for the check: a match costs only the addBlocker a plain blocked_by makes', async () => {
+      insertWith(12, 'Outcome modifiers for saving throws', 'Effects change what a save does.');
+      const record = () => {
+        const calls: string[] = [];
+        const real = fake.tickets;
+        fake.tickets = new Proxy(real, {
+          get: (target, key) => {
+            const v = target[key];
+            return typeof v === 'function' && key !== 'selfLogin' ? (...a: unknown[]) => (calls.push(String(key)), v.apply(target, a)) : v;
+          },
+        });
+        return () => ((fake.tickets = real), calls);
+      };
+      let stop = record();
+      await settle(classify({ raise_blockers: undefined, blocked_by: [12] }));
+      const plain = stop();
+      run("UPDATE tickets SET labels = '[]', blocked_by = '[]' WHERE id = 1");
+      run('DELETE FROM runs');
+      stop = record();
+      await settle(classify());
+      const matched = stop();
+      expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+      expect(matched).toEqual(plain);
+      expect(matched.filter((c) => c === 'addBlocker')).toHaveLength(1);
+      expect(matched).not.toContainEqual(expect.stringMatching(/^(listChanged|blockers|createTicket)$/));
+    });
+
+    it('collapses two similar proposals from one run into one ticket', async () => {
+      await settle(classify({ raise_blockers: [prerequisite, { title: 'Modifiers of save outcomes', body: 'Same thing.' }] }));
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+      expect(fake.tickets.addBlocker.mock.calls.map((c: unknown[]) => c[2])).toEqual([41]);
+    });
+  });
+
+  describe('the raise-rate alert', () => {
+    const seed = (n: number, at: number) =>
+      run('UPDATE tickets SET raised = ? WHERE id = 1', JSON.stringify(Array.from({ length: n }, (_, i) => ({ number: 200 + i, url: 'u', title: `T${i}`, runId: 'r', at }))));
+    const alerts = () => all<{ message: string; ack_at: number | null }>("SELECT message, ack_at FROM alerts WHERE kind = 'raise-rate' AND ref = 'repo:1'");
+    afterEach(() => saveSettings({ raiseAlertPerHour: 10 }));
+
+    it('fires above the limit and clears once the hour has passed', () => {
+      seed(10, Date.now());
+      checkRaiseRate(getRepo(1)!);
+      expect(alerts()).toEqual([]);
+      seed(11, Date.now());
+      checkRaiseRate(getRepo(1)!);
+      checkRaiseRate(getRepo(1)!);
+      expect(alerts()).toEqual([{ message: expect.stringContaining('Agents opened 11 tickets in me/app in the last hour, more than the limit of 10.'), ack_at: null }]);
+      seed(11, Date.now() - 2 * 3600_000);
+      checkRaiseRate(getRepo(1)!);
+      expect(alerts()).toEqual([{ message: expect.any(String), ack_at: expect.any(Number) }]);
+    });
+
+    it('uses the limit from the settings, and ignores records without a time', () => {
+      saveSettings({ raiseAlertPerHour: 2 });
+      run('UPDATE tickets SET raised = ? WHERE id = 1', JSON.stringify([1, 2, 3].map((i) => ({ number: 200 + i, url: 'u', title: `T${i}`, runId: 'r' }))));
+      checkRaiseRate(getRepo(1)!);
+      expect(alerts()).toEqual([]);
+      seed(3, Date.now());
+      checkRaiseRate(getRepo(1)!);
+      expect(alerts()).toHaveLength(1);
+    });
+
+    it('is checked after each ticket an agent opens', async () => {
+      saveSettings({ raiseAlertPerHour: 1 });
+      run('UPDATE tickets SET raised = ? WHERE id = 1', JSON.stringify([{ number: 30, url: 'u', title: 'Something else entirely', runId: 'old', at: Date.now() }]));
+      await settle(classify());
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+      expect(alerts()).toEqual([{ message: expect.stringContaining('Agents opened 2 tickets'), ack_at: null }]);
+    });
+  });
+
+  it.each(['design', 'implement'] as const)('%s blocked on an open ticket links it without opening one', async (agent) => {
+    run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('l'), label.stage(agent)]));
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'blocked', summary: 'Needs #2 first.', blocked_by: [2] })], publish: [line({ before: 'aaa', after: 'bbb', ahead: 1 })] });
+    expect((await settle(go(agent))).status).toBe('succeeded');
+    expect(JSON.parse(file(fake.env, '.workshop/schema.json')).properties.blocked_by).toMatchObject({ type: 'array' });
+    expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+    expect(fake.tickets.addBlocker).toHaveBeenCalledWith(expect.anything(), 3, 2);
+    expect(blockedBy()).toBe('["#2"]');
+  });
+
+  it('reuses a ticket this one raised earlier as noticed work', async () => {
+    run('UPDATE tickets SET raised = ? WHERE id = 1', JSON.stringify([{ number: 30, url: 'u', title: 'Save outcome modifiers', runId: 'old' }]));
+    await settle(classify());
+    expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+    expect(fake.tickets.addBlocker).toHaveBeenCalledWith(expect.anything(), 3, 30);
+  });
+
+  it('links existing numbers and new prerequisites together', async () => {
+    const r = await settle(classify({ blocked_by: [2] }));
+    expect(r.summary).toBe('Waiting for #2 and 1 new ticket: Needs save modifiers.');
+    expect(fake.tickets.addBlocker.mock.calls.map((c: unknown[]) => c[2])).toEqual([2, 41]);
+    expect(blockedBy()).toBe('["#2","#41"]');
+    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('wait for #2 and the prerequisite tickets listed below'));
+  });
+
+  it('nominates the prerequisite of a nominated ticket', async () => {
+    run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.nominated]));
+    await settle(classify());
+    expect(fake.tickets.createTicket.mock.calls[0][1].labels).toEqual([label.raised, label.nominated]);
+  });
+
+  it.each([
+    ['with the setting off', () => run('UPDATE repos SET raise_tickets = 0 WHERE id = 1')],
+    ['on a raised ticket', () => run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.raised, label.size('l'), label.stage('design')]))],
+  ])("doesn't offer it %s", async (_what, setUp) => {
+    setUp();
+    await settle(classify({ raise_blockers: undefined, blocked_by: [2] }));
+    expect(JSON.parse(file(fake.env, '.workshop/schema.json')).properties.raise_blockers).toBeUndefined();
+    expect(file(fake.env, '.workshop/prompt.md')).not.toContain('raise_blockers');
+    run('DELETE FROM runs');
+    run("UPDATE tickets SET blocked_by = '[]' WHERE id = 1");
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.' })], publish: [line({ before: 'aaa', after: 'bbb', ahead: 1 })] });
+    await settle(go('design'));
+    const schema = JSON.parse(file(fake.env, '.workshop/schema.json'));
+    expect(schema.properties.outcome.enum).not.toContain('blocked');
+    expect(schema.properties.raise_blockers).toBeUndefined();
+    expect(file(fake.env, '.workshop/system.md')).not.toContain('raise_blockers');
+  });
+
+  it.each(['design', 'implement'] as const)('%s blocked pushes the work, keeps the stage and links the prerequisites', async (agent) => {
+    const labels = [label.size('l'), label.stage(agent)];
+    run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify(labels));
+    fake.env = new FakeEnv({
+      prepare: ['ok'],
+      run: [result({ outcome: 'blocked', summary: 'Needs save modifiers first.', raise_blockers: [prerequisite] })],
+      publish: [line({ before: 'aaa', after: 'bbb', ahead: 1 })],
+    });
+    const r = await settle(go(agent));
+    expect(r.status).toBe('succeeded');
+    expect(JSON.parse(file(fake.env, '.workshop/schema.json')).properties.outcome.enum).toContain('blocked');
+    expect(file(fake.env, '.workshop/system.md')).toContain('Return "blocked" with that work under "raise_blockers"');
+    expect(fake.env.started.map((s: StepSpec) => s.cmd[0])).toEqual(['prepare', 'run', 'publish']);
+    expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 3, [], [label.running]);
+    expect(ticketLabels()).toEqual(labels);
+    expect(fake.tickets.addBlocker).toHaveBeenCalledWith(expect.anything(), 3, 41);
+    expect(blockedBy()).toBe('["#41"]');
+    expect(fake.tickets.createTicket.mock.calls[0][1].body).toContain(`Workshop's ${agent === 'design' ? 'Design' : 'Implementation'} agent raised this`);
+    expect(getTicket(1)!.handoff).toBeNull();
+    expect(getTicket(1)!.failures).toBe(0);
+  });
+});
+
+describe('pushing to the default branch', () => {
+  const labels = () => JSON.parse(getTicket(1)!.labels);
+  const state = (ahead: number, behind: number, subjects = ['app: fix the thing', 'Address the review']) => vi.fn(async () => ({ ahead, behind, subjects }));
+
+  beforeEach(() => {
+    run("UPDATE tickets SET pr_number = NULL, pr_status = NULL, state = 'open', labels = ? WHERE id = 1", JSON.stringify([label.size('s'), label.stage('merge')]));
+    run('UPDATE repos SET push_to_default = 1 WHERE id = 1');
+    fake.vcs.pushToDefault = vi.fn(async () => ({ ok: true, sha: 'abcdef1234', url: 'https://github.com/me/app/commit/abcdef1234' }));
+    fake.vcs.mergeDefaultInto = vi.fn(async () => 'merged');
+    fake.vcs.branchState = state(2, 0);
+  });
+  afterEach(() => run('UPDATE repos SET push_to_default = 0 WHERE id = 1'));
+
+  it('pushes an up-to-date branch as one commit, says so on the ticket and finishes it', async () => {
+    await mergeApproved(false);
+    expect(fake.vcs.pushToDefault).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^workshop\/3-/), 'app: fix the thing (#3)\n\n- Address the review');
+    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('pushed this to `main` as [`abcdef1`]'));
+    expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+    expect(getTicket(1)).toMatchObject({ state: 'closed', pr_status: 'merged' });
+    expect(labels()).not.toContain(label.stage('merge'));
+  });
+
+  it('brings a branch that is behind up to date first, and pushes on a later check', async () => {
+    fake.vcs.branchState = state(2, 3);
+    await mergeApproved(false);
+    expect(fake.vcs.mergeDefaultInto).toHaveBeenCalled();
+    expect(fake.vcs.pushToDefault).not.toHaveBeenCalled();
+    expect(getTicket(1)).toMatchObject({ state: 'open', pr_status: 'behind' });
+  });
+
+  it('leaves a conflict to the Merge agent', async () => {
+    fake.vcs.branchState = state(2, 3);
+    fake.vcs.mergeDefaultInto = vi.fn(async () => 'conflict');
+    await mergeApproved(false);
+    expect(fake.vcs.pushToDefault).not.toHaveBeenCalled();
+    expect(getTicket(1)!.pr_status).toBe('conflict');
+    expect(labels()).toContain(label.stage('merge'));
+  });
+
+  it('raises an alert and tries again later when the push is refused', async () => {
+    fake.vcs.pushToDefault = vi.fn(async () => ({ ok: false, message: 'Protected branch update failed' }));
+    await mergeApproved(false);
+    expect(getTicket(1)).toMatchObject({ state: 'open', pr_status: 'blocked' });
+    expect(one<{ message: string }>("SELECT message FROM alerts WHERE kind = 'merge-failed' ORDER BY id DESC")!.message).toContain("Couldn't push me/app#3 to main: Protected branch update failed");
+  });
+
+  it('finishes a ticket whose branch has nothing new', async () => {
+    fake.vcs.branchState = state(0, 0, []);
+    await mergeApproved(false);
+    expect(fake.vcs.pushToDefault).not.toHaveBeenCalled();
+    expect(getTicket(1)!.state).toBe('closed');
+  });
+
+  it('still merges the pull request of a ticket that has one', async () => {
+    run('UPDATE tickets SET pr_number = 7 WHERE id = 1');
+    fake.vcs.pullRequestState = vi.fn(async () => ({ number: 7, url: 'u', state: 'open', headSha: 'abc', mergeable: 'clean', decision: 'approved' }));
+    fake.vcs.merge = vi.fn(async () => ({ merged: true }));
+    await mergeApproved(false);
+    expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 7);
+    expect(fake.vcs.pushToDefault).not.toHaveBeenCalled();
+  });
+
+  describe('follow-up tickets for what the code review leaves', () => {
+    const minor = finding({ severity: 'minor', title: 'Rename the toggle', consequence: '' });
+    const second = finding({ title: 'No test for the dark palette', detail: 'Nothing checks the palette.' });
+    const comments = () => fake.tickets.comment.mock.calls.map((c: any[]) => c[2] as string);
+
+    beforeEach(() => {
+      // The round's reworks are used up, so the moderate findings that remain don't send the ticket back.
+      run('UPDATE tickets SET labels = ?, rework = ?, raised = NULL WHERE id = 1', JSON.stringify([label.size('s'), label.stage('code-review')]), JSON.stringify({ count: 3, findings: [finding()] }));
+      run("UPDATE repos SET raise_tickets = 1, rework_on = 'moderate' WHERE id = 1");
+      let next = 40;
+      fake.tickets.createTicket = vi.fn(async () => ({ number: ++next, url: `https://github.com/me/app/issues/${next}` }));
+    });
+    afterEach(() => {
+      run("UPDATE repos SET raise_tickets = 0, rework_on = 'severe' WHERE id = 1");
+      run('DELETE FROM tickets WHERE id != 1');
+    });
+
+    it('pushes, then opens one for the moderate finding naming the ticket and the commit, and none for the minor one', async () => {
+      const { r, env } = await review([finding(), minor]);
+      expect(r.status).toBe('succeeded');
+      expect(String(env.spec('run')!.files!['.workshop/system.md'])).toContain('Severe and moderate findings send the ticket back automatically; minor ones go to the owner.');
+      await vi.waitFor(() => expect(getTicket(1)!.state).toBe('closed'));
+      expect(labels()).not.toContain(label.needsInfo);
+      expect(fake.vcs.pushToDefault).toHaveBeenCalledTimes(1);
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+      const [, made] = fake.tickets.createTicket.mock.calls[0];
+      expect(made).toMatchObject({ title: 'No test for the toggle', labels: [label.raised] });
+      expect(made.body).toContain('**What goes wrong:** Breaking the toggle goes unnoticed.');
+      expect(made.body).toContain('the work for #3, which was pushed to `main` as [`abcdef1`](https://github.com/me/app/commit/abcdef1234)');
+      expect(comments().some((c: string) => c.includes('Rename the toggle') && c.includes('Workshop opens a follow-up ticket'))).toBe(true);
+      expect(comments().at(-1)).toMatch(/pushed this to `main` as \[`abcdef1`\][\s\S]*- #41 No test for the toggle$/);
+      expect(JSON.parse(getTicket(1)!.raised!)).toMatchObject([{ number: 41, runId: r.id }]);
+      expect(getTicket(1)!.follow_ups).toBeNull();
+    });
+
+    it("doesn't open one whose title an open ticket already has", async () => {
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 50, 'No test for the toggle', '', 'u', 'me', 'open', '[]', '2026-10-12T00:00:00Z')");
+      await review([finding()]);
+      await vi.waitFor(() => expect(getTicket(1)!.state).toBe('closed'));
+      expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+      expect(comments().at(-1)).toContain('- No test for the toggle: already open as #50');
+    });
+
+    it("opens none with the setting off", async () => {
+      run('UPDATE repos SET raise_tickets = 0 WHERE id = 1');
+      await review([finding()]);
+      await vi.waitFor(() => expect(getTicket(1)!.state).toBe('closed'));
+      expect(fake.tickets.createTicket).not.toHaveBeenCalled();
+      expect(comments().at(-1)).not.toContain('Follow-up');
+    });
+
+    it('after a failure part-way, finishes on the next check without pushing again or opening a ticket twice', async () => {
+      let next = 40;
+      fake.tickets.createTicket = vi.fn(async () => {
+        if (next === 41) {
+          next++;
+          throw Object.assign(new Error('Server error'), { status: 502 });
+        }
+        return { number: ++next, url: `https://github.com/me/app/issues/${next}` };
+      });
+      await review([finding(), second]);
+      await vi.waitFor(() => expect(fake.tickets.createTicket).toHaveBeenCalledTimes(2));
+      expect(getTicket(1)!.state).toBe('open');
+      expect(JSON.parse(getTicket(1)!.follow_ups!)).toMatchObject({ commit: { sha: 'abcdef1234' } });
+
+      await mergeApproved(false);
+      expect(fake.vcs.pushToDefault).toHaveBeenCalledTimes(1);
+      expect(fake.vcs.branchState).toHaveBeenCalledTimes(1);
+      expect(fake.tickets.createTicket).toHaveBeenCalledTimes(3);
+      expect(fake.tickets.createTicket.mock.calls.map((c: any[]) => c[1].title)).toEqual(['No test for the toggle', 'No test for the dark palette', 'No test for the dark palette']);
+      expect(getTicket(1)).toMatchObject({ state: 'closed', follow_ups: null });
+      expect(comments().at(-1)).toContain('- #41 No test for the toggle\n- #43 No test for the dark palette');
+    });
+  });
+});
+
+describe('the pushed commit message', () => {
+  const t = { number: 12, title: 'Fix the thing' };
+  it("uses the branch's first commit and names the ticket once", () => {
+    expect(pushMessage(t, ['app: fix the thing'])).toBe('app: fix the thing (#12)');
+    expect(pushMessage(t, ['app: fix the thing (#12)'])).toBe('app: fix the thing (#12)');
+    expect(pushMessage(t, ['app: fix #123'])).toBe('app: fix #123 (#12)');
+  });
+  it('lists later commits, leaves out merges, and falls back to the ticket title', () => {
+    expect(pushMessage(t, ['app: fix the thing', "Merge branch 'main' into workshop/12-fix", 'Address the review'])).toBe('app: fix the thing (#12)\n\n- Address the review');
+    expect(pushMessage(t, [])).toBe('Fix the thing (#12)');
   });
 });
 
@@ -2312,61 +4446,130 @@ describe('manual pushes', () => {
 });
 
 describe('repository priority', () => {
-  const held = () => buildQueue().find((c) => c.ticket.id === 1)?.blockedBy;
+  const queued = (id = 1) => buildQueue().find((c) => c.ticket.id === id)!;
+  // What the tick starts: the first ticket in the queue that isn't held.
+  const next = () => buildQueue().find((c) => !c.blockedBy);
   let api: number;
-  const apiTicket = (labels: string[], over: { author?: string } = {}) =>
-    Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (?, 9, 'Api', '', 'u', ?, 'open', ?, '2026-10-13T00:00:00Z')", api, over.author ?? 'me', JSON.stringify(labels)).lastInsertRowid);
+  const apiTicket = (labels: string[], over: { author?: string; number?: number } = {}) =>
+    Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (?, ?, 'Api', '', 'u', ?, 'open', ?, '2026-10-13T00:00:00Z')", api, over.number ?? 9, over.author ?? 'me', JSON.stringify(labels)).lastInsertRowid);
+  const configure = (cfg: object) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, ...cfg }), ids.env);
+  const occupy = (ticketId: number, size: string, agent = 'classifier') =>
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES (?, ?, ?, ?, 1, ?, ?, 'm', 'subscription', 'running', 0)", `busy-${ticketId}`, ticketId, repoOf(ticketId), agent, ids.env, size);
 
   beforeEach(() => {
     saveSettings({ mode: 'always' });
+    setConnectionStatus(ids.env, 'ok');
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    for (const agent of ['classifier', 'implement'] as const) updateAgent(agent, { model: 'claude-sonnet-5-5' });
+    configure({ smallSlots: 1 });
     const app = one<{ vcs_connection_id: number; ticket_connection_id: number }>('SELECT * FROM repos WHERE id = 1')!;
     api = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled, priority) VALUES (?, ?, 'me/api', 'main', 'u', 1, 1)", app.vcs_connection_id, app.ticket_connection_id).lastInsertRowid);
   });
   afterEach(() => {
-    run('DELETE FROM tickets WHERE repo_id = ?', api);
+    run('DELETE FROM runs');
+    run('DELETE FROM tickets WHERE repo_id = ? OR number = 4 OR number BETWEEN 40 AND 49', api);
     run('DELETE FROM repos WHERE id = ?', api);
+    configure({});
   });
 
-  it('holds a lower-priority repo while a higher one has unclassified tickets', () => {
+  describe('against tickets other work waits on', () => {
+    const implement = [label.size('s'), label.stage('implement')];
+    /** `count` open tickets in me/app, numbered from 40, that wait on `ref`. */
+    const waitOn = (ref: string, count: number) => {
+      for (let i = 0; i < count; i++) {
+        run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, blocked_by, updated_at) VALUES (1, ?, 'App', '', 'u', 'me', 'open', ?, ?, '2026-10-13T00:00:00Z')", 40 + i, JSON.stringify(implement), JSON.stringify([ref]));
+      }
+    };
+    beforeEach(() => {
+      run('UPDATE repos SET priority = 99 WHERE id = ?', api);
+      run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify(implement));
+      waitOn('#3', 3);
+    });
+
+    it("puts a higher-priority repo's ticket ahead of a lower repo's ticket that more work waits on", () => {
+      const high = apiTicket(implement);
+      expect(queued(high)).toMatchObject({ unblocks: 0, size: 'standard', blockedBy: null });
+      expect(queued()).toMatchObject({ unblocks: 3, size: 'standard', blockedBy: null, after: ['me/api'] });
+      expect(buildQueue()[0].ticket.id).toBe(high);
+      expect(next()?.ticket.id).toBe(high); // the only free standard slot
+    });
+
+    it('still lets the dependency graph order tickets within a repo', () => {
+      const plain = apiTicket(implement, { number: 8 });
+      const needed = apiTicket(implement, { number: 9 });
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, blocked_by, updated_at) VALUES (?, 10, 'Api', '', 'u', 'me', 'open', ?, ?, '2026-10-13T00:00:00Z')", api, JSON.stringify(implement), JSON.stringify(['#9']));
+      const order = buildQueue().filter((c) => !c.blockedBy?.startsWith('Depends on')).map((c) => c.ticket.id);
+      expect(order.slice(0, 3)).toEqual([needed, plain, 1]);
+    });
+
+    it('still puts a prioritised ticket in the lower repo, and what it waits on, first, and a pushed ticket ahead of both', () => {
+      const high = apiTicket(implement);
+      const wanted = one<{ id: number }>('SELECT id FROM tickets WHERE repo_id = 1 AND number = 40')!.id;
+      setPrioritised(getTicket(wanted)!, true);
+      expect(queued(wanted).blockedBy).toBe('Depends on #3');
+      expect(queued()).toMatchObject({ prioritisedFor: ['#40'], after: [] });
+      expect(next()?.ticket.id).toBe(1);
+      setPush(getTicket(high)!, 'stage');
+      expect(buildQueue()[0].ticket.id).toBe(high);
+    });
+  });
+
+  it("orders a lower-priority repo after a higher one's unclassified tickets without holding it", () => {
     const t = apiTicket([]);
-    expect(held()).toBe('Waiting for me/api to be classified first');
     const q = buildQueue();
     expect(q[0].ticket.id).toBe(t);
-    expect(q[0].blockedBy ?? '').not.toMatch(/Waiting/);
+    expect(q[0].after).toEqual([]);
+    expect(queued()).toMatchObject({ blockedBy: null, after: ['me/api'] });
   });
 
-  it('releases it once those are classified, held or skipped, and still sorts the higher repo first', () => {
-    const t = apiTicket([label.size('s'), label.stage('design')]);
-    expect(held() ?? '').not.toMatch(/Waiting/);
-    expect(buildQueue()[0].ticket.id).toBe(t);
-    for (const [labels, blocked] of [[['workshop/skip'], '[]'], [[], '["#2"]']] as const) {
-      run('UPDATE tickets SET labels = ?, blocked_by = ? WHERE id = ?', JSON.stringify(labels), blocked, t);
-      expect(held() ?? '').not.toMatch(/Waiting/);
-    }
+  it('starts lower-priority work on a free slot of another size while the higher repo classifies on every small one', () => {
+    occupy(apiTicket([], { number: 8 }), 'small');
+    const t = apiTicket([]);
+    expect(queued(t)).toMatchObject({ size: 'small', blockedBy: 'Every agent host is busy or offline' });
+    expect(queued()).toMatchObject({ size: 'standard', blockedBy: null, after: ['me/api'] });
+    expect(next()?.ticket.id).toBe(1);
+    expect(buildQueue().some((c) => /classified/.test(c.blockedBy ?? ''))).toBe(false);
   });
 
-  it('lets equal priorities proceed', () => {
-    run('UPDATE repos SET priority = 0 WHERE id = ?', api);
-    apiTicket([]);
-    expect(held() ?? '').not.toMatch(/Waiting/);
+  it('gives a slot both repos can use to the higher-priority one', () => {
+    run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 4, 'App', '', 'u', 'me', 'open', '[]', '2026-10-01T00:00:00Z')");
+    const low = one<{ id: number }>('SELECT id FROM tickets WHERE repo_id = 1 AND number = 4')!.id;
+    const high = apiTicket([]);
+    run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.skip]));
+    expect(queued(low)).toMatchObject({ size: 'small', blockedBy: null });
+    expect(next()?.ticket.id).toBe(high);
+    // Once the higher repo holds the small slot, the lower ticket borrows the idle standard one.
+    occupy(high, 'small');
+    expect(queued(low)).toMatchObject({ blockedBy: null, slot: 'standard' });
   });
 
-  it('is skipped by a hand push and by launching now', () => {
+  it('keeps each pool to itself: a free small slot goes to a lower repo when the higher one only has standard work', () => {
+    apiTicket([label.size('s'), label.stage('implement')]);
+    occupy(apiTicket([], { number: 8 }), 'standard', 'implement'); // the only standard slot
+    run('UPDATE tickets SET labels = ? WHERE id = 1', '[]');
+    expect(queued()).toMatchObject({ size: 'small', blockedBy: null, after: ['me/api'] });
+    expect(next()?.ticket.id).toBe(1);
+  });
+
+  it('notes nothing for equal priorities, pushed or prioritised tickets', () => {
     apiTicket([]);
     setPush(getTicket(1)!, 'stage');
-    expect(held() ?? '').not.toMatch(/Waiting/);
+    expect(queued().after).toEqual([]);
     expect(buildQueue()[0].ticket.id).toBe(1);
     setPush(getTicket(1)!, null);
-    const ignoring = buildQueue(undefined, Date.now(), { ignoreMode: true }).find((c) => c.ticket.id === 1);
-    expect(ignoring?.blockedBy ?? '').not.toMatch(/Waiting/);
+    setPrioritised(getTicket(1)!, true);
+    expect(queued().after).toEqual([]);
+    setPrioritised(getTicket(1)!, false);
+    run('UPDATE repos SET priority = 0 WHERE id = ?', api);
+    expect(queued().after).toEqual([]);
   });
 
   it('ignores tickets by other authors and in disabled repos', () => {
     const t = apiTicket([], { author: 'stranger' });
-    expect(held() ?? '').not.toMatch(/Waiting/);
+    expect(queued().after).toEqual([]);
     run('UPDATE tickets SET author = ? WHERE id = ?', 'me', t);
     run('UPDATE repos SET enabled = 0 WHERE id = ?', api);
-    expect(held() ?? '').not.toMatch(/Waiting/);
+    expect(queued().after).toEqual([]);
   });
 });
 
@@ -2409,11 +4612,11 @@ describe('manual priority', () => {
     expect(queued()?.blockedBy).toBe('Workshop is paused');
   });
 
-  it('is not held back by higher-priority repos waiting to be classified', () => {
+  it('goes ahead of higher-priority repos waiting to be classified', () => {
     other(api, []);
-    expect(queued()?.blockedBy).toBe('Waiting for me/api to be classified first');
+    expect(queued()?.after).toEqual(['me/api']);
     setPrioritised(ticket(), true);
-    expect(queued()?.blockedBy ?? '').not.toMatch(/Waiting/);
+    expect(queued()?.after).toEqual([]);
     expect(buildQueue()[0].ticket.id).toBe(1);
   });
 
@@ -2434,6 +4637,168 @@ describe('manual priority', () => {
     expect(getTicket(closed)!.prioritised).toBe(0);
     expect(ticket().prioritised).toBe(1);
     expect(ticketView(ticket(), getRepo(1)!).prioritised).toBe(true);
+  });
+});
+
+describe('implicit priority', () => {
+  const queued = (id: number) => buildQueue().find((c) => c.ticket.id === id)!;
+  let api: number;
+  let added: number[] = [];
+  const add = (repo: number, number: number, labels: string[], blockedBy: string[] = []) => {
+    const id = Number(
+      run(
+        "INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, blocked_by, updated_at) VALUES (?, ?, 'T', '', 'u', 'me', 'open', ?, ?, '2026-10-12T00:00:00Z')",
+        repo,
+        number,
+        JSON.stringify(labels),
+        JSON.stringify(blockedBy),
+      ).lastInsertRowid,
+    );
+    added.push(id);
+    return id;
+  };
+
+  beforeEach(() => {
+    saveSettings({ mode: 'always' });
+    const app = one<{ vcs_connection_id: number; ticket_connection_id: number }>('SELECT * FROM repos WHERE id = 1')!;
+    api = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled, priority) VALUES (?, ?, 'Me/Api', 'main', 'u', 1, 1)", app.vcs_connection_id, app.ticket_connection_id).lastInsertRowid);
+  });
+  afterEach(() => {
+    for (const id of added) run('DELETE FROM tickets WHERE id = ?', id);
+    added = [];
+    run('DELETE FROM repos WHERE id = ?', api);
+  });
+
+  it('puts the tickets a prioritised ticket depends on first, without marking them prioritised', () => {
+    const merge = add(1, 30, [label.stage('merge'), label.size('s')]);
+    run("UPDATE tickets SET pr_status = 'conflict' WHERE id = ?", merge);
+    add(1, 31, [label.stage('design'), label.size('s')], ['#30']); // so both unblock one ticket and the step order decides
+    const b = add(1, 20, [label.stage('design'), label.size('s')], ['#3']);
+    expect(buildQueue()[0].ticket.id).toBe(merge);
+    expect(queued(1).prioritisedFor).toEqual([]);
+    setPrioritised(getTicket(b)!, true);
+    const first = buildQueue()[0];
+    expect(first.ticket.id).toBe(1);
+    expect(first.prioritised).toBe(false);
+    expect(first.prioritisedFor).toEqual(['#20']);
+    expect(queued(b).blockedBy).toBe('Depends on #3');
+    expect(ticketView(getTicket(1)!, getRepo(1)!).prioritisedFor).toEqual([{ ref: '#20', ticketId: b }]);
+    expect(ticketView(getTicket(b)!, getRepo(1)!).dependsOn).toEqual([{ ref: '#3', ticketId: 1 }]);
+    setPrioritised(getTicket(b)!, false);
+    expect(buildQueue()[0].ticket.id).toBe(merge);
+    expect(queued(1).prioritisedFor).toEqual([]);
+  });
+
+  it('gives each repository one merge lane: a conflicted pull request waits while another is merged', () => {
+    const first = add(1, 40, [label.stage('merge'), label.size('s')]);
+    const second = add(1, 41, [label.stage('merge'), label.size('s')]);
+    const other = add(api, 42, [label.stage('merge'), label.size('s')]);
+    run("UPDATE tickets SET pr_status = 'conflict' WHERE id IN (?, ?, ?)", first, second, other);
+    expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
+    // The Merge agent is working on the first: the second in the same repository waits, another repository's doesn't.
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model, billing, status, started_at) VALUES ('lane', ?, ?, 'merge', 'normal', 1, 1, 'm', 'subscription', 'running', ?)", first, repoOf(first), Date.now());
+    try {
+      expect(queued(second).blockedBy).toBe('Waits for #40 to merge first, so its conflicts are resolved once');
+      expect(queued(other).blockedBy).not.toMatch(/^Waits for/);
+      // It finished and its pull request is landing: the lane is still held.
+      run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = 'lane'", Date.now());
+      run("UPDATE tickets SET pr_status = 'blocked' WHERE id = ?", first);
+      expect(queued(second).blockedBy).toMatch(/^Waits for #40/);
+      // A pull request that never lands gives the lane up after a while, and so does one that conflicts again.
+      run("UPDATE runs SET ended_at = ? WHERE id = 'lane'", Date.now() - 31 * 60_000);
+      expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
+      run("UPDATE runs SET ended_at = ? WHERE id = 'lane'", Date.now());
+      run("UPDATE tickets SET pr_status = 'conflict' WHERE id = ?", first);
+      expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
+      // Merged: the ticket is closed and the lane is free.
+      run("UPDATE tickets SET pr_status = 'blocked', state = 'closed' WHERE id = ?", first);
+      expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
+    } finally {
+      run("DELETE FROM runs WHERE id = 'lane'");
+    }
+  });
+
+  it('follows chains and blockers in other repositories, and goes ahead of higher-priority repositories', () => {
+    add(api, 9, []); // the higher-priority Me/Api goes first
+    expect(queued(1).after).toEqual(['Me/Api']);
+    const c = add(api, 21, [label.stage('design'), label.size('s')], ['me/app#3']);
+    const b = add(1, 20, [label.stage('design'), label.size('s')], ['me/api#21']);
+    setPrioritised(getTicket(b)!, true);
+    expect(queued(1).after).toEqual([]);
+    expect(queued(1).prioritisedFor).toEqual(['#20']);
+    expect(ticketView(getTicket(c)!, getRepo(api)!).prioritisedFor).toEqual([{ ref: 'me/app#20', ticketId: b }]);
+    expect(ticketView(getTicket(b)!, getRepo(1)!).dependsOn).toEqual([{ ref: 'me/api#21', ticketId: c }]);
+    expect(ticketView(getTicket(1)!, getRepo(1)!).dependsOn).toEqual([]);
+  });
+
+  it('ends when the prioritised ticket closes', () => {
+    const b = add(1, 20, [label.stage('design'), label.size('s')], ['#3']);
+    setPrioritised(getTicket(b)!, true);
+    run("UPDATE tickets SET state = 'closed' WHERE id = ?", b);
+    expect(queued(1).prioritisedFor).toEqual([]);
+    expect(ticketView(getTicket(1)!, getRepo(1)!).prioritisedFor).toEqual([]);
+  });
+
+  it('shows blockers Workshop does not track without an id', () => {
+    const b = add(1, 20, [label.stage('design'), label.size('s')], ['#77', 'other/repo#5']);
+    expect(ticketView(getTicket(b)!, getRepo(1)!).dependsOn).toEqual([
+      { ref: '#77', ticketId: null },
+      { ref: 'other/repo#5', ticketId: null },
+    ]);
+  });
+});
+
+describe('ignoring usage limits', () => {
+  const queued = (id = 1) => buildQueue().find((c) => c.ticket.id === id);
+  const over = () => recordProbe(ids.model, { pct: 95, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+  let other: number;
+
+  beforeEach(() => {
+    saveSettings({ mode: 'always' });
+    setConnectionStatus(ids.env, 'ok');
+    fake.env = new FakeEnv({});
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
+    run('DELETE FROM allowance_samples');
+    other = Number(
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 9, 'Other', '', 'u', 'me', 'open', ?, '2026-10-12T00:00:00Z')", JSON.stringify([label.size('s'), label.stage('implement')])).lastInsertRowid,
+    );
+  });
+  afterEach(() => {
+    run('DELETE FROM tickets WHERE id = ?', other);
+    run('DELETE FROM allowance_samples');
+    saveSettings({ mode: 'paused' });
+  });
+
+  it("lets a flagged ticket launch over your limits while the rest wait", () => {
+    over();
+    setBypassLimits(getTicket(1)!, true);
+    expect(queued()).toMatchObject({ blockedBy: null, bypassLimits: true, modelConnectionId: ids.model });
+    expect(queued(other)).toMatchObject({ blockedBy: expect.stringMatching(/^5-hour allowance at 95%/), bypassLimits: false });
+  });
+
+  it("still waits for a limit Claude reported, and for a fresh reading", () => {
+    setBypassLimits(getTicket(1)!, true);
+    expect(queued()?.blockedBy).toBe('Checking allowance');
+    over();
+    recordLimit(ids.model, Date.now() + 3600_000);
+    expect(queued()?.blockedBy).toMatch(/^Claude reported/);
+  });
+
+  it('still follows the operation mode', () => {
+    over();
+    saveSettings({ mode: 'paused' });
+    setBypassLimits(getTicket(1)!, true);
+    expect(queued()?.blockedBy).toBe('Workshop is paused');
+  });
+
+  it('is cleared when the ticket closes, and kept while it is open', () => {
+    setBypassLimits(getTicket(1)!, true);
+    setBypassLimits(getTicket(other)!, true);
+    run("UPDATE tickets SET state = 'closed' WHERE id = ?", other);
+    settleManual();
+    expect(getTicket(other)!.bypass_limits).toBe(0);
+    expect(getTicket(1)!.bypass_limits).toBe(1);
+    expect(ticketView(getTicket(1)!, getRepo(1)!).bypassLimits).toBe(true);
   });
 });
 
@@ -2486,8 +4851,17 @@ describe('nominated tickets only', () => {
 describe('ticket order', () => {
   const implement = JSON.stringify([label.size('s'), label.stage('implement')]);
   const numbers = () => buildQueue().map((c) => c.ticket.number);
-  const add = (n: number, updated: string, created: string | null, labels = implement) =>
-    run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, created_at) VALUES (1, ?, 'T', '', 'u', 'me', 'open', ?, ?, ?)", n, labels, updated, created);
+  // Published like every real write, so the cached priority graph sees it.
+  const add = (n: number, updated: string, created: string | null, labels = implement, blockedBy: string[] = [], repo = 1) => {
+    run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, blocked_by, updated_at, created_at) VALUES (?, ?, 'T', '', 'u', 'me', 'open', ?, ?, ?, ?)", repo, n, labels, JSON.stringify(blockedBy), updated, created);
+    publish('tickets');
+  };
+  /** Tickets not waiting on another ticket, in queue order. */
+  const startable = () => buildQueue().filter((c) => !c.blockedBy?.startsWith('Depends on')).map((c) => c.ticket.number);
+  /** `count` open tickets, numbered from `from`, that wait on `ref`. */
+  const dependents = (from: number, count: number, ref: string) => {
+    for (let i = 0; i < count; i++) add(from + i, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, [ref]);
+  };
 
   beforeEach(() => {
     saveSettings({ mode: 'always', ticketOrder: 'updated-asc' });
@@ -2496,7 +4870,8 @@ describe('ticket order', () => {
     add(11, '2026-10-15T00:00:00Z', null); // no creation time: falls back to its update time
   });
   afterEach(() => {
-    run('DELETE FROM tickets WHERE number IN (10, 11, 12)');
+    run('DELETE FROM tickets WHERE number BETWEEN 10 AND 49');
+    publish('tickets');
     saveSettings({ ticketOrder: 'updated-asc' });
   });
 
@@ -2520,6 +4895,64 @@ describe('ticket order', () => {
     add(12, '2026-10-16T00:00:00Z', null, '[]'); // unclassified: a later step, though the newest update
     saveSettings({ ticketOrder: 'updated-desc' });
     expect(numbers()).toEqual([11, 3, 10, 12]);
+    setPush(getTicket(1)!, 'lifecycle');
+    expect(numbers()[0]).toBe(3);
+  });
+
+  it('offers a newer ticket that open tickets wait on before older ones at the same step', () => {
+    saveSettings({ ticketOrder: 'created-asc' });
+    add(20, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z', '[]'); // older, blocks nothing
+    add(21, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', '[]'); // newer, a fresh prerequisite
+    expect(startable()).toEqual([3, 10, 11, 20, 21]);
+    dependents(30, 5, '#21');
+    // Tickets further along (3, 10, 11 are implementing) still go first: the step outranks what waits on a ticket.
+    expect(startable()).toEqual([3, 10, 11, 21, 20]);
+    expect(queueView().find((q) => q.ticket === 'me/app#21')?.unblocks).toBe(5);
+    expect(queueView().find((q) => q.ticket === 'me/app#20')?.unblocks).toBe(0);
+  });
+
+  it('counts tickets that wait through others', () => {
+    saveSettings({ ticketOrder: 'created-asc' });
+    add(20, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z'); // newest, two wait on it
+    add(21, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, ['#20']);
+    add(22, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, ['#21']);
+    add(23, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z'); // oldest, one waits on it
+    add(24, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, ['#23']);
+    expect(startable().slice(0, 2)).toEqual([20, 23]);
+    expect(buildQueue().find((c) => c.ticket.number === 20)?.unblocks).toBe(2);
+  });
+
+  it('lets the ticket order decide between tickets that unblock the same amount', () => {
+    add(20, '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z');
+    add(21, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z');
+    dependents(30, 1, '#20');
+    dependents(31, 1, '#21');
+    saveSettings({ ticketOrder: 'created-asc' });
+    expect(startable().slice(0, 2)).toEqual([20, 21]);
+    saveSettings({ ticketOrder: 'created-desc' });
+    expect(startable().slice(0, 2)).toEqual([21, 20]);
+  });
+
+  it('counts blockers in other repositories', () => {
+    const app = one<{ vcs_connection_id: number; ticket_connection_id: number }>('SELECT * FROM repos WHERE id = 1')!;
+    const lib = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (?, ?, 'Me/Lib', 'main', 'u', 1)", app.vcs_connection_id, app.ticket_connection_id).lastInsertRowid);
+    try {
+      add(40, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', implement, [], lib);
+      add(30, '2026-10-13T00:00:00Z', '2026-10-13T00:00:00Z', implement, ['me/lib#40']);
+      expect(startable()[0]).toBe(40);
+      expect(queueView().find((q) => q.ticket === 'Me/Lib#40')?.unblocks).toBe(1);
+    } finally {
+      run('DELETE FROM tickets WHERE repo_id = ?', lib);
+      run('DELETE FROM repos WHERE id = ?', lib);
+      publish('repos');
+    }
+  });
+
+  it('still puts prioritised and pushed tickets first', () => {
+    add(21, '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z');
+    dependents(30, 5, '#21');
+    setPrioritised(getTicket(one<{ id: number }>('SELECT id FROM tickets WHERE number = 10')!.id)!, true);
+    expect(startable().slice(0, 2)).toEqual([10, 21]);
     setPush(getTicket(1)!, 'lifecycle');
     expect(numbers()[0]).toBe(3);
   });
@@ -2842,9 +5275,9 @@ describe('tasks', () => {
     run('DELETE FROM tasks');
     fresh();
     forgetProbe(ids.model);
-    updateAgent('task', { model: 'claude-opus-5-5', modelConnectionId: ids.model, billing: 'subscription' });
-    updateAgent('implement', { model: 'claude-sonnet-5-5', modelConnectionId: ids.model, billing: 'subscription' });
-    updateAgent('code-review', { model: 'claude-opus-5-5', modelConnectionId: ids.model, billing: 'subscription' });
+    updateAgent('task', { model: 'claude-opus-5-5', billing: 'subscription' });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
+    updateAgent('code-review', { model: 'claude-opus-5-5', billing: 'subscription' });
   });
 
   it('creates a task and works on its branch with the description, with no ticket updates', async () => {
@@ -3004,7 +5437,7 @@ describe('tasks', () => {
       const taskId = await create();
       const [id] = runsOf(taskId);
       expect(getRun(id)).toMatchObject({ status: 'starting', prompt: null, browser: 0 });
-      expect(hostLoads().find((h) => h.id === ids.env)!.busy).toBe(1);
+      expect(hostLoads().find((h) => h.id === ids.env)!.pools.standard!.busy).toBe(1);
       expect(buildQueue(getSettings(), Date.now(), { ignoreMode: true }).find((c) => c.ticket.id === 1)!.blockedBy).toBe('Every agent host is busy or offline');
       const before = all('SELECT id FROM tasks').length;
       await expect(create()).rejects.toThrow("Can't start the agent yet: Every agent host is busy or offline.");
@@ -3046,7 +5479,7 @@ describe('tasks', () => {
     });
 
     it('refuses without a model for the chosen agent', async () => {
-      updateAgent('task', { model: null, modelConnectionId: null });
+      updateAgent('task', { model: null });
       await expect(create()).rejects.toThrow("Can't start the agent yet: Choose a model for Task on the Agents page.");
       expect(all('SELECT id FROM runs')).toHaveLength(0);
       expect(all('SELECT id FROM tasks')).toHaveLength(0);
@@ -3119,5 +5552,169 @@ describe('tasks', () => {
     expect(getRun('old-task')).toBeDefined();
     expect(readLog('old-task')).toEqual([]);
     expect(taskView(task.id)!.runs[0].result!.summary).toBe('Answer.');
+  });
+});
+
+describe('the weekly burndown', () => {
+  const H = 3600_000;
+  let conn: number;
+  beforeEach(() => {
+    conn = createConnection('model', 'anthropic', 'Claude B', {}, { oauthToken: 'sk-ant-oat01-b' });
+  });
+  afterEach(() => {
+    run('DELETE FROM connections WHERE id = ?', conn);
+    forgetRates();
+  });
+
+  /** Hourly readings over a week that ended `endedAgo` ms ago, rising evenly to `final`; the first `on` of them with the burndown on. */
+  const pastWeek = (endedAgo: number, final: number, on: number) => {
+    const resetsAt = Date.now() - endedAgo;
+    for (let h = 0; h < 160; h++) {
+      run(
+        "INSERT INTO allowance_samples (connection_id, ts, source, seven_day, seven_day_resets, active, ceiling, burndown) VALUES (?, ?, 'probe', ?, ?, 0, 0, ?)",
+        conn,
+        resetsAt - 165 * H + h * H,
+        (final * h) / 159,
+        resetsAt + (h % 3) * 1000, // a little jitter in the reported reset
+        Number(h < on),
+      );
+    }
+    return resetsAt;
+  };
+  const weeks = () => all<{ resets_at: number; enabled: number; final_pct: number; margin_before: number; margin_after: number; held_hours: number }>('SELECT * FROM burndown_weeks WHERE connection_id = ?', conn);
+
+  it('writes one row per ended week and widens the margin after an overshoot', () => {
+    pastWeek(2 * H, 100, 160);
+    expect(closeWeeks(Date.now())).toBe(true);
+    expect(weeks()).toEqual([expect.objectContaining({ enabled: 1, final_pct: 100, margin_before: 3, margin_after: 5 })]);
+    expect(weeks()[0].held_hours).toBeGreaterThan(100); // every reading was at or over its stored line of 0
+    expect(getConnection(conn)!.burndownMargin).toBe(5);
+    expect(allowanceOf(conn).burndown.target).toBe(95);
+    expect(closeWeeks(Date.now())).toBe(false);
+    expect(weeks()).toHaveLength(1);
+  });
+
+  it('keeps the margin for a week the burndown was on for only a minority of', () => {
+    pastWeek(2 * H, 100, 40);
+    expect(closeWeeks(Date.now())).toBe(false);
+    expect(weeks()).toEqual([expect.objectContaining({ enabled: 0, margin_after: 3 })]);
+  });
+
+  it("counts a usage limit Claude reported at the week's end as an overshoot", () => {
+    const resetsAt = pastWeek(2 * H, 90, 160);
+    run("INSERT INTO allowance_samples (connection_id, ts, source, blocked_until) VALUES (?, ?, 'limit', ?)", conn, resetsAt - 3 * H, resetsAt);
+    closeWeeks(Date.now());
+    expect(weeks()[0]).toMatchObject({ blocked: 1, margin_after: 5 });
+  });
+
+  it('leaves the current week and weeks that ended long ago alone', () => {
+    pastWeek(-2 * H, 50, 160); // still running
+    pastWeek(9 * 24 * H, 50, 160); // partly gone from the readings
+    expect(closeWeeks(Date.now())).toBe(false);
+    expect(weeks()).toHaveLength(0);
+  });
+
+  describe('idle readings', () => {
+    let env: FakeEnv;
+    const probes = () => env.started.filter((spec: StepSpec) => spec.labels?.['workshop.probe'] === String(conn)).length;
+    beforeEach(() => {
+      setConnectionStatus(ids.env, 'ok');
+      env = new FakeEnv({ usage: [RATE, result({})] });
+      fake.env = env;
+    });
+
+    it('reads a subscription idle for over an hour, and one idle for 20 minutes in the half hour before its weekly reset', async () => {
+      const at = (pct: number, weeklyResetsIn: number) => recordProbe(conn, { pct, resetsAt: Date.now() + H }, { pct, resetsAt: Date.now() + weeklyResetsIn });
+      at(10, 48 * H);
+      probeIdle(Date.now() + 50 * 60_000);
+      expect(probes()).toBe(0);
+      probeIdle(Date.now() + 61 * 60_000);
+      await vi.waitFor(() => expect(probes()).toBe(1));
+      at(10, 40 * 60_000);
+      probeIdle(Date.now() + 10 * 60_000);
+      probeIdle(Date.now() + 20 * 60_000);
+      await vi.waitFor(() => expect(probes()).toBe(2));
+    });
+
+    it('skips a paused subscription', () => {
+      recordProbe(conn, { pct: 10, resetsAt: Date.now() + H }, { pct: 10, resetsAt: Date.now() + 48 * H });
+      setConnectionPaused(conn, true);
+      probeIdle(Date.now() + 2 * H);
+      expect(probes()).toBe(0);
+    });
+  });
+});
+
+const { CodexProvider } = await import('../src/providers/openai/index.ts');
+
+describe('a side lane (Codex on a ChatGPT plan)', () => {
+  const setLabels = (...labels: string[]) => run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify(labels));
+  const fresh = (id: number) => recordProbe(id, null, { pct: 10, resetsAt: Date.now() + 86400_000 });
+  let codex: number;
+
+  beforeEach(() => {
+    run('DELETE FROM runs');
+    run('DELETE FROM allowance_samples');
+    setConnectionStatus(ids.env, 'ok');
+    saveSettings({ mode: 'always' });
+    updateAgent('code-review', { model: 'claude-sonnet-5-5' });
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    codex = createConnection('model', 'openai', 'Codex', { standard: 'gpt-test', roles: 'code-review' }, {});
+    setConnectionStatus(codex, 'ok');
+    fake.modelsFor = (c: any) => (c?.id === codex ? new CodexProvider(c.config) : undefined);
+    setLabels(label.size('m'), label.stage('code-review'));
+  });
+  afterEach(() => {
+    fake.modelsFor = null;
+    run('DELETE FROM runs');
+    run('DELETE FROM connections WHERE id = ?', codex);
+    saveSettings({ mode: 'paused' });
+  });
+  const candidate = () => buildQueue().find((c) => c.ticket.id === 1)!;
+
+  const first = (...order: number[]) => reorderConnections([...order, ...listConnections('model').map((c: any) => c.id).filter((id: number) => !order.includes(id))]);
+  afterEach(() => first(ids.model));
+
+  it('is one more subscription in your order: first in line it takes the runs of the agents it names, on its model of the same class', () => {
+    fresh(codex);
+    expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: ids.model, model: 'claude-sonnet-5-5' }); // Claude is first
+    first(codex);
+    expect(candidate()).toMatchObject({ agent: 'code-review', modelConnectionId: codex, model: 'gpt-test', billing: 'subscription', blockedBy: null });
+    updateAgent('code-review', { model: 'claude-opus-5-5' });
+    expect(candidate()).toMatchObject({ modelConnectionId: codex, model: 'gpt-6.2-astra' });
+    setLabels(label.size('m'), label.stage('design'));
+    expect(candidate().modelConnectionId).not.toBe(codex); // not an agent it takes
+  });
+
+  it('passes a run on to the next subscription while it is full or paused, and holds it while its usage is being read', () => {
+    first(codex);
+    expect(candidate()).toMatchObject({ modelConnectionId: codex, blockedBy: 'Checking allowance' }); // no usage reading yet
+    fresh(codex);
+    const other = run("INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at) SELECT repo_id, 99, 'n99', 'Other', '', 'u', author, 'open', '[]', updated_at FROM tickets WHERE id = 1");
+    const busy = launch({ ticketId: Number(other.lastInsertRowid), repoId: 1, agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model, model: 'claude-sonnet-5-5' });
+    run("UPDATE connections SET config = json_set(config, '$.slots', '2'), updated_at = updated_at + 1 WHERE id = ?", codex);
+    expect(candidate()).toMatchObject({ modelConnectionId: codex }); // room for two
+    run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = ?", Date.now(), busy);
+    setConnectionPaused(codex, true);
+    expect(candidate()).toMatchObject({ modelConnectionId: ids.model });
+    setConnectionPaused(codex, false);
+    run('DELETE FROM tickets WHERE number = 99');
+  });
+
+  it('runs through its own command with the sign-in volume, on the same prompt files', async () => {
+    fresh(codex);
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Fine.', findings: [] })] });
+    const id = launch({ ticketId: 1, repoId: 1, agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
+    await settle(id);
+    // The fake host only answers the image's own steps, so this run ends without a result; what was started is the point.
+    const spec = fake.env.started.find((x: any) => x.entrypoint)!;
+    expect(spec.entrypoint).toEqual(['bash', '-c']);
+    expect(spec.cmd[0]).toContain('node /tmp/codex-run.mjs');
+    expect(spec.mounts).toEqual([{ volume: 'workshop-codex-home', target: '/codex' }]);
+    expect(spec.env).toMatchObject({ MODEL: 'gpt-test', CODEX_HOME: '/codex', CODEX_EFFORT: 'high' });
+    expect(JSON.parse(spec.env.CODEX_PRICES)['gpt-6.2-sol']).toEqual([2, 0.2, 10]);
+    expect(spec.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(spec.files!['.workshop/prompt.md']).toBeTruthy();
   });
 });

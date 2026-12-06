@@ -16,9 +16,9 @@ interface TokenRow {
 
 const view = (t: TokenRow): ApiTokenView => ({ id: t.id, name: t.name, scope: t.scope, createdAt: t.created_at, lastUsedAt: t.last_used_at, expiresAt: t.expires_at });
 
-/** Deletes tokens that expired more than 7 days ago; until then the list shows them as expired. */
+/** Deletes tokens that expired more than 24 hours ago; until then the list shows them as expired. */
 export function sweepExpiredTokens(now = Date.now()) {
-  if (run('DELETE FROM api_tokens WHERE expires_at < ?', now - 7 * 86400_000).changes) publish('tokens');
+  if (run('DELETE FROM api_tokens WHERE expires_at < ?', now - 86400_000).changes) publish('tokens');
 }
 
 export const tokensRouter = Router();

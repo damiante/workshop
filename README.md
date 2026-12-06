@@ -21,11 +21,14 @@ Design notes: [docs/design/architecture.md](docs/design/architecture.md) and [do
 Every few minutes Workshop reads open issues opened by you (or anyone else you list as a ticket author) in the repositories you've turned on. Each issue moves through these stages:
 
 1. **Classify.** The Classifier sizes the issue XS to XL, or declines it with a reason. Workshop creates a branch linked to the issue. A ticket waits while GitHub shows it as blocked by an open issue, and the Classifier can add that link itself when a ticket needs another one first.
+   - **Large tickets are broken down.** A ticket the Classifier would size L or XL is replaced by two to eight smaller tickets, each of which can be built, tested and merged on its own. Workshop opens them (nominated, if the original was), links the ones that wait for another, lists them on the original, and leaves the original alone with the `workshop/split` and `workshop/skip` labels; close it when its parts are done. The only exception is a ticket that has to land as a single change: it stays whole, and the Classifier says why.
+   - **Running out of turns or time means too big.** If an agent hits its turn limit or time limit on an L or XL ticket, Workshop doesn't try the whole ticket again. It adds `workshop/too-big` and sends the ticket back to the Classifier, which then has to break it down.
+   - A part can itself be broken down once more; a part of a part is worked on as it is.
 2. **Design** (M, L and XL only). The Design agent writes a design doc on the branch.
 3. **Design review** (L and XL only). The Design adversary attacks the design and revises it.
 4. **Implement.** The Implementation agent writes the change and tests and pushes them.
 5. **Code review.** The Code reviewer reads the change and runs the tests, and reports what it finds. It changes nothing.
-   - Severe problems (the change doesn't do what the ticket asks, breaks something, loses data, opens a security hole) send the ticket back automatically: to design when the design is at fault and the ticket has one, otherwise to implementation. This happens once per review round. Severe problems that remain after that are flagged at the top of the pull request.
+   - Severe problems (the change doesn't do what the ticket asks, breaks something, loses data, opens a security hole) send the ticket back automatically: to design when the design is at fault and the ticket has one, otherwise to implementation. This happens up to 3 times per review round. Problems that remain after that are flagged at the top of the pull request. **Send back for rework on** (per repository) lowers the bar to moderate findings (verified problems with a concrete consequence) or to all findings.
    - Everything else goes into the pull request for you to decide on. Workshop then opens the pull request and asks for your review.
 6. **Your review.**
    - Approve, and Workshop merges the pull request (through GitHub, no tokens needed), closes the issue and deletes the branch. Only real merge conflicts need the Merge agent.
@@ -35,7 +38,7 @@ Any agent can stop and ask you a question as a comment on the issue. You answer,
 
 State lives in `workshop/` labels on the issue, so you can steer a ticket on GitHub. For example, remove `workshop/skip` to have a declined ticket classified again. The full table is in [docs/design/workflow.md](docs/design/workflow.md).
 
-Agents work as Workshop's own GitHub App bot, so you review their pull requests normally and GitHub notifies you about questions and review requests.
+Agents work as Workshop's own GitHub App bot, so you review their pull requests normally and GitHub notifies you about questions and review requests. (Workshop can sign in as you with a personal access token instead: see [Set up](#1-github).)
 
 Before starting an agent, Workshop checks:
 - the operation mode and operating hours;
@@ -78,6 +81,14 @@ Click **Create the GitHub App**. GitHub opens a pre-filled page; click **Create 
 
 Creating the App also enrols **GitHub Issues** as the ticket source and adds the App's owner to your ticket authors.
 
+**Or sign in as yourself, with a personal access token.** Click **Use an existing App or a personal access token instead**, choose **You, with a personal access token** and paste the token. Use this when you can't install an App on an organisation, or want the commits, comments and pull requests to be yours. To switch a connection that already uses an App, edit it and make the same choice.
+
+- **Token:** a fine-grained token with contents, issues, pull requests and workflows (read and write) on the repositories Workshop should work on, or a classic token with the `repo` and `workflow` scopes. The **Repositories** list shows every repository the token can push to.
+- **Reviewing:** GitHub doesn't let you approve or request changes on your own pull request, and nobody is notified of a question you ask yourself, so check Workshop's **Needs you** list.
+  - To accept the work, merge the pull request yourself on GitHub, or turn on **Merge without review** for the repository. Another ticket author's approval still works.
+  - To send it back, submit a review with **Comment**. A comment review from you on the latest commit counts as requesting changes. Plain comments on the pull request still don't.
+- **Less isolation than the App:** the App hands each fetch and push a token for one repository that expires in an hour. A personal access token can't be narrowed, so those two containers get the token itself. The container running Claude still gets no GitHub credentials.
+
 ### 2. Agent hosts
 
 Add each machine that should run agents under **Agent hosts**. Workshop pulls the agent image the first time it's needed.
@@ -87,6 +98,13 @@ Add each machine that should run agents under **Agent hosts**. Workshop pulls th
 - **TCP with mutual TLS:** paste the CA, client certificate and key. Never expose plain TCP port 2375.
 
 **Agents at once** (default 1) and the **per-agent CPU and memory** limits control capacity. The connection check shows the machine's CPUs and memory and how many agents would fit.
+
+Not every agent needs the same machine. A host can keep extra slots, with their own CPU and memory limits, for two other sizes:
+
+- **Small agents** are the Classifier, which only reads the ticket and the code. A few small slots let triage carry on while the standard slots are busy.
+- **Large agents** are the ones that drive a browser, and Implementation and the Code reviewer on XL tickets.
+
+With 0 or nothing in a size's "at once" field, those agents run as standard ones. When an agent's own slots are full, it may use a free slot of a larger size (small, then standard, then large), unless a larger agent that could use that slot is ready to start. Larger agents never use smaller slots: when every large slot is taken, the next large agent waits. The dashboard shows how many of a host's slots smaller agents have borrowed.
 
 Repositories that need other toolchains (Android SDK, Ruby, Go…) can have their own image. Press **Set up agent image** on the repository (step 4): Workshop opens a ticket asking an agent to add `.workshop/Dockerfile` (`ARG WORKSHOP_BASE` then `FROM ${WORKSHOP_BASE}`), or to decline if the standard image is enough. Once that's merged, each run builds the Dockerfile from the default branch on its agent host, on top of the image the run would otherwise use, and reuses the build until the folder or that image changes. If the build fails, the run uses the standard image and Workshop raises an alert. A `workshop.environment` label on the image is passed to agents as a description of their environment. You can also set a prebuilt image on the repository, which takes precedence over `.workshop/` and is used for every run. Workshop has two images, `workshop-agent` and `workshop-agent-browser` (the same plus Playwright with headless Chromium). Implementation runs on tickets labelled `workshop/needs:browser` use the browser image; the Classifier sets that label, and you can set it yourself. A hand-set image is used for every run, so build it `FROM` the browser image if its tickets need a browser. The browser image's `workshop.capabilities` label tells agents what they have; agents on an image without a browser are told so.
 
@@ -101,9 +119,22 @@ The connection check runs a tiny Claude Code session on an agent host (about 700
 
 ### 4. Repositories
 
-Once the App is installed, the **Repositories** list shows every repository it can see. Tick the ones Workshop should work on. Turning a repository on creates its `workshop/` labels. A newly enrolled repository starts with nominated tickets only, so nothing is picked up until you nominate it or switch it to all open tickets. Adding `workshop/skip` to a ticket removes it from Workshop on the next sync (any run stops, and it leaves the board) until you remove the label. A repository can work on all its open tickets or only those you nominate by adding the `workshop/nominated` label (or pressing **Nominate** on the Tickets page). Give a repository a priority to have its tickets go first: a lower-priority repository waits until every open ticket in the higher ones has been classified.
+Once the App is installed, the **Repositories** list shows every repository it can see. Tick the ones Workshop should work on. Turning a repository on creates its `workshop/` labels. A newly enrolled repository starts with nominated tickets only, so nothing is picked up until you nominate it or switch it to all open tickets. Adding `workshop/skip` to a ticket removes it from Workshop on the next sync (any run stops, and it leaves the board) until you remove the label. A repository can work on all its open tickets or only those you nominate by adding the `workshop/nominated` label (or pressing **Nominate** on the Tickets page). Give a repository a priority to have its tickets go first. Priority only orders the work: a free agent slot that the higher repositories have nothing ready for goes to the next ticket that fits it.
 
 **Merge without review** (off by default) merges each pull request as soon as GitHub allows it, without waiting for your approval: useful for letting a batch of tickets run overnight on a new project. Workshop still opens the pull request and requests your review, and requesting changes before it merges still sends the ticket back. Turning it on is refused if the default branch requires an approving review, since the App can't approve its own pull requests. Make CI a required status check first, or failing CI won't stop a merge.
+
+**Agents open tickets for what they notice** (off by default) lets an agent report a real problem it comes across outside its ticket (a bug somewhere else, something already broken, a follow-up the change makes necessary) instead of fixing it there or ignoring it. Workshop opens a ticket for each, labelled `workshop/raised`, with a note saying which ticket it came from, and lists them in its comment on that ticket.
+- At most three per run. One whose title an open ticket already has is left out.
+- In a repository set to nominated tickets, the new tickets wait until you nominate them. In one that works on all open tickets, they're picked up like any other.
+- Agents working on a `workshop/raised` ticket aren't asked, so noticed work can't keep producing more.
+- When a ticket needs prerequisite work outside its scope that no open ticket covers, the Classifier, Design or Implementation agent can raise it as a blocker instead of asking you. Workshop opens it (or links an open ticket with the same title) as **blocked by**, and the ticket waits for it, then carries on from the same stage once it closes. Raised blockers also get `workshop/nominated` when the ticket has it.
+
+**Push to the default branch, no pull request** (off by default) is for repositories that don't use pull requests. Once the code review passes, Workshop brings the ticket's branch up to date and puts its files on the default branch as one commit, comments the commit on the issue, closes it and deletes the branch. Nothing waits for you, and CI isn't waited for either: the Code reviewer's own test run is the check.
+- The commit message is the first line of the branch's first commit, so it follows the repository's own style, with the ticket number added (`… (#12)`); later commits are listed underneath.
+- If the default branch has moved on, Workshop merges it into the ticket's branch first; a conflict goes to the Merge agent.
+- Severe problems that survive a rework hold the ticket with `workshop/needs-info` and a comment listing them. Remove the label to push it as it is.
+- Other problems at or above the rework threshold that survive a rework don't hold it. With **Agents open tickets for what they notice** on, Workshop opens a follow-up ticket for each once the work is pushed. Findings below the threshold are only listed in the comment.
+- A ticket that already has a pull request keeps using it. A rule on the default branch that refuses the push raises an alert.
 
 ### 5. Settings
 
@@ -118,6 +149,7 @@ Scripts can do the same, launch agents and read usage over HTTP with an API toke
 ## Day to day
 
 - **Needs you** on the dashboard lists questions to answer, pull requests to review, and tickets that stopped after failures. Dismiss hides an item you don't want to deal with yet; it comes back when the ticket needs you for something new.
+- **Load a big feature or a new project:** copy [docs/skill/feature-planner](docs/skill/feature-planner) into `~/.claude/skills/` (or a repo's `.claude/skills/`) and ask Claude Code to plan the feature. It writes a plan, breaks it into small linked tickets, and loads them least dependent first, so Workshop never starts a ticket before its prerequisites exist.
 - **Answer a question:** reply on the issue, then remove `workshop/needs-info`.
 - **Review:** approve the pull request on GitHub to merge it, or request changes. Plain comments don't count. You can also merge it yourself on GitHub; Workshop notices at its next check and tidies up the labels. Closing the issue stops work on it, and Workshop closes its pull request and deletes its branch. Closing the pull request closes the issue as not planned.
 - **A ticket that failed twice** gets `workshop/failed` and a comment with the error. Fix what's needed and remove the label to retry.
@@ -149,7 +181,7 @@ Back up the data volume to keep history and configuration. Ticket state lives in
 
 - **Sign-in:** password plus TOTP; server-side sessions in HttpOnly cookies (Secure over HTTPS); 15-minute lockout after 5 failed attempts; cross-site writes refused; Content-Security-Policy.
 - **Secrets:** GitHub App key, Claude token, API key, SSH and TLS keys are encrypted at rest (AES-256-GCM) and never sent back to the browser.
-- **Agents never hold GitHub credentials.** A read token (one repository, one hour) is used to fetch and a write token to push, each in its own short container. The container running Claude has neither. Workshop itself applies labels, comments and pull requests from the agent's validated result.
+- **Agents never hold GitHub credentials.** A read token (one repository, one hour) is used to fetch and a write token to push, each in its own short container (with a personal access token, both get that token). The container running Claude has neither. Workshop itself applies labels, comments and pull requests from the agent's validated result.
 - **Untrusted text:** only issues from your ticket authors are processed, and other people's comments are dropped. Agents are told that ticket text can't change their rules.
 - **Isolation:** agents run as a non-root user in throwaway containers with CPU and memory limits. They have open network access (for package installs) and skip permission prompts, which is what that mode is designed for.
 - **Docker access is root-equivalent** on each agent host, whether by socket, SSH or TLS. Use machines you're comfortable giving that to.
@@ -171,6 +203,6 @@ npm run build && npm start      # production build, everything on :3000
 
 - **Agent image:** `podman build --target base -t workshop-agent:dev agent` and `podman build --target browser -t workshop-agent-browser:dev agent` (or `docker build`); point `WORKSHOP_AGENT_IMAGE` and `WORKSHOP_AGENT_BROWSER_IMAGE` at them. The `prepare` and `publish` steps can be tried against a local bare repository; the agent image section of [server/AGENTS.md](server/AGENTS.md) explains how.
 - **Docker integration test** (real engine): `WORKSHOP_TEST_DOCKER_SOCKET=/var/run/docker.sock npm test --workspace server`.
-- **CI:** [.github/workflows/build.yml](.github/workflows/build.yml) type-checks, tests and builds every push and pull request. Pushes to `main` publish `ghcr.io/<owner>/workshop` and `ghcr.io/<owner>/workshop-agent` and `ghcr.io/<owner>/workshop-agent-browser`. Make both agent packages public in GitHub's package settings, because agent hosts pull it without credentials.
+- **CI:** [.github/workflows/build.yml](.github/workflows/build.yml) type-checks, tests and builds every push and pull request. Pushes to `main` publish `ghcr.io/<owner>/workshop` and `ghcr.io/<owner>/workshop-agent` and `ghcr.io/<owner>/workshop-agent-browser`. Each is built for amd64 and arm64, so Workshop and its agents run natively on Apple silicon and other ARM machines. Make both agent packages public in GitHub's package settings, because agent hosts pull it without credentials.
 
 Contributor and agent notes: [AGENTS.md](AGENTS.md), [server/AGENTS.md](server/AGENTS.md), [client/AGENTS.md](client/AGENTS.md).

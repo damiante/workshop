@@ -262,10 +262,82 @@ export const MIGRATIONS = [
   ALTER TABLE runs ADD COLUMN publish_retry_at INTEGER;      -- when the tick may publish again
   ALTER TABLE runs ADD COLUMN publish_failing_since INTEGER; -- first temporary failure, for the 6-hour give-up
   `,
+  `ALTER TABLE tickets ADD COLUMN blockers_checked_at INTEGER; -- last read of a held ticket's blockers, for the rotation`,
+  `ALTER TABLE tickets ADD COLUMN bypass_limits INTEGER NOT NULL DEFAULT 0; -- you let it run past your subscription limits; cleared when it closes`,
+  // Agents may report work they noticed outside their ticket; Workshop opens tickets for it and remembers which.
+  `
+  ALTER TABLE repos ADD COLUMN raise_tickets INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE tickets ADD COLUMN raised TEXT; -- JSON: the tickets opened from this one's runs
+  `,
+  // Per-repository: land finished work on the default branch itself, with no pull request.
+  `
+  ALTER TABLE repos ADD COLUMN push_to_default INTEGER NOT NULL DEFAULT 0;
+  `,
+  `ALTER TABLE runs ADD COLUMN size TEXT; -- small, standard or large: the container size it started with; null on older rows means standard`,
+  // Every "blocked by" link Workshop has seen, open and closed, for the Dependencies page (#120).
+  `
+  CREATE TABLE ticket_links (
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    blocker_repo TEXT NOT NULL,      -- full name, e.g. me/app
+    blocker_number INTEGER NOT NULL,
+    blocker_title TEXT,
+    blocker_url TEXT NOT NULL,
+    blocker_state TEXT NOT NULL,     -- open or closed, as GitHub last said
+    PRIMARY KEY (ticket_id, blocker_repo, blocker_number)
+  );
+  ALTER TABLE tickets ADD COLUMN links_checked_at INTEGER; -- epoch ms of the last full read of its blockers; null = never
+  `,
+  `ALTER TABLE tickets ADD COLUMN parts TEXT; -- JSON: the smaller tickets this one was broken into`,
+  `ALTER TABLE runs ADD COLUMN slot TEXT; -- small, standard or large: the host pool the run holds (it may borrow a larger one); null on older rows means its size's own pool`,
+  // Weekly burndown per Claude subscription (#142).
+  `
+  ALTER TABLE connections ADD COLUMN burndown INTEGER NOT NULL DEFAULT 0; -- the weekly limit follows the burndown
+  ALTER TABLE connections ADD COLUMN burndown_margin REAL NOT NULL DEFAULT 3; -- target = 100 - margin; adjusted weekly
+  ALTER TABLE allowance_samples ADD COLUMN active INTEGER; -- this connection's agents in their claude step at the reading; null on older rows
+  ALTER TABLE allowance_samples ADD COLUMN ceiling REAL; -- the burndown ceiling at the reading (on or off); null without a weekly reading
+  ALTER TABLE allowance_samples ADD COLUMN burndown INTEGER; -- the burndown was on at the reading; null on older rows
+  ALTER TABLE allowance_samples ADD COLUMN bound TEXT; -- which term set the ceiling: linear, catchUp, userCap, target
+  CREATE TABLE burndown_weeks (
+    connection_id INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+    resets_at INTEGER NOT NULL, -- the weekly window's end, epoch ms
+    enabled INTEGER NOT NULL,
+    final_pct REAL,
+    held_hours REAL NOT NULL,
+    blocked INTEGER NOT NULL,
+    margin_before REAL NOT NULL,
+    margin_after REAL NOT NULL,
+    other_per_hour REAL, -- U
+    workshop_per_hour REAL, -- M
+    five_per_hour REAL, -- f
+    PRIMARY KEY (connection_id, resets_at)
+  );
+  `,
+  `
+  -- The default instructions a customised prompt was based on; null: not customised, or customised before Workshop recorded it (#155).
+  ALTER TABLE agent_classes ADD COLUMN prompt_base TEXT;
+  ALTER TABLE agent_classes ADD COLUMN prompt_alerted TEXT; -- sha256 of the default last raised as an alert
+  `,
+  `
+  ALTER TABLE repos ADD COLUMN rework_on TEXT NOT NULL DEFAULT 'severe'; -- severe, moderate or minor: the lowest code review severity that sends a ticket back
+  ALTER TABLE tickets ADD COLUMN follow_ups TEXT; -- JSON: code review findings to open as tickets once the work is pushed to the default branch
+  `,
+  // What Workshop works out about a run as it goes, for the Runs page and the ticket totals.
+  `
+  CREATE TABLE IF NOT EXISTS run_stats (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    turns INTEGER,     -- over every session of the run
+    files INTEGER,     -- the ticket's branch against the default branch after the run's push
+    additions INTEGER,
+    deletions INTEGER
+  );
+  `,
+  // Per-ticket run lookups (Needs you, the ticket list, ticket totals) scanned every run without it.
+  `CREATE INDEX runs_ticket ON runs (ticket_id, started_at);`,
   `
   -- Tasks (#102): virtual tickets outside the label workflow, with agents you start on them by hand.
   -- A run belongs to a ticket or a task. SQLite can't drop NOT NULL in place, so runs is rebuilt;
-  -- later migrations start from this definition.
+  -- It comes after main's migrations, so it carries their columns and the run_stats rows that point at runs.
+  CREATE TEMP TABLE run_stats_keep AS SELECT * FROM run_stats; -- DROP TABLE runs cascades into run_stats
   CREATE TABLE tasks (
     id INTEGER PRIMARY KEY,
     repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
@@ -315,23 +387,29 @@ export const MIGRATIONS = [
     publish_retries INTEGER NOT NULL DEFAULT 0,
     publish_retry_at INTEGER,
     publish_failing_since INTEGER,
+    size TEXT,
+    slot TEXT,
     repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
     prompt TEXT, -- a task run's instructions, as you wrote them
     browser INTEGER NOT NULL DEFAULT 0, -- a task run with the browser image
     CHECK ((ticket_id IS NULL) = (task_id IS NOT NULL))
   );
   -- An inner join: a run whose ticket row is gone is already invisible, and would have no repository.
-  INSERT INTO runs_new (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, log_since, resumes, exit_code, result, summary, error, input_tokens, output_tokens, cost_usd, resets_at, started_at, ended_at, image, pause_reason, pause_requested_at, switched_from, max_turns, timeout_min, step_started_at, publish_state, publish_retries, publish_retry_at, publish_failing_since, repo_id)
-    SELECT runs.id, runs.ticket_id, runs.agent, runs.mode, runs.attempt, runs.environment_id, runs.model_connection_id, runs.model, runs.billing, runs.status, runs.step, runs.container_id, runs.volume, runs.log_since, runs.resumes, runs.exit_code, runs.result, runs.summary, runs.error, runs.input_tokens, runs.output_tokens, runs.cost_usd, runs.resets_at, runs.started_at, runs.ended_at, runs.image, runs.pause_reason, runs.pause_requested_at, runs.switched_from, runs.max_turns, runs.timeout_min, runs.step_started_at, runs.publish_state, runs.publish_retries, runs.publish_retry_at, runs.publish_failing_since, tickets.repo_id FROM runs JOIN tickets ON tickets.id = runs.ticket_id;
+  INSERT INTO runs_new (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, log_since, resumes, exit_code, result, summary, error, input_tokens, output_tokens, cost_usd, resets_at, started_at, ended_at, image, pause_reason, pause_requested_at, switched_from, max_turns, timeout_min, step_started_at, publish_state, publish_retries, publish_retry_at, publish_failing_since, size, slot, repo_id)
+    SELECT runs.id, runs.ticket_id, runs.agent, runs.mode, runs.attempt, runs.environment_id, runs.model_connection_id, runs.model, runs.billing, runs.status, runs.step, runs.container_id, runs.volume, runs.log_since, runs.resumes, runs.exit_code, runs.result, runs.summary, runs.error, runs.input_tokens, runs.output_tokens, runs.cost_usd, runs.resets_at, runs.started_at, runs.ended_at, runs.image, runs.pause_reason, runs.pause_requested_at, runs.switched_from, runs.max_turns, runs.timeout_min, runs.step_started_at, runs.publish_state, runs.publish_retries, runs.publish_retry_at, runs.publish_failing_since, runs.size, runs.slot, tickets.repo_id FROM runs JOIN tickets ON tickets.id = runs.ticket_id;
   DROP TABLE runs;
   ALTER TABLE runs_new RENAME TO runs;
+  INSERT INTO run_stats SELECT * FROM run_stats_keep WHERE run_id IN (SELECT id FROM runs);
+  DROP TABLE run_stats_keep;
+  CREATE INDEX runs_ticket ON runs (ticket_id, started_at);
+  CREATE INDEX runs_task ON runs (task_id, started_at);
   CREATE UNIQUE INDEX runs_one_active_per_ticket ON runs(ticket_id)
     WHERE status IN ('starting', 'running', 'publishing', 'paused');
   CREATE UNIQUE INDEX runs_one_active_per_task ON runs(task_id)
     WHERE status IN ('starting', 'running', 'publishing', 'paused');
   -- Existing installs: the Task agent starts with Implementation's model and billing.
-  INSERT OR IGNORE INTO agent_classes (name, model, model_connection_id, effort, billing, max_turns, timeout_min)
-    SELECT 'task', model, model_connection_id, effort, billing, 200, 120 FROM agent_classes WHERE name = 'implement';
+  INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
+    SELECT 'task', model, effort, billing, 200, 120 FROM agent_classes WHERE name = 'implement';
   `,
 ];
 

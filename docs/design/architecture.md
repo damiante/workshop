@@ -47,7 +47,7 @@ GitHub doesn't let you approve or request changes on a pull request you authored
 
 Each run is three containers sharing one volume:
 
-1. `prepare`: fetches the repository with a read-only token scoped to that one repository and valid for an hour. The token is never written to the volume.
+1. `prepare`: fetches the repository with a read-only token scoped to that one repository and valid for an hour. The token is never written to the volume. On a branch that already exists, it merges the base branch in, so fixes pushed to the base since the ticket started reach its later runs. The Code reviewer and Design adversary are left out, so they see the change as it was made. A conflicting merge is dropped and left for the Merge agent at merge time.
 2. `run`: Claude Code, as a non-root user, with permission prompts skipped. It has **no git credentials**.
 3. `publish`: commits anything left uncommitted, then pushes with a write token scoped to that one repository.
 
@@ -70,8 +70,8 @@ Claude Code reports both windows in every `rate_limit_event` of a headless run, 
 - **Pause** on the run page does the same on demand: the agent stops at its next turn boundary and waits as `paused` (`pause_reason = 'manual'`), freeing its host slot for the queue. The request is stored (`runs.pause_requested_at`), so it survives a restart. A manual pause never resumes by itself; **Resume** continues the session on the same host if it has a free slot and the allowance allows. The first step after resuming re-reads the whole conversation, because the prompt cache has expired by then. A paused segment's cost isn't recorded (it prints no result), which undercounts API-billed runs you pause.
 - If no reading is available, Workshop fails closed: nothing starts on the subscription and an alert explains why.
 - Some accounts answer the probe without any `unifiedWindows`. Workshop then records the reading as unknown (both windows null), so launches go ahead and only a `rejected` limit stops them. The top bar shows "Usage unknown" with the tokens that connection's runs used in the last 5 hours and 7 days, taken from the spend ledger.
-- Claude connections are kept in your order (`connections.position`, set with Move up and Move down on the Connections page). A subscription agent uses the first subscription in that order that nothing holds back. If that one is still being checked, it waits for the result, unless its last check failed, so a broken token doesn't stall the others. When every subscription is held back, the queue shows the first one's reason. The connection picked on the Agents page still sets the model and the billing. API-billed agents use that connection's key. A paused run resumes on the subscription it started on, unless that subscription is paused.
-- **Pause** on a Claude connection (`connections.paused`) keeps its settings but takes it out of that order. It manages subscriptions only: API-billed agents keep using the connection's key.
+- Claude connections are kept in your order (`connections.position`, set with Move up and Move down on the Connections page). A subscription agent uses the first subscription in that order that nothing holds back. If that one is still being checked, it waits for the result, unless its last check failed, so a broken token doesn't stall the others. When every subscription is held back, the queue shows the first one's reason. An agent's settings name only a model and a billing, never a connection: a subscription agent runs on the first subscription in your order that offers its model and that nothing holds back, and an API-billed agent on the first connection in your order with an API key that offers it. Reorder the connections and the next launch follows the new order; remove one and its agents move to the next with nothing to repair. A paused run resumes on the subscription it started on, unless that subscription is paused.
+- **Pause** on a Claude connection (`connections.paused`) keeps its settings but takes it out of that order. It manages subscriptions only: API-billed agents still use the connection's key.
   - A running subscription agent on it stops at its next turn boundary (`pause_reason = 'connection'`). The next tick moves it to the subscription the queue would pick for its model, and it resumes the same Claude session on the same host with that account's token. The session is a file on the run's volume and `--resume` sends the whole conversation again, so it doesn't depend on the account. Resuming the connection before then cancels the move.
   - Runs already paused (usage limit or thresholds) move on the tick too; a run you paused moves when you resume it. A subscription that's only over your limits still takes the run, which waits there.
   - With no other unpaused subscription offering the model, the run is cancelled without counting a failure or changing labels, so the queue starts the stage again once a subscription can run it. A run you paused stays paused, and Resume says why.
@@ -82,7 +82,7 @@ The plan originally used the status-line JSON from an interactive session driven
 
 ### Merges usually need no LLM
 
-An approved, cleanly mergeable pull request is squash-merged through the API, and the ticket is closed. If GitHub reports the branch behind the base, Workshop uses GitHub's "update branch" (also no LLM). Only real conflicts launch the Merge agent. If new commits dismiss your approval, the ticket goes back to waiting for your review.
+An approved, cleanly mergeable pull request is squash-merged through the API, and the ticket is closed. If GitHub reports the branch behind the base, Workshop uses GitHub's "update branch" (also no LLM). Only real conflicts launch the Merge agent. A pull request known to conflict isn't checked again on each pass while it waits for the Merge agent (the review sync still notices it being merged or closed), and the review sync doesn't overwrite that status; the Merge agent clears it when it finishes, so the next pass checks again. No merge checks run while GitHub's rate limit is used up. If new commits dismiss your approval, the ticket goes back to waiting for your review.
 
 ### Tasks are virtual tickets
 
@@ -92,7 +92,7 @@ Every run is a fresh Claude session. Its prompt holds the task, then each earlie
 
 ### Host capacity is slots, not LLM-chosen sizes
 
-Resource use comes from a project's build and tests, not from the ticket's size, and Docker can't reliably report free capacity while other workloads share a host. Each host has a slot count (default 1) and per-agent CPU and memory limits. Enrollment reads the host's CPUs and memory and suggests how many agents fit. The scheduler picks the healthy host with the most free slots.
+Resource use comes from a project's build and tests, not from the ticket's size, and Docker can't reliably report free capacity while other workloads share a host. Each host has a slot count (default 1) and per-agent CPU and memory limits. Enrollment reads the host's CPUs and memory and suggests how many agents fit. The scheduler picks the healthy host with the most free slots. An agent whose own pool is full on every host borrows a free slot in a larger pool (never a smaller one), unless a larger ready agent could use it, so a backlog of small work doesn't leave standard slots idle.
 
 ### Failures are bounded
 

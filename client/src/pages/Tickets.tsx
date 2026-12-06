@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { Link } from 'react-router';
 import type { Push, Size, Stage, TicketStatePatch, TicketView } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
+import { SyncButton } from '../components/SyncButton.tsx';
 import { ErrorNote, Modal, Status } from '../components/ui.tsx';
-import { STAGE_TEXT } from '../format.ts';
+import { STAGE_TEXT, ticketStatus } from '../format.ts';
 
 export const COLUMNS: { title: string; match: (t: TicketView) => boolean }[] = [
   { title: 'To classify', match: (t) => t.stage === null || t.stage === 'reclassify' },
@@ -25,17 +26,10 @@ const FILTERS: { label: string; match: (t: TicketView) => boolean }[] = [
 ];
 
 export function TicketStatus({ t }: { t: TicketView }) {
-  if (t.activeRunId) {
-    return (
-      <Link to={`/runs/${t.activeRunId}`}>
-        <Status tone="running">Agent working</Status>
-      </Link>
-    );
-  }
-  if (t.failed) return <Status tone="error">Stopped after failures</Status>;
-  if (t.needsInfo) return <Status tone="attention">Waiting for your answer</Status>;
-  if (t.skipped) return <Status tone="idle">Skipped</Status>;
-  return null;
+  const status = ticketStatus(t);
+  if (!status) return null;
+  const shown = <Status tone={status.tone}>{status.text}</Status>;
+  return t.activeRunId ? <Link to={`/runs/${t.activeRunId}`}>{shown}</Link> : shown;
 }
 
 function PushControls({ t }: { t: TicketView }) {
@@ -222,6 +216,54 @@ function PriorityControls({ t }: { t: TicketView }) {
   );
 }
 
+function BypassControls({ t }: { t: TicketView }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (t.state !== 'open' && !t.bypassLimits) return null;
+  const send = (bypassLimits: boolean) => {
+    setBusy(true);
+    setError(null);
+    api(`/tickets/${t.id}/bypass-limits`, { method: 'PUT', body: { bypassLimits } })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  };
+  const title = 'Agents on this ticket keep going past your 5-hour and weekly limits. Limits Claude reports still stop them.';
+  return (
+    <>
+      <div className="row small">
+        {t.bypassLimits ? (
+          <>
+            <span className="muted">Ignores usage limits</span>
+            <button onClick={() => send(false)} disabled={busy}>
+              Respect usage limits
+            </button>
+          </>
+        ) : (
+          <button onClick={() => send(true)} disabled={busy} title={title}>
+            Ignore usage limits
+          </button>
+        )}
+      </div>
+      <ErrorNote error={error} />
+    </>
+  );
+}
+
+/** Explicit priority first, then tickets prioritised tickets wait on, then the rest. */
+const priorityRank = (t: TicketView) => (t.prioritised ? 2 : t.prioritisedFor.length ? 1 : 0);
+
+/** The tag a ticket gets when prioritised tickets wait on it; explicit priority has its own tag. */
+export function PrioritisedForTag({ t }: { t: TicketView }) {
+  if (t.prioritised || !t.prioritisedFor.length) return null;
+  const refs = t.prioritisedFor.map((r) => r.ref).join(', ');
+  const verb = t.prioritisedFor.length > 1 ? 'are' : 'is';
+  return (
+    <span className="tag" title={`${refs} ${verb} prioritised and depend${verb === 'is' ? 's' : ''} on this ticket`}>
+      Prioritised for {refs}
+    </span>
+  );
+}
+
 function Card({ t }: { t: TicketView }) {
   const [editing, setEditing] = useState(false);
   return (
@@ -232,6 +274,8 @@ function Card({ t }: { t: TicketView }) {
         </Link>
         <span className="row">
           {t.prioritised && <span className="tag">Prioritised</span>}
+          <PrioritisedForTag t={t} />
+          {t.bypassLimits && <span className="tag">Ignores limits</span>}
           {t.size && <span className="tag">{t.size.toUpperCase()}</span>}
         </span>
       </div>
@@ -261,6 +305,7 @@ function Card({ t }: { t: TicketView }) {
       {t.nominated !== false && (
         <>
           <PriorityControls t={t} />
+          <BypassControls t={t} />
           <PushControls t={t} />
         </>
       )}
@@ -272,22 +317,18 @@ export function Tickets() {
   const { data, error } = useApi<TicketView[]>('/tickets', ['tickets', 'runs']);
   const [repo, setRepo] = useState('');
   const [filter, setFilter] = useState(FILTERS[0]);
-  const [syncing, setSyncing] = useState(false);
   const repos = [...new Set((data ?? []).map((t) => t.repo))].sort();
   const shown = (data ?? []).filter((t) => (!repo || t.repo === repo) && filter.match(t));
-
-  const sync = () => {
-    setSyncing(true);
-    api('/sync', { body: {} }).finally(() => setTimeout(() => setSyncing(false), 1500));
-  };
 
   return (
     <div className="stack">
       <div className="spread">
-        <h1>Tickets</h1>
-        <button onClick={sync} disabled={syncing}>
-          {syncing ? 'Syncing…' : 'Sync now'}
-        </button>
+        <div className="row">
+          <h1>Tickets</h1>
+          <Link to="/dependencies">Dependencies</Link>
+          <Link to="/tickets/all">Completed and totals</Link>
+        </div>
+        <SyncButton action="/sync" label="Sync now" title="Sync tickets from GitHub now" />
       </div>
       <div className="row">
         <select value={repo} onChange={(e) => setRepo(e.target.value)} style={{ width: 'auto' }} aria-label="Repository">
@@ -316,7 +357,7 @@ export function Tickets() {
       )}
       <div className="board">
         {COLUMNS.map((col) => {
-          const tickets = shown.filter(col.match).sort((a, b) => Number(b.prioritised) - Number(a.prioritised));
+          const tickets = shown.filter(col.match).sort((a, b) => priorityRank(b) - priorityRank(a));
           return (
             <section key={col.title} className="column" aria-label={col.title}>
               <h3>

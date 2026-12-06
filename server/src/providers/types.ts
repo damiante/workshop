@@ -1,6 +1,6 @@
 // Every external tool sits behind one of these interfaces. Adding GitLab, Jira or another runtime
 // means a new folder under providers/ implementing the relevant interface, plus its ProviderInfo.
-import type { Billing } from '../api-types.ts';
+import type { AgentName, Billing } from '../api-types.ts';
 
 export interface RepoRef {
   fullName: string;
@@ -28,6 +28,18 @@ export interface RemoteTicket {
   createdAt?: string;
   /** How many open tickets block this one. Undefined means the source didn't say. */
   openBlockers?: number;
+  /** How many tickets block this one, open and closed. Undefined means the source didn't say. */
+  totalBlockers?: number;
+}
+
+/** A ticket Workshop just opened, from the reply to the request that opened it. Fields the source didn't return are left out. */
+export interface CreatedTicket {
+  number: number;
+  url: string;
+  nodeId?: string;
+  author?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 /** Another ticket this one is linked to. `repo` is the full name. */
@@ -36,6 +48,7 @@ export interface TicketLink {
   number: number;
   state: 'open' | 'closed';
   url: string;
+  title?: string;
 }
 
 /** An image in ticket text: a fetchable URL and the key that identifies it across URL shapes. */
@@ -70,7 +83,7 @@ export interface TicketSource {
   /** Marks `blocker` (a ticket in the same repo) as blocking `number`. Idempotent. Returns the blocker. */
   addBlocker(repo: RepoRef, number: number, blocker: number): Promise<TicketLink>;
   /** Opens a ticket as Workshop's own identity. */
-  createTicket(repo: RepoRef, t: { title: string; body: string; labels: string[] }): Promise<{ number: number; url: string }>;
+  createTicket(repo: RepoRef, t: { title: string; body: string; labels: string[] }): Promise<CreatedTicket>;
 }
 
 export interface GitAccess {
@@ -112,9 +125,17 @@ export interface MergeRules {
   unknown: string[];
 }
 
+export interface BranchState {
+  ahead: number;
+  behind: number;
+  subjects: string[];
+}
+
 /** Version-control host (GitHub first). */
 export interface VcsHost {
   listRepos(): Promise<RepoRef[]>;
+  /** When the host's API rate limit, last reported as hit, resets; null when it isn't limited now. */
+  rateLimitedUntil?(): number | null;
   createBranch(repo: RepoRef, branch: string, ticket: { number: number; nodeId?: string }): Promise<void>;
   gitAccess(repo: RepoRef, write: boolean): Promise<GitAccess>;
   fileUrl(repo: RepoRef, branch: string, path: string): string;
@@ -133,6 +154,14 @@ export interface VcsHost {
   /** Merge the base branch into the PR branch server-side (no conflicts). */
   updateBranch(repo: RepoRef, number: number): Promise<void>;
   merge(repo: RepoRef, number: number): Promise<{ merged: boolean; message?: string }>;
+  /** How `branch` stands against the default branch, with the first line of each of its own commits, oldest first. */
+  branchState(repo: RepoRef, branch: string): Promise<BranchState>;
+  /** Files and lines changed on `head` since it left `base`. Optional: not every host can say. */
+  diffStats?(repo: RepoRef, base: string, head: string): Promise<{ files: number; additions: number; deletions: number }>;
+  /** Merge the default branch into `branch` server-side. */
+  mergeDefaultInto(repo: RepoRef, branch: string): Promise<'merged' | 'conflict'>;
+  /** Put `branch`'s files on the default branch as one commit. Refused (`ok: false`) unless `branch` holds everything on the default branch. */
+  pushToDefault(repo: RepoRef, branch: string, message: string): Promise<{ ok: true; sha: string; url: string } | { ok: false; message: string }>;
   /** The rules on the default branch that affect merging. */
   mergeRules(repo: RepoRef): Promise<MergeRules>;
 }
@@ -148,11 +177,15 @@ export interface HostSpecs {
 
 export interface StepSpec {
   image: string;
+  /** Replaces the image's entrypoint, for a step that isn't one of the agent image's own. */
+  entrypoint?: string[];
   cmd: string[];
   env: Record<string, string>;
   /** Files written into the container before it starts (path → content). Names ending in "/" are folders. */
   files?: Record<string, string | Buffer>;
   volume?: string;
+  /** Other volumes on the host, by name, and where each is mounted. */
+  mounts?: { volume: string; target: string }[];
   labels: Record<string, string>;
   cpus?: number;
   memoryMb?: number;
@@ -204,9 +237,25 @@ export interface ModelInfo {
 }
 
 /** An AI model provider and the agent runtime that uses it (Claude Code first). */
+/** What a provider changes about a step when its agent isn't Claude Code, which the agent image's entrypoint runs. */
+export interface StepOverride {
+  entrypoint: string[];
+  cmd: string[];
+  env: Record<string, string>;
+  mounts: { volume: string; target: string }[];
+}
+
 export interface ModelProvider {
   models(): ModelInfo[];
   billing(): Billing[];
   /** Environment for the agent container; credentials for exactly one billing mode. */
   launchEnv(billing: Billing): Record<string, string>;
+  /** Its own way to run the agent (`run`) or read the plan's usage (`probe`); without it, the image's entrypoint does both. */
+  step?(kind: 'run' | 'probe'): StepOverride;
+  /** How many runs may use the connection at once, when it has a limit of its own. */
+  limit?(): number;
+  /** The agents whose runs it takes whenever it is free, whatever model they are set to. */
+  roles?(): AgentName[];
+  /** The model such a run uses, given the agent's own. */
+  model?(own?: string | null): string;
 }

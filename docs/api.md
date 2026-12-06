@@ -14,7 +14,7 @@ export TOKEN=wks_…
 - **Full** tokens can use every endpoint described in the schema.
 - **Read only** tokens can only make `GET` requests. Other methods get 403.
 - Connections and API tokens can't be reached with a token. Managing them needs the web sign-in.
-- A token can expire: pick its lifetime when you create it. An expired token gets 401. Revoke one in Settings and it stops working immediately.
+- A token can expire: pick its lifetime when you create it. An expired token gets 401, and Workshop removes it from the list 24 hours after it expires. Revoke one in Settings and it stops working immediately.
 
 ### Debugging with Claude
 
@@ -23,6 +23,9 @@ To have Claude Code look into a run, open the run and click **Give Claude access
 ## Examples
 
 ```sh
+# Read status: mode, within operating hours, allowance and open alert count
+curl $WORKSHOP/api/status -H "Authorization: Bearer $TOKEN"
+
 # Pause Workshop (mode: paused, scheduled or always)
 curl -X PUT $WORKSHOP/api/settings -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"mode":"paused"}'
@@ -34,12 +37,22 @@ curl -X PUT $WORKSHOP/api/settings -H "Authorization: Bearer $TOKEN" \
 # Read usage: Claude allowance and limits per subscription, and today's API spend against the caps
 curl $WORKSHOP/api/usage -H "Authorization: Bearer $TOKEN"
 
-# Change one subscription's usage limits (connection id from GET /api/usage; send either or both)
+# Change one subscription's usage limits (connection id from GET /api/usage; send any of them)
 curl -X PUT $WORKSHOP/api/usage/limits/3 -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"fiveHour":50}'
 
+# Let the weekly burndown decide this subscription's weekly limit
+curl -X PUT $WORKSHOP/api/usage/limits/3 -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"weekly":100,"burndown":true}'
+
 # Lifetime token use and token-equivalent cost, by billing, model, project and month
 curl $WORKSHOP/api/usage/lifetime -H "Authorization: Bearer $TOKEN"
+
+# Usage over time with projections, burn rates, and when open tickets should finish and what they should cost, and the cost of each ticket: range 24h, 7d, 30d (default), 90d or all
+curl "$WORKSHOP/api/usage/history?range=7d" -H "Authorization: Bearer $TOKEN"
+
+# The dependency graph of each enabled repository: which tickets wait for which, closed ones included
+curl $WORKSHOP/api/dependencies -H "Authorization: Bearer $TOKEN"
 
 # Start an agent on a ticket now (ticket id from GET /api/tickets)
 curl -X POST $WORKSHOP/api/tickets/12/launch -H "Authorization: Bearer $TOKEN"
@@ -64,6 +77,10 @@ curl -X POST $WORKSHOP/api/tickets/12/push -H "Authorization: Bearer $TOKEN" \
 curl -X PUT $WORKSHOP/api/tickets/12/prioritised -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"prioritised":true}'
 
+# Let a ticket's agents run past your subscription usage limits, until it closes (false removes that)
+curl -X PUT $WORKSHOP/api/tickets/12/bypass-limits -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"bypassLimits":true}'
+
 # Switch an agent host off for new agents (it stays connected; running agents carry on)
 curl -X PUT $WORKSHOP/api/hosts/3 -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"available":false}'
@@ -78,7 +95,11 @@ curl -X POST $WORKSHOP/api/runs/<run id>/resume -H "Authorization: Bearer $TOKEN
 curl -X POST $WORKSHOP/api/runs/<run id>/stop -H "Authorization: Bearer $TOKEN"
 ```
 
+`/api/overview`'s `queue` holds the first 8 tickets in queue order, and `queueTotal` counts all of them.
+
 Usage limits are set per subscription. `PUT /api/settings` with the old global `fiveHourMax` or `weeklyMax` returns 400, and `/api/overview` and `/api/usage` no longer have a `thresholds` field: each `allowance` entry carries its own `limits`.
+
+Each `allowance` entry also has a `burndown`. With `burndown.enabled`, the weekly limit Workshop starts agents under is the lower of `limits.weekly` and `burndown.ceiling`, a line that rises through the week to `burndown.target` (100% minus a margin Workshop adjusts each week) at the reset. Agents already under way ignore it: they pause only on the set limits and Claude's own. `ceiling` is computed when it's off too, and is null without a weekly reading. `otherPerHour`, `workshopPerHour` and `duty` are the rates the line is shaped from, and `bound` says which part of the formula set it. `PUT /api/usage/limits/:id` takes `"burndown": true` or `false`; leaving it out keeps the current setting, and anything else returns 400. `/api/usage/history` adds `weeks`, how each closed week ended, and each sample's `ceiling`.
 
 ## Launching
 
@@ -104,10 +125,29 @@ How it works:
 - **The description and instructions are stored** and readable with read-only tokens. Don't put long-lived secrets in them. If the agent needs to look at this instance, paste the read-only, 8-hour token from **Give Claude access**.
 
 Task runs also appear in `GET /api/runs` and under `running` in `/api/overview`. On a task run's `RunView`, `ticketId`, `ticket`, `ticketTitle` and `ticketUrl` are null; `repo` names the repository, `task` holds the task's id and title, and `prompt` and `result` hold the run's instructions and outcome. All three are null for ticket runs.
+## Dependencies
+
+`GET /api/dependencies` returns one graph per enabled repository, including repositories with no links. `edges` lists every "blocked by" link Workshop has seen whose waiting ticket is in that repository, open and closed: `blocker` must finish before `ticket`, both as node refs (`#12`, or `other/repo#5` for another repository). `nodes` has both ends of every edge. A node that is a Workshop ticket, in any enabled repository, carries its `ticket` view and current state; any other blocker has `ticket: null` and the state GitHub gave when Workshop last read the link. Links made before Workshop stored them fill in over a few syncs, and a link removed on GitHub may stay until its ticket is next read.
 
 ## Checking now
 
-`POST /api/refresh` runs the checks Workshop's timer runs, without waiting for the next poll: it syncs tickets from GitHub, re-reads the usage of every Claude subscription that is over your limits or hasn't been checked in the last 10 minutes (even one whose last check failed), then starts or resumes whatever is now ready. A usage limit Claude reported mid-run still waits for its reset time. It answers 202 at once; the checks finish in the background, and the dashboard updates when they do.
+`POST /api/sync` syncs tickets from GitHub now, or right after the sync that's already running.
+
+`POST /api/refresh` runs the checks Workshop's timer runs, without waiting for the next poll: it syncs tickets from GitHub, re-reads the usage of every Claude subscription that is over your limits or hasn't been checked in the last 10 minutes (even one whose last check failed), and starts agents in every free slot that a ready ticket fits. It waits for its sync, then up to about 2.5 minutes from the request for those usage checks, then starts or resumes what they made ready too. A usage limit Claude reported mid-run still waits for its reset time. A Refresh asked for while one is running joins it.
+
+Both answer 202 at once with the sync progress record. Before #147 they answered `{ "ok": true }`; a script that checks `ok` needs updating. Follow the work with `GET /api/sync`, which returns the same record:
+
+| Field | Meaning |
+|---|---|
+| `state` | `idle`; `requested` (received, about to start); `waiting` (queued behind the sync pass that's running); `running` |
+| `kind` | `sync` (Sync now, or a settings change), `refresh`, or `scheduled` (the timer) |
+| `phase` | `sync`, then for a refresh `usage` and `allocate` (starting work); `null` when idle |
+| `repo` | The repository being synced |
+| `done`, `total` | In `sync`: repositories synced and due. In `usage`: Claude usage checks finished and started |
+| `requestedAt`, `lastFinishedAt` | Epoch milliseconds |
+| `lastError` | Why repositories failed to sync in the last pass, or `null` |
+
+The record lives in memory, so after a restart `lastFinishedAt` is `null` until the first sync. Every change publishes the `sync` topic on `GET /api/events`. A timer check with no repository due doesn't change it.
 
 ## Pausing a run
 
@@ -130,13 +170,19 @@ Either push also ends where Workshop would wait for you anyway: your pull reques
 
 `PUT /api/tickets/:id/dismissed` with `{"dismissed": true}` or `false` hides a ticket from **Needs you** on the dashboard, or brings it back. `/api/overview` lists dismissed tickets under `dismissed`. A dismissed ticket comes back by itself when the reason it needs you changes: a new question, a new failure stop or a new pull request to review (anything that starts a new run). It also comes back if cleanup removes the ticket's latest run after the retention period. Nothing changes on GitHub. It answers with the ticket; 400 if `dismissed` isn't a boolean, 409 when dismissing a ticket that isn't waiting on you.
 
-`PUT /api/tickets/:id/prioritised` with `{"prioritised": true}` or `false` puts a ticket ahead of every ticket you haven't prioritised, for its whole lifecycle, or removes that. Unlike a push, it only changes the order: Workshop's mode and hours and every other gate still apply. It stays set through questions and your reviews, and is cleared when the ticket closes. Between prioritised tickets the usual order decides (repository priority, step, ticket order); pushed tickets still go first. `/api/overview` marks them with `prioritised` in `queue`. It answers with the ticket; 400 if `prioritised` isn't a boolean, 404 for a ticket you couldn't push either, and 409 when prioritising a closed ticket or one that isn't nominated in a nominated-only repository. Removing priority always works.
+`PUT /api/tickets/:id/prioritised` with `{"prioritised": true}` or `false` puts a ticket ahead of every ticket you haven't prioritised, for its whole lifecycle, or removes that. Unlike a push, it only changes the order: Workshop's mode and hours and every other gate still apply. It stays set through questions and your reviews, and is cleared when the ticket closes. Between prioritised tickets the usual order decides (repository priority, step, ticket order); pushed tickets still go first. `/api/overview` marks them with `prioritised` in `queue`. Open tickets a prioritised ticket depends on, directly or through others, go first too without being marked: each ticket's `dependsOn` lists what it waits for and `prioritisedFor` the prioritised tickets it goes first for (both `{ ref, ticketId }`, with `ticketId` null for tickets Workshop doesn't track), and queue items carry `prioritisedFor` as refs. It answers with the ticket; 400 if `prioritised` isn't a boolean, 404 for a ticket you couldn't push either, and 409 when prioritising a closed ticket or one that isn't nominated in a nominated-only repository. Removing priority always works.
+
+`PUT /api/tickets/:id/bypass-limits` with `{"bypassLimits": true}` or `false` lets a ticket's agents start, run and resume past your 5-hour and weekly subscription limits for its whole lifecycle, or removes that. Limits Claude reports still apply, as do the need for a fresh usage reading, the API daily cap, Workshop's mode and hours and the queue order. It's cleared when the ticket closes. `/api/overview` marks these tickets with `bypassLimits` in `queue`. It answers with the ticket; 400 if `bypassLimits` isn't a boolean, 404 for a ticket you couldn't push either, and 409 when setting it on a closed ticket or one that isn't nominated in a nominated-only repository. Removing it always works.
 
 A push is refused with 409 and the reason when the ticket is closed, failed, skipped, waiting on a question or waiting for your review, or (for `stage`) already has an agent working on that stage. A ticket that doesn't exist, belongs to a disabled repository or was opened by someone outside the author allowlist is 404, and a missing or invalid scope is 400.
 
 ## Run progress
 
 `GET /api/runs/{id}` includes the limits the agent's session started with: `maxTurns` and `timeoutMin` (minutes), plus `stepStartedAt`, when the current step's container started. The time limit counts from `stepStartedAt`, and both limits start again when a paused run resumes. They're null for runs from before Workshop recorded them.
+
+## Agent instructions
+
+`GET /api/agents` marks customised instructions whose base has moved on: `defaultBefore` holds the default they were customised from when it differs from today's `defaultPrompt`, and `defaultUnknown` is true for instructions customised before Workshop recorded that. Changing the instructions through `PUT /api/agents/:name` records today's default as the new base. `POST /api/agents/:name/accept-default` records it without changing the instructions, which clears both; it answers with the agent, or 404 for an unknown one.
 
 ## Media
 

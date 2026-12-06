@@ -1,6 +1,6 @@
 // Types shared with the client (imported type-only). Keep this file free of runtime imports.
 
-export type Topic = 'runs' | 'tickets' | 'alerts' | 'connections' | 'settings' | 'allowance' | 'repos' | 'agents' | 'tokens' | 'media' | 'tasks';
+export type Topic = 'runs' | 'tickets' | 'alerts' | 'connections' | 'settings' | 'allowance' | 'repos' | 'agents' | 'tokens' | 'media' | 'activity' | 'sync' | 'tasks';
 
 export type Mode = 'paused' | 'scheduled' | 'always';
 
@@ -22,6 +22,10 @@ export interface Settings {
   /** Order of tickets within the same push, prioritisation, repo priority and step. */
   ticketOrder: TicketOrder;
   retentionDays: number;
+  /** An alert shows when agents open more tickets than this in one repository in an hour. */
+  raiseAlertPerHour: number;
+  /** Whether the Classifier breaks a ticket it would size L or XL into smaller tickets. Off: every ticket is worked on whole. */
+  splitTickets: boolean;
 }
 
 export type ConnectionKind = 'vcs' | 'tickets' | 'environment' | 'model';
@@ -85,29 +89,44 @@ export interface RepoView {
   url: string;
   enabled: boolean;
   image: string | null;
-  /** Higher goes first. Lower-priority repos wait until every open ticket here has been classified. */
+  /** Higher goes first. It orders the queue across repositories; it holds nothing back. */
   priority: number;
   selection: RepoSelection;
   /** Merge pull requests once they're mergeable, without waiting for your approval. */
   mergeWithoutReview: boolean;
   /** What the branch check couldn't confirm when the setting was turned on (null when all was well or it's off). */
   mergeWarning: string | null;
+  /** Agents may report work they noticed outside their ticket, and Workshop opens a ticket for each. */
+  raiseTickets: boolean;
+  /** Push reviewed work straight to the default branch as one commit, with no pull request and no review by you. */
+  pushToDefault: boolean;
+  /** The lowest code review severity that sends a ticket back to design or implementation. */
+  reworkOn: ReworkOn;
 }
+
+/** The lowest code review severity that sends a ticket back for rework. */
+export type ReworkOn = 'severe' | 'moderate' | 'minor';
 
 export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'code-review' | 'merge' | 'task';
 export type Billing = 'subscription' | 'api';
+/** How big a container an agent gets. A host may keep separate slots and limits for small and large ones. */
+export type AgentSize = 'small' | 'standard' | 'large';
+export const AGENT_SIZES: AgentSize[] = ['small', 'standard', 'large'];
 
 export interface AgentClassView {
   name: AgentName;
   label: string;
   description: string;
   model: string | null;
-  modelConnectionId: number | null;
   effort: string | null;
   billing: Billing;
   prompt: string;
   defaultPrompt: string;
   customised: boolean;
+  /** The default the customisation was based on, when it differs from today's `defaultPrompt`. */
+  defaultBefore: string | null;
+  /** Customised before Workshop recorded which default it was based on, so it can't tell whether that changed. */
+  defaultUnknown: boolean;
   /** Fixed instructions Workshop appends; shown read-only. */
   protocol: string;
   maxTurns: number;
@@ -115,8 +134,6 @@ export interface AgentClassView {
 }
 
 export interface ModelOption {
-  connectionId: number;
-  connectionName: string;
   id: string;
   label: string;
   billing: Billing[];
@@ -168,9 +185,43 @@ export interface TicketView {
   push: Push | null;
   /** You put this ticket ahead of the rest of the queue; it stays until you remove it or the ticket closes. */
   prioritised: boolean;
+  /** Workshop's usage limits don't hold this ticket's agents; limits Claude reports still do. Cleared when it closes. */
+  bypassLimits: boolean;
+  /** Open tickets this one waits for. */
+  dependsOn: TicketRefView[];
+  /** Prioritised tickets that wait on this one, directly or through others; it goes first for them. */
+  prioritisedFor: TicketRefView[];
   /** How many images the ticket's media store holds. */
   mediaCount: number;
   updatedAt: string;
+}
+
+/** A ticket on the Dependencies page. */
+export interface DependencyNode {
+  /** "#12", or "other/repo#5" for a ticket in another repository. */
+  ref: string;
+  number: number;
+  title: string | null;
+  url: string;
+  state: 'open' | 'closed';
+  /** Workshop holds this ticket for an open blocker. Always false outside Workshop. */
+  held: boolean;
+  /** Null when the ticket isn't in Workshop (another repository, or an author Workshop doesn't work for). */
+  ticket: TicketView | null;
+}
+
+/** `blocker` must finish before `ticket`; both are node refs. */
+export interface DependencyEdge {
+  blocker: string;
+  ticket: string;
+}
+
+/** Every "blocked by" link Workshop knows of among one repository's tickets, open and closed. */
+export interface DependencyGraph {
+  repoId: number;
+  repo: string;
+  nodes: DependencyNode[];
+  edges: DependencyEdge[];
 }
 
 export type RunStatus = 'starting' | 'running' | 'publishing' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'lost';
@@ -223,6 +274,47 @@ export interface RunView {
   timeoutMin: number | null;
   /** When the current step's container started: the time limit counts from here. */
   stepStartedAt: number | null;
+  /** The agent finished, but GitHub failed while publishing: when Workshop tries again. Such a run holds no agent slot. */
+  publishRetryAt: number | null;
+  /** How many turns the agent took, over every session of the run; null when Workshop didn't see any. */
+  turns: number | null;
+  /** How the ticket's branch differed from the default branch once this run had pushed; null for a run that pushed nothing. */
+  diff: DiffStats | null;
+}
+
+/** Files changed and lines added and removed. */
+export interface DiffStats {
+  files: number;
+  additions: number;
+  deletions: number;
+}
+
+/** What every run on one ticket added up to. */
+export interface TicketTotals {
+  ticketId: number;
+  ticket: string;
+  title: string;
+  url: string;
+  state: 'open' | 'closed';
+  size: Size | null;
+  stage: Stage | null;
+  skipped: boolean;
+  failed: boolean;
+  prNumber: number | null;
+  prUrl: string | null;
+  runs: number;
+  failedRuns: number;
+  /** An agent is on it now. */
+  working: boolean;
+  /** Time agents spent on it, added over its runs. */
+  agentMs: number;
+  costUsd: number | null;
+  tokens: number | null;
+  turns: number | null;
+  firstStartedAt: number;
+  lastEndedAt: number | null;
+  /** The ticket's branch against the default branch after its last push; null when nothing was pushed. */
+  diff: DiffStats | null;
 }
 
 export interface TaskRef {
@@ -239,8 +331,12 @@ export interface Finding {
   /** How the reviewer checked it. */
   evidence: string;
   fix: string;
+  /** The specific input or situation and what goes wrong. Severe and moderate findings without one count as minor. Older stored findings have none. */
+  consequence?: string;
   file?: string;
   line?: number;
+  /** A finding an earlier review this round sent the ticket back for, and it still holds. */
+  repeat?: boolean;
 }
 
 /** What an agent on a task reported when it finished. */
@@ -348,8 +444,44 @@ export interface AllowanceView {
   unknown: boolean;
   /** Tokens (input including cache, plus output) that runs on this connection used in the last 5 hours and 7 days. */
   tokens: { fiveHour: number; sevenDay: number };
-  /** No new agents start on this subscription above these, and its running agents pause. */
+  /** No new agents start on this subscription above these, and its running agents pause. With the burndown on, the weekly one applies as `min(limits.weekly, burndown.ceiling)`. */
   limits: Limits;
+  burndown: Burndown;
+}
+
+/** Which term of the burndown set its ceiling: the even share of the week, raised to catch up, held for your own use, or the target. */
+export type BurndownBound = 'linear' | 'catchUp' | 'userCap' | 'target';
+
+/** A subscription's weekly burndown: a weekly limit that rises to `target` by the reset. */
+export interface Burndown {
+  enabled: boolean;
+  /** Where weekly usage may reach now (percent); null without a weekly reading. Computed when off too. */
+  ceiling: number | null;
+  /** What it aims for at the reset: 100 minus a margin Workshop adjusts each week. */
+  target: number;
+  /** Weekly percentage points per hour: use that isn't Workshop's agents, and the agents' own while running (null until known). */
+  otherPerHour: number;
+  workshopPerHour: number | null;
+  /** Share of the time the 5-hour limit lets agents run, 0 to 1; null until known. */
+  duty: number | null;
+  /** Which term set the ceiling now; null with no ceiling. */
+  bound: BurndownBound | null;
+  /** Hours of readings behind otherPerHour and workshopPerHour. */
+  basis: { otherHours: number; workshopHours: number };
+}
+
+/** How one weekly window ended, and what it did to the burndown's margin. */
+export interface BurndownWeek {
+  resetsAt: number;
+  /** The burndown was on for most of the week's readings. */
+  enabled: boolean;
+  finalPct: number | null;
+  /** Hours the burndown held agents back. */
+  heldHours: number;
+  /** Claude reported a usage limit near the reset. */
+  blocked: boolean;
+  marginBefore: number;
+  marginAfter: number;
 }
 
 export interface HostView {
@@ -360,7 +492,15 @@ export interface HostView {
   available: boolean;
   slots: number;
   busy: number;
+  /** Slots by agent size, when the host keeps separate ones for small or large agents; null when every agent shares one pool. `borrowed` counts slots in that pool held by smaller agents that borrowed them. */
+  pools: { size: AgentSize; slots: number; busy: number; borrowed: number }[] | null;
   specs: string | null;
+}
+
+/** Another ticket, by its display ref (`#2`, `other/repo#5`), and its Workshop id when Workshop tracks it. */
+export interface TicketRefView {
+  ref: string;
+  ticketId: number | null;
 }
 
 export interface QueueItem {
@@ -371,6 +511,13 @@ export interface QueueItem {
   blockedBy: string | null;
   push: Push | null;
   prioritised: boolean;
+  bypassLimits: boolean;
+  /** Refs of the prioritised tickets this one goes first for. */
+  prioritisedFor: string[];
+  /** Higher-priority repositories whose queued tickets go ahead of this one. It orders the queue, it doesn't hold it. */
+  after: string[];
+  /** Open tickets that wait on this one, directly or through others. */
+  unblocks: number;
 }
 
 export interface AlertView {
@@ -389,13 +536,26 @@ export interface Overview {
   mode: Mode;
   withinHours: boolean;
   allowance: AllowanceView[];
+  /** Runs using an agent slot, plus paused ones. */
   running: RunView[];
+  /** Finished agents whose work Workshop publishes once GitHub answers again. */
+  publishWaiting: RunView[];
   needsYou: TicketView[];
   /** Needs-you items you dismissed. */
   dismissed: TicketView[];
   queue: QueueItem[];
+  /** Every queued ticket; `queue` holds only the first few. */
+  queueTotal: number;
   hosts: HostView[];
   alerts: AlertView[];
+}
+
+export interface StatusSummary {
+  mode: Mode;
+  withinHours: boolean;
+  allowance: AllowanceView[];
+  /** Unacknowledged alerts. */
+  openAlerts: number;
 }
 
 export interface Usage {
@@ -427,6 +587,131 @@ export interface LifetimeSpend {
   byConnection: (SpendTotals & { connectionId: number | null; connection: string | null; billing: string })[];
   /** 'YYYY-MM' in the settings time zone, newest first. */
   byMonth: (SpendTotals & { month: string })[];
+}
+
+export type UsageRange = '24h' | '7d' | '30d' | '90d' | 'all';
+
+/** One group's totals per bucket; `points[i]` belongs to `buckets[i]`. */
+export interface SpendSeries {
+  key: string;
+  name: string;
+  points: SpendTotals[];
+  /** Over the whole range; a run in two buckets counts once here, so this isn't the sum of `points`. */
+  totals: SpendTotals;
+}
+
+export interface WindowProjection {
+  pct: number;
+  resetsAt: number;
+  /** Average use since the window began, in percentage points per hour. */
+  ratePerHour: number;
+  /** When usage reaches your limit at that pace; the reading's time if already there; null if it resets first or nothing is used. */
+  limitAt: number | null;
+  /** The same for 100%, where Claude itself stops. */
+  fullAt: number | null;
+  /** Above your limit, strictly, as the launch gate judges it. */
+  over: boolean;
+}
+
+export interface Burn {
+  usd: number;
+  tokens: number;
+}
+
+/** Last 5 hours, last 24 hours, and the average per day over the last 7 days (or since first use). */
+export interface BurnRate {
+  fiveHours: Burn;
+  day: Burn;
+  perDay: Burn;
+}
+
+/** One billing's share of the backlog and when it finishes. */
+export interface BacklogPool {
+  /** Expected spend left: token-equivalent for subscriptions. */
+  usd: number;
+  tokens: number;
+  /** The pace the projection uses: the last 7 days' average. */
+  perHourUsd: number;
+  finishAt: number | null;
+  /** At the pace alone, ignoring limits. */
+  unlimitedAt: number | null;
+  /** The limit that holds the work back, or null when the pace alone decides. */
+  limitedBy: 'five-hour' | 'weekly' | 'daily' | null;
+  /** Why finishAt is null. */
+  reason: 'no-pace' | 'no-subscription' | 'api-off' | 'beyond' | null;
+  /** [time, fraction of this work left], hourly from now. */
+  curve: [number, number][];
+  /** Windows the projection ignores because they can't be sized yet, e.g. "Claude-1 5-hour". */
+  unsized: string[];
+  /** Subscriptions in the pool that don't report usage. */
+  unmetered: string[];
+}
+
+export interface BacklogProjection {
+  tickets: number;
+  /** In pipeline order; 'new' is waiting to be classified. */
+  byStage: { stage: Stage | 'new'; count: number }[];
+  /** Tickets with nothing to estimate from; counted but not costed. */
+  unestimated: number;
+  /** Finished tickets the estimate comes from. */
+  basis: number;
+  /** Null when no work of that billing is left. */
+  subscription: BacklogPool | null;
+  api: BacklogPool | null;
+  /** The later pool's finishAt; null if either pool can't finish. */
+  finishAt: number | null;
+}
+
+export interface AllowanceHistory {
+  connectionId: number;
+  connectionName: string;
+  limits: Limits;
+  burndown: Burndown;
+  /** Closed weeks, newest first, up to 8. */
+  weeks: BurndownWeek[];
+  /** Readings from the last 7 days, oldest first. `ceiling` is the burndown's at the reading, `burndown` whether it was on (null on older readings). */
+  samples: { ts: number; fiveHour: number | null; sevenDay: number | null; ceiling: number | null; burndown: boolean | null }[];
+  sampledAt: number | null;
+  blockedUntil: number | null;
+  unknown: boolean;
+  /** Null without a reading from the current window. */
+  fiveHour: WindowProjection | null;
+  sevenDay: WindowProjection | null;
+  /** This connection's subscription use. */
+  burn: BurnRate;
+}
+
+/** What one ticket's runs used in the range. */
+export interface TicketSpend extends SpendTotals {
+  /** Repository `owner/name`. */
+  repo: string;
+  number: number;
+  /** Null when Workshop no longer has the ticket. */
+  title: string | null;
+  url: string | null;
+}
+
+export interface UsageHistory {
+  range: UsageRange;
+  bucket: 'hour' | 'day' | 'month';
+  /** 'YYYY-MM-DDTHH', 'YYYY-MM-DD' or 'YYYY-MM' in the settings time zone, oldest first, no gaps. */
+  buckets: string[];
+  /** Each sorted by cost over the range, highest first. */
+  byBilling: SpendSeries[];
+  byModel: SpendSeries[];
+  byProject: SpendSeries[];
+  byConnection: SpendSeries[];
+  /** The tickets that used the most in the range, by cost, highest first; at most 500. */
+  byTicket: TicketSpend[];
+  allowance: AllowanceHistory[];
+  projection: {
+    /** `capAt`: when today's API spend reaches the daily limit at today's pace; null when it doesn't today or the limit is $0. */
+    api: { todayUsd: number; dailyCapUsd: number; capAt: number | null; perDayUsd: number; monthToDateUsd: number; monthEndUsd: number; burn: BurnRate };
+    /** Token-equivalent; subscriptions aren't billed per token. */
+    subscription: { perDayUsd: number; perDayTokens: number; monthToDateUsd: number; monthEndUsd: number; burn: BurnRate };
+    /** Open tickets, what they should cost and when they finish at the last 7 days' pace. */
+    backlog: BacklogProjection;
+  };
 }
 
 export type TokenScope = 'read' | 'write';
@@ -473,4 +758,21 @@ export interface LoginResponse {
   ok?: boolean;
   /** First sign-in: scan this with an authenticator app, then sign in again with a code. */
   enroll?: { secret: string; uri: string };
+}
+
+/** GET /api/sync: what the GitHub sync is doing (scheduled, Sync now or Refresh). In memory, so it resets on restart. */
+export interface SyncProgress {
+  /** requested: a click was received. waiting: queued behind the pass that's running. */
+  state: 'idle' | 'requested' | 'waiting' | 'running';
+  kind: 'sync' | 'refresh' | 'scheduled';
+  /** sync: done/total count repositories. usage (Refresh only): allowance checks. allocate (Refresh only): starting work. */
+  phase: 'sync' | 'usage' | 'allocate' | null;
+  /** The repository being synced. */
+  repo: string | null;
+  done: number;
+  total: number;
+  requestedAt: number | null;
+  lastFinishedAt: number | null;
+  /** The sync failures of the last pass, if any. */
+  lastError: string | null;
 }
