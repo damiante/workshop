@@ -333,6 +333,14 @@ export const MIGRATIONS = [
   `,
   // Per-ticket run lookups (Needs you, the ticket list, ticket totals) scanned every run without it.
   `CREATE INDEX runs_ticket ON runs (ticket_id, started_at);`,
+  // Pull requests from other people that you approved (#188). Rows exist only while the approval holds.
+  `
+  ALTER TABLE tickets ADD COLUMN kind TEXT NOT NULL DEFAULT 'issue'; -- 'issue' | 'pr'
+  ALTER TABLE tickets ADD COLUMN head_repo TEXT;                     -- fork full name; null for a same-repo branch
+  ALTER TABLE tickets ADD COLUMN maintainer_can_modify INTEGER;
+  ALTER TABLE tickets ADD COLUMN approved_sha TEXT;                  -- the head commit the approval was for
+  ALTER TABLE tickets ADD COLUMN approved_by TEXT;                   -- the allowed reviewer who approved it
+  `,
   `
   ALTER TABLE repos ADD COLUMN authors TEXT NOT NULL DEFAULT 'yours'; -- yours, selected or any: whose tickets this repository works on
   ALTER TABLE repos ADD COLUMN selected_authors TEXT NOT NULL DEFAULT '[]'; -- JSON logins allowed with 'selected', besides your ticket authors

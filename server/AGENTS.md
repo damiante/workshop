@@ -31,7 +31,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 | `src/media.ts` | The per-ticket media store (`DATA_DIR/media/<ticket id>/` plus the `media` table): downloads issue images, copies agent screenshots back, delivers the folder to runs, deletes it on finish and in the 30-day sweep |
 | `src/workflow/media.ts` | Pure media rules: allowed hosts, image sniffing, name and size checks, link rewriting, the PR's Screenshots line |
 | `src/scheduler/runner.ts` | Run lifecycle (`launch`, `drive`, `resume`, `fail`, `stopRun`) |
-| `src/scheduler/sync.ts` | Pull changed tickets; check pull requests waiting for review |
+| `src/scheduler/sync.ts` | Pull changed tickets; check pull requests waiting for review; import outside pull requests you approved |
 | `src/scheduler/merge.ts` | API-first merging, closed and merged pull requests, pushing to the default branch |
 | `src/scheduler/raise.ts` | Opening tickets agents ask for: duplicate checks, `storeCreated`, the raise-rate alert, and the code review's follow-ups after a push to the default branch |
 | `src/providers/` | `types.ts` (interfaces), `index.ts` (connections, encrypted secrets, cached instances), and `github/`, `docker/`, `anthropic/` |
