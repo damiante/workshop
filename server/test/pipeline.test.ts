@@ -3640,6 +3640,50 @@ describe('merge step', () => {
     await mergeApproved(false);
     expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 7);
   });
+
+  it('keeps a known conflict through the review sync, so the Merge agent is queued', async () => {
+    fake.vcs.pullRequestState = vi.fn(async () => pr({ mergeable: 'conflict' }));
+    await mergeApproved(false);
+    expect(getTicket(1)!.pr_status).toBe('conflict');
+    fake.tickets.listChanged = async () => [];
+    await syncRepo(one<any>('SELECT * FROM repos WHERE id = 1'));
+    expect(getTicket(1)!.pr_status).toBe('conflict');
+    expect(buildQueue().find((c) => c.ticket.id === 1)).toMatchObject({ agent: 'merge' });
+  });
+
+  it("doesn't ask GitHub about a pull request already known to conflict, or while GitHub's rate limit is used up", async () => {
+    fake.vcs.pullRequestState = vi.fn(async () => pr({ mergeable: 'conflict' }));
+    await mergeApproved(false);
+    await mergeApproved(false);
+    expect(fake.vcs.pullRequestState).toHaveBeenCalledTimes(1); // only the Merge agent can help now
+
+    run('UPDATE tickets SET pr_status = NULL WHERE id = 1');
+    fake.vcs.rateLimitedUntil = () => Date.now() + 60_000;
+    try {
+      await mergeApproved(false);
+      expect(fake.vcs.pullRequestState).toHaveBeenCalledTimes(1);
+      expect(one("SELECT id FROM alerts WHERE kind = 'merge-failed'")).toBeUndefined();
+    } finally {
+      delete fake.vcs.rateLimitedUntil;
+    }
+  });
+
+  it('checks the pull request again after the Merge agent resolves its conflicts', async () => {
+    run("UPDATE tickets SET pr_status = 'conflict' WHERE id = 1");
+    updateAgent('merge', { model: 'claude-sonnet-5-5' });
+    setConnectionStatus(ids.env, 'ok');
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    // The check straight after the run fails; the next pass must still look, not wait for another Merge agent.
+    fake.vcs.pullRequestState = vi.fn().mockRejectedValueOnce(new Error('Server Error')).mockResolvedValue(pr({ mergeable: 'clean' }));
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Resolved.' })], publish: [line({ before: 'abc', after: 'def', ahead: 1 })] });
+    expect((await settle(launchNow(1))).status).toBe('succeeded');
+    expect(getTicket(1)!.pr_status).not.toBe('conflict');
+    await mergeApproved(false);
+    expect(fake.vcs.pullRequestState).toHaveBeenCalledTimes(2); // after the run, and again on the next pass
+    expect(getTicket(1)!.state).toBe('closed'); // merged
+    run("UPDATE tickets SET state = 'open' WHERE id = 1");
+    updateAgent('merge', { model: null });
+  });
 });
 
 describe('tickets for what agents notice', () => {

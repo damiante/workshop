@@ -995,6 +995,8 @@ async function publishRun(ctx: Ctx) {
   setRun(r.id, { status: 'succeeded', step: null, container_id: null, ended_at: Date.now(), error: null, publish_retry_at: null });
   if (r.volume) await ctx.env.removeVolume(r.volume).then(() => setRun(r.id, { volume: null }), () => {});
   if (plan.merge) {
+    // The conflict is resolved, so the next merge pass checks the pull request again even if this check fails.
+    if (r.agent === 'merge') run("UPDATE tickets SET pr_status = NULL WHERE id = ? AND pr_status = 'conflict'", t.id);
     // The scheduler retries merges every tick, so a failure here isn't a failed run.
     await advanceMerge(getTicket(t.id)!).catch((err) => console.warn(`[merge] ${err.message}`));
   }

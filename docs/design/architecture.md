@@ -82,7 +82,7 @@ The plan originally used the status-line JSON from an interactive session driven
 
 ### Merges usually need no LLM
 
-An approved, cleanly mergeable pull request is squash-merged through the API, and the ticket is closed. If GitHub reports the branch behind the base, Workshop uses GitHub's "update branch" (also no LLM). Only real conflicts launch the Merge agent. If new commits dismiss your approval, the ticket goes back to waiting for your review.
+An approved, cleanly mergeable pull request is squash-merged through the API, and the ticket is closed. If GitHub reports the branch behind the base, Workshop uses GitHub's "update branch" (also no LLM). Only real conflicts launch the Merge agent. A pull request known to conflict isn't checked again on each pass while it waits for the Merge agent (the review sync still notices it being merged or closed), and the review sync doesn't overwrite that status; the Merge agent clears it when it finishes, so the next pass checks again. No merge checks run while GitHub's rate limit is used up. If new commits dismiss your approval, the ticket goes back to waiting for your review.
 
 ### Host capacity is slots, not LLM-chosen sizes
 

@@ -408,6 +408,10 @@ export async function mergeApproved(pushedOnly: boolean) {
     const repo = getRepo(t.repo_id)!;
     if (!isAllowedAuthor(t.author) || !ticketInScope(t, repo) || nextStep(parseLabels(labelsOf(t)), true)?.kind !== 'merge' || activeRunId(t.id)) continue;
     if (blockersOf(t).length) continue; // an approved pull request waits for its blockers too
+    // Only the Merge agent can help a known conflict; it clears the status when it finishes. The review sync still
+    // notices the pull request being merged or closed meanwhile.
+    if (t.pr_status === 'conflict') continue;
+    if (vcsConn(repo)?.rateLimitedUntil?.()) continue; // each call would fail and raise an alert
     try {
       await advanceMerge(t);
     } catch (err) {

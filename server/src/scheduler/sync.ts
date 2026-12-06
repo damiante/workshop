@@ -235,7 +235,10 @@ async function syncReviews(repo: RepoRow) {
       if (state.stage === 'pr-review' && state.needsInfo && t.state === 'open') continue;
       const pr = await vcs.pullRequestState(ref, t.pr_number!, authors);
       // Recorded first, so "Needs you" reflects the review even before the label change lands.
-      const status = pr.state === 'open' ? (pr.decision ?? 'review') : pr.state;
+      // A known conflict on a ticket waiting to merge stays: the queue starts the Merge agent on it, and the
+      // review decision would hide it. Requested changes still win, since they send the ticket back.
+      const keepConflict = state.stage === 'merge' && t.pr_status === 'conflict' && pr.decision !== 'changes_requested';
+      const status = pr.state === 'open' ? (keepConflict ? 'conflict' : (pr.decision ?? 'review')) : pr.state;
       if (status !== t.pr_status) touched = true;
       run('UPDATE tickets SET pr_status = ? WHERE id = ?', status, t.id);
       let move: ReturnType<typeof moveTo> | null = null;
