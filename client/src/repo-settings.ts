@@ -1,10 +1,10 @@
-import type { RepoView, ReworkOn } from '../../server/src/api-types.ts';
+import type { RepoAuthors, RepoView, ReworkOn } from '../../server/src/api-types.ts';
 
-export type RepoDraft = { selection: string; priority: string; image: string; mergeWithoutReview: boolean; raiseTickets: boolean; pushToDefault: boolean; reworkOn: ReworkOn };
+export type RepoDraft = { selection: string; priority: string; image: string; mergeWithoutReview: boolean; raiseTickets: boolean; pushToDefault: boolean; reworkOn: ReworkOn; authors: RepoAuthors; selectedAuthors: string[] };
 
 /** The fields of a repository's settings form that differ from what's saved, as a PUT body. */
-export function repoChanges(repo: Pick<RepoView, 'selection' | 'priority' | 'image' | 'mergeWithoutReview' | 'raiseTickets' | 'pushToDefault' | 'reworkOn'>, draft: RepoDraft): Record<string, string | number | boolean> {
-  const body: Record<string, string | number | boolean> = {};
+export function repoChanges(repo: Pick<RepoView, 'selection' | 'priority' | 'image' | 'mergeWithoutReview' | 'raiseTickets' | 'pushToDefault' | 'reworkOn' | 'authors' | 'selectedAuthors'>, draft: RepoDraft): Record<string, string | number | boolean | string[]> {
+  const body: Record<string, string | number | boolean | string[]> = {};
   if (draft.selection !== repo.selection) body.selection = draft.selection;
   if (Number(draft.priority) !== repo.priority) body.priority = Number(draft.priority);
   if (draft.image.trim() !== (repo.image ?? '')) body.image = draft.image.trim();
@@ -12,5 +12,7 @@ export function repoChanges(repo: Pick<RepoView, 'selection' | 'priority' | 'ima
   if (draft.raiseTickets !== repo.raiseTickets) body.raiseTickets = draft.raiseTickets;
   if (draft.pushToDefault !== repo.pushToDefault) body.pushToDefault = draft.pushToDefault;
   if (draft.reworkOn !== repo.reworkOn) body.reworkOn = draft.reworkOn;
+  if (draft.authors !== repo.authors) body.authors = draft.authors;
+  if (draft.selectedAuthors.join(',') !== repo.selectedAuthors.join(',')) body.selectedAuthors = draft.selectedAuthors;
   return body;
 }

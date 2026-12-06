@@ -333,6 +333,10 @@ export const MIGRATIONS = [
   `,
   // Per-ticket run lookups (Needs you, the ticket list, ticket totals) scanned every run without it.
   `CREATE INDEX runs_ticket ON runs (ticket_id, started_at);`,
+  `
+  ALTER TABLE repos ADD COLUMN authors TEXT NOT NULL DEFAULT 'yours'; -- yours, selected or any: whose tickets this repository works on
+  ALTER TABLE repos ADD COLUMN selected_authors TEXT NOT NULL DEFAULT '[]'; -- JSON logins allowed with 'selected', besides your ticket authors
+  `,
 ];
 
 export let db: DatabaseSync;

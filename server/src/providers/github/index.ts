@@ -234,6 +234,25 @@ export class GitHubApp implements VcsHost, TicketSource {
     return repos;
   }
 
+  async contributors(repo: RepoRef) {
+    const kit = await this.kit(repo);
+    const { data } = await kit.request('GET /repos/{owner}/{repo}/contributors', { ...split(repo), per_page: 100 });
+    // An empty repository answers 204 with no body.
+    if (!Array.isArray(data)) return [];
+    return data.filter((c) => c.type === 'User' && c.login).map((c) => c.login as string);
+  }
+
+  async findUser(repo: RepoRef, login: string) {
+    const kit = await this.kit(repo);
+    try {
+      const { data } = await kit.request('GET /users/{username}', { username: login });
+      return data.login;
+    } catch (err) {
+      if (status(err) === 404) return null;
+      throw err;
+    }
+  }
+
   async listChanged(repo: RepoRef, since: string | null): Promise<RemoteTicket[]> {
     const kit = await this.kit(repo);
     const issues = await kit.paginate('GET /repos/{owner}/{repo}/issues', {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
-import type { ConnectionKind, ConnectionView, FieldDef, Installation, ProviderInfo, RepoView, ReworkOn, TestResult } from '../../../server/src/api-types.ts';
+import type { ConnectionKind, ConnectionView, FieldDef, Installation, ProviderInfo, RepoAuthors, RepoView, ReworkOn, TestResult } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
 import { repoChanges, type RepoDraft } from '../repo-settings.ts';
@@ -307,7 +307,7 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
     setEnabling(enabled);
     onChange(repo.id, { enabled }).finally(() => setEnabling(null));
   };
-  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, raiseTickets: repo.raiseTickets, pushToDefault: repo.pushToDefault, reworkOn: repo.reworkOn });
+  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, raiseTickets: repo.raiseTickets, pushToDefault: repo.pushToDefault, reworkOn: repo.reworkOn, authors: repo.authors, selectedAuthors: repo.selectedAuthors });
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
   const changes = repoChanges(repo, draft);
@@ -315,6 +315,21 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
   const save = () => {
     setSaving(true);
     onChange(repo.id, changes).finally(() => setSaving(false));
+  };
+  const [contributors, setContributors] = useState<{ logins?: string[]; error?: string }>({});
+  const [handle, setHandle] = useState('');
+  const selecting = repo.enabled && draft.authors === 'selected';
+  useEffect(() => {
+    if (!selecting || contributors.logins || contributors.error) return;
+    api<{ logins: string[] }>(`/repos/${repo.id}/contributors`).then(
+      (r) => setContributors({ logins: r.logins }),
+      (e: Error) => setContributors({ error: e.message }),
+    );
+  }, [selecting, contributors, repo.id]);
+  const addPerson = () => {
+    const name = handle.trim().replace(/^@/, '');
+    if (name && !draft.selectedAuthors.some((a) => a.toLowerCase() === name.toLowerCase())) setDraft({ ...draft, selectedAuthors: [...draft.selectedAuthors, name] });
+    setHandle('');
   };
   const [imageTicket, setImageTicket] = useState<{ busy?: boolean; opened?: { number: number; url: string }; error?: string }>({});
   const openImageTicket = () => {
@@ -331,6 +346,8 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
         <span>{repo.fullName}</span>
         {repo.private && <span className="tag">Private</span>}
         {repo.priority !== 0 && <span className="tag">Priority {repo.priority}</span>}
+        {repo.authors === 'any' && <span className="tag">Anyone's tickets</span>}
+        {repo.authors === 'selected' && repo.selectedAuthors.length > 0 && <span className="tag">+{repo.selectedAuthors.length} {repo.selectedAuthors.length === 1 ? 'person' : 'people'}</span>}
         {repo.mergeWithoutReview && !repo.pushToDefault && <span className="tag">Merges without review</span>}
         {repo.pushToDefault && <span className="tag">Pushes to {repo.defaultBranch}</span>}
         {enabling !== null && <span className="spinner" role="status" aria-label={enabling ? 'Turning on' : 'Turning off'} />}
@@ -351,6 +368,16 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
               <select style={{ width: 'auto' }} value={draft.selection} onChange={(e) => setDraft({ ...draft, selection: e.target.value })}>
                 <option value="all">All open tickets</option>
                 <option value="nominated">Only nominated tickets</option>
+              </select>
+            </label>
+            <label className="row small">
+              <span className="muted" style={{ whiteSpace: 'nowrap' }}>
+                Whose tickets
+              </span>
+              <select style={{ width: 'auto' }} value={draft.authors} onChange={(e) => setDraft({ ...draft, authors: e.target.value as RepoAuthors })}>
+                <option value="yours">Your ticket authors</option>
+                <option value="selected">Selected people</option>
+                <option value="any">Anyone</option>
               </select>
             </label>
             <label className="row small" title="The lowest code review severity that sends a ticket back to design or implementation. Workshop sends it back at most 3 times per review round.">
@@ -392,6 +419,46 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
               </button>
             )}
           </form>
+          {selecting && (
+            <div className="row small">
+              {draft.selectedAuthors.map((a) => (
+                <span key={a} className="tag">
+                  {a}{' '}
+                  <button type="button" className="link small" onClick={() => setDraft({ ...draft, selectedAuthors: draft.selectedAuthors.filter((x) => x !== a) })}>
+                    Remove
+                  </button>
+                </span>
+              ))}
+              <input
+                list={`contributors-${repo.id}`}
+                placeholder="GitHub username"
+                style={{ width: 200 }}
+                value={handle}
+                onChange={(e) => setHandle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addPerson();
+                  }
+                }}
+              />
+              <datalist id={`contributors-${repo.id}`}>
+                {(contributors.logins ?? []).filter((l) => !draft.selectedAuthors.some((a) => a.toLowerCase() === l.toLowerCase())).map((l) => (
+                  <option key={l} value={l} />
+                ))}
+              </datalist>
+              <button type="button" onClick={addPerson} disabled={!handle.trim()}>
+                Add person
+              </button>
+              <span className="muted">Your ticket authors always count. Workshop checks new names on GitHub when you save.</span>
+              {contributors.error && <span className="error-text">{contributors.error}</span>}
+            </div>
+          )}
+          {draft.authors === 'any' && !repo.private && (
+            <p className="row small">
+              <Status tone="attention">Anyone who can open an issue on {repo.fullName} can have Workshop work on it, and agents read every comment.</Status>
+            </p>
+          )}
           {repo.mergeWithoutReview && repo.mergeWarning && (
             <p className="row small">
               <Status tone="attention">{repo.mergeWarning}</Status>
@@ -449,7 +516,7 @@ function Repos() {
       }
     >
       <div className="panel-body stack">
-        <p className="small muted">Workshop only works on repositories you turn on. Turning one on creates its workshop/ labels on GitHub. A new repository only works on tickets you nominate with the workshop/nominated label. Switch it to all open tickets when you're ready. Repositories with a higher priority go first. A lower one still gets any free agent slot the higher ones have nothing ready for. For a repository set to nominated tickets, add the workshop/nominated label to the tickets you want worked on. Set up agent image opens a ticket asking an agent to add .workshop/Dockerfile if the repository needs more tools than the standard image has. Once you merge it, Workshop builds that image and later runs use it. Merge without review merges each pull request as soon as GitHub allows it, without waiting for your approval. Make CI a required status check first.</p>
+        <p className="small muted">Workshop only works on repositories you turn on. Turning one on creates its workshop/ labels on GitHub. A new repository only works on tickets you nominate with the workshop/nominated label. Switch it to all open tickets when you're ready. Repositories with a higher priority go first. A lower one still gets any free agent slot the higher ones have nothing ready for. For a repository set to nominated tickets, add the workshop/nominated label to the tickets you want worked on. Set up agent image opens a ticket asking an agent to add .workshop/Dockerfile if the repository needs more tools than the standard image has. Once you merge it, Workshop builds that image and later runs use it. Merge without review merges each pull request as soon as GitHub allows it, without waiting for your approval. Make CI a required status check first. Whose tickets chooses who can have Workshop work on their issues: your ticket authors from Settings, people you select, or anyone.</p>
         <input type="search" placeholder="Search repositories" aria-label="Search repositories" value={query} onChange={(e) => setQuery(e.target.value)} />
         <ErrorNote error={actionError ?? error} />
       </div>
