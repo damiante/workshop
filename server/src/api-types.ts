@@ -397,12 +397,26 @@ export interface BurndownWeek {
   marginAfter: number;
 }
 
+export interface HostSchedule {
+  /** 0 = Sunday. */
+  days: number[];
+  /** 'HH:MM'. Same start and end means all day; start after end spans midnight. */
+  start: string;
+  end: string;
+  /** null means the instance's time zone. */
+  timezone: string | null;
+}
+
 export interface HostView {
   id: number;
   name: string;
   status: ConnectionStatus;
   /** False when switched off for new agents; running agents carry on. */
   available: boolean;
+  /** When new agents may start on this host; null means any time. */
+  schedule: HostSchedule | null;
+  /** Whether the schedule lets new agents start now; true with no schedule. Separate from `available`. */
+  inSchedule: boolean;
   slots: number;
   busy: number;
   /** Slots by agent size, when the host keeps separate ones for small or large agents; null when every agent shares one pool. `borrowed` counts slots in that pool held by smaller agents that borrowed them. */

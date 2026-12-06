@@ -39,6 +39,12 @@ const schemas: Record<string, Schema> = {
     raiseAlertPerHour: int,
     splitTickets: bool,
   }),
+  HostSchedule: object({
+    days: { ...array(int), description: 'Days new agents may start, 0 (Sunday) to 6.' },
+    start: { ...str, description: 'HH:MM. The same start and end means all day; a start after the end spans midnight.' },
+    end: str,
+    timezone: { ...nullable(str), description: "A time zone name like Australia/Melbourne. null means the instance's time zone." },
+  }),
   Limits: object({ fiveHour: num, weekly: num }),
   UsageWindow: object({ pct: num, resetsAt: nullable(int) }),
   Burndown: object({
@@ -264,7 +270,7 @@ const schemas: Record<string, Schema> = {
     },
     [],
   ),
-  HostView: object({ id: int, name: str, status: enumOf('ok', 'error', 'unknown'), available: bool, slots: int, busy: int, pools: nullable(array(object({ size: enumOf('small', 'standard', 'large'), slots: int, busy: int, borrowed: { ...int, description: 'Slots here held by smaller agents that borrowed them' } }))), specs: nullable(str) }),
+  HostView: object({ id: int, name: str, status: enumOf('ok', 'error', 'unknown'), available: { ...bool, description: 'False when switched off for new agents. Separate from the schedule.' }, schedule: nullable(ref('HostSchedule')), inSchedule: { ...bool, description: 'Whether the schedule lets new agents start now; true with no schedule.' }, slots: int, busy: int, pools: nullable(array(object({ size: enumOf('small', 'standard', 'large'), slots: int, busy: int, borrowed: { ...int, description: 'Slots here held by smaller agents that borrowed them' } }))), specs: nullable(str) }),
   QueueItem: object({ ticketId: int, ticket: str, title: str, next: str, blockedBy: nullable(str), push: nullable(enumOf('stage', 'lifecycle')), prioritised: bool, bypassLimits: bool, prioritisedFor: array(str), unblocks: int, after: { ...array(str), description: "Higher-priority repositories whose queued tickets go ahead of this one. It orders the queue; a ticket that fits a free slot they can't use still starts." } }),
   AlertView: object({
     id: int,
@@ -394,14 +400,25 @@ const paths: Record<string, Record<string, Op>> = {
   '/agents/{name}/accept-default': {
     post: { summary: "Marks a customised agent's instructions as checked against the current default, which clears the out-of-date flag.", params: ['name'], ok: ref('AgentClassView'), errors: [403, 404] },
   },
+  '/hosts': { get: { summary: 'Agent hosts, with their schedules and whether each is in its schedule now.', ok: array(ref('HostView')) } },
   '/hosts/{id}': {
     put: {
-      summary: 'Switches an agent host on or off for new agents. A host that is off stays connected and its running agents carry on.',
+      summary: 'Switches an agent host on (active) or off (paused) for new agents. A host that is off stays connected and its running agents carry on. This is separate from the schedule, and an off host stays off whatever its schedule says.',
       params: ['id'],
       body: object({ available: bool }),
       ok: ref('HostView'),
       errors: [400, 403, 404],
     },
+  },
+  '/hosts/{id}/schedule': {
+    put: {
+      summary: "Replaces the host's schedule. New agents start on the host only inside it; running agents carry on. Omit timezone (or send null) to use the instance's.",
+      params: ['id'],
+      body: ref('HostSchedule'),
+      ok: ref('HostView'),
+      errors: [400, 403, 404],
+    },
+    delete: { summary: "Removes the host's schedule, so it takes new agents at any time.", params: ['id'], ok: ref('HostView'), errors: [403, 404] },
   },
   '/models': { get: { summary: 'Models your connections offer, once each, with the billing some connection has for them.', ok: array(ref('ModelOption')) } },
   '/dependencies': { get: { summary: 'Every "blocked by" link Workshop knows of, open and closed, as one graph per enabled repository.', ok: array(ref('DependencyGraph')) } },

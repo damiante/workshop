@@ -1,7 +1,7 @@
 import { getAgent } from '../agents.ts';
 import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
-import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
+import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostSchedule, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
 import { config } from '../config.ts';
 import { all, one, run } from '../db.ts';
 import { sweepMedia } from '../media.ts';
@@ -16,7 +16,7 @@ import { getSettings } from '../settings.ts';
 import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedAuthor, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO } from '../workflow/prompts.ts';
-import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, withinHours, type ClockState, type HostLoad } from './gates.ts';
+import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, withinHours, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, resume, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
@@ -222,6 +222,7 @@ async function allocateOnce() {
     // The burndown's whole points: the meters move with the line.
     blocks: JSON.stringify(allowanceViews().map((a) => [a.connectionId, a.blockedUntil, a.burndown.ceiling === null ? null : Math.floor(a.burndown.ceiling)])),
     queue: JSON.stringify(queue.map((c) => [c.ticket.id, c.blockedBy])),
+    hosts: JSON.stringify(hostLoads(now, s.timezone).map((h) => [h.id, h.inSchedule])),
   };
   for (const topic of clockTopics(clock, nextClock)) publish(topic);
   clock = nextClock;
@@ -297,17 +298,17 @@ function probeStale(queue: Candidate[]) {
   for (const c of queue) if (c.blockedBy === 'Checking allowance' && c.modelConnectionId) void probeAllowance(c.modelConnectionId).catch(() => {});
 }
 
-export function hostLoads(): (HostLoad & { name: string; specs: string | null })[] {
+export function hostLoads(now = Date.now(), timeZone = getSettings().timezone): (HostLoad & { name: string; specs: string | null; schedule: HostSchedule | null })[] {
   const running = all<{ environment_id: number; size: AgentSize | null; slot: AgentSize | null; n: number }>(
     `SELECT environment_id, size, slot, COUNT(*) AS n FROM runs WHERE ${RUNNING_SQL} AND publish_retry_at IS NULL GROUP BY environment_id, size, slot`,
   );
   return listConnections('environment').map((c) => {
-    const cfg = c.config as Partial<DockerConfig> & { specs?: string; available?: boolean };
+    const cfg = c.config as Partial<DockerConfig> & { specs?: string; available?: boolean; schedule?: HostSchedule };
     const slots = slotsBySize(cfg);
     const pools: HostLoad['pools'] = { standard: { slots: slots.standard, busy: 0, borrowed: 0 } };
     if (slots.small) pools.small = { slots: slots.small, busy: 0, borrowed: 0 };
     if (slots.large) pools.large = { slots: slots.large, busy: 0, borrowed: 0 };
-    const host = { id: c.id, name: c.name, healthy: c.status === 'ok', available: cfg.available !== false, pools, specs: cfg.specs ?? null };
+    const host = { id: c.id, name: c.name, healthy: c.status === 'ok', available: cfg.available !== false, inSchedule: hostInSchedule(cfg.schedule, timeZone, new Date(now)), schedule: cfg.schedule ?? null, pools, specs: cfg.specs ?? null };
     // A run holds the pool it started in (its size's own when slot is null). A pool the host no
     // longer keeps counts as standard.
     for (const r of running) {
@@ -329,6 +330,8 @@ export function hostViews(): HostView[] {
       name: h.name,
       status: status.get(h.id)!,
       available: h.available,
+      schedule: h.schedule,
+      inSchedule: h.inSchedule,
       slots: pools.reduce((n, p) => n + p.slots, 0),
       busy: pools.reduce((n, p) => n + p.busy, 0),
       pools: pools.length > 1 ? pools : null,
@@ -651,7 +654,7 @@ const unfinishedOn = (connectionId: number) => one<{ n: number }>('SELECT COUNT(
 
 /** Every ticket Workshop could work on next, in order, each with the reason it's waiting (if any). */
 export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: { ignoreMode?: boolean } = {}): Candidate[] {
-  const hosts = hostLoads();
+  const hosts = hostLoads(now, s.timezone);
   const modeReason = opts.ignoreMode ? null : modeBlock(s, new Date(now));
   const spentToday = apiSpendSince(startOfDay(now, s.timezone));
   const repos = new Map(all<RepoRow>('SELECT * FROM repos').map((r) => [r.id, r]));
@@ -711,12 +714,14 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
   // Hosts come last: a borrower leaves a larger pool to a larger ready candidate that could use it.
   // allocate rebuilds the queue after every start, so the borrower gets whatever is left.
   const waiting = out.filter((c) => !c.blockedBy).map((c) => c.size);
+  const ready = hosts.filter((h) => h.healthy && h.available);
+  const outsideSchedule = ready.length > 0 && ready.every((h) => !h.inSchedule);
   const hostFor = new Map(AGENT_SIZES.map((size) => [size, place(hosts, size, waiting)]));
   for (const c of out) {
     const at = hostFor.get(c.size)!;
     c.hostId = at?.hostId ?? null;
     c.slot = at?.slot ?? null;
-    if (!c.blockedBy && !at) c.blockedBy = hosts.length ? 'Every agent host is busy or offline' : 'No agent hosts connected';
+    if (!c.blockedBy && !at) c.blockedBy = hosts.length ? (outsideSchedule ? 'Every agent host is outside its schedule' : 'Every agent host is busy or offline') : 'No agent hosts connected';
   }
   // Repository priority orders the queue but holds nothing back: the tick starts the first ticket that
   // fits a free slot, so a higher repo's ticket wins a slot it can use and leaves the rest to others.

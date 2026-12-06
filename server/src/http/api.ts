@@ -1,10 +1,10 @@
 import { ticketTotals } from '../ticket-totals.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { acceptDefault, agentViews, updateAgent } from '../agents.ts';
 import { allowanceOf, allowanceViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
-import type { AgentClassView, AgentName, AlertView, LogEntry, ModelOption, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
+import type { AgentClassView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
@@ -129,6 +129,17 @@ apiRouter.get('/settings', (_req, res) => {
   res.json(getSettings());
 });
 
+/** Days of the week, 0 (Sunday) to 6, without repeats. */
+function days(value: unknown): number[] {
+  check(Array.isArray(value) && value.every((d: unknown) => Number.isInteger(d) && (d as number) >= 0 && (d as number) <= 6), 'Days must be numbers from 0 (Sunday) to 6.');
+  return [...new Set<number>(value as number[])].sort();
+}
+
+function time(value: unknown): string {
+  check(typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value), 'Times must be HH:MM, e.g. 22:00.');
+  return value as string;
+}
+
 apiRouter.put('/settings', (req, res) => {
   const b = req.body ?? {};
   const patch: Partial<Settings> = {};
@@ -141,13 +152,11 @@ apiRouter.put('/settings', (req, res) => {
     patch.timezone = b.timezone;
   }
   if (b.days !== undefined) {
-    check(Array.isArray(b.days) && b.days.every((d: unknown) => Number.isInteger(d) && (d as number) >= 0 && (d as number) <= 6), 'Days must be numbers from 0 (Sunday) to 6.');
-    patch.days = [...new Set<number>(b.days)].sort();
+    patch.days = days(b.days);
   }
   for (const key of ['start', 'end'] as const) {
     if (b[key] === undefined) continue;
-    check(/^([01]\d|2[0-3]):[0-5]\d$/.test(b[key]), 'Times must be HH:MM, e.g. 22:00.');
-    patch[key] = b[key];
+    patch[key] = time(b[key]);
   }
   check(b.fiveHourMax === undefined && b.weeklyMax === undefined, 'Usage limits are set per subscription now: PUT /api/usage/limits/:connectionId.');
   if (b.apiRunCapUsd !== undefined) patch.apiRunCapUsd = num(b.apiRunCapUsd, 'API cap per run', 0, 1000);
@@ -249,14 +258,46 @@ apiRouter.get('/dependencies', (_req, res) => {
   res.json(dependencyGraphs());
 });
 
-apiRouter.put('/hosts/:id', (req, res) => {
+function hostId(req: Request): number {
   const id = int(req.params.id, 'Host id', 1, Number.MAX_SAFE_INTEGER);
-  const conn = getConnection(id);
-  check(conn?.kind === 'environment', 'Agent host not found.', 404);
+  check(getConnection(id)?.kind === 'environment', 'Agent host not found.', 404);
+  return id;
+}
+
+apiRouter.get('/hosts', (_req, res) => {
+  res.json(hostViews());
+});
+
+apiRouter.put('/hosts/:id', (req, res) => {
+  const id = hostId(req);
   const { available } = req.body ?? {};
   check(typeof available === 'boolean', 'available must be true or false.');
   // json_set leaves updated_at alone, so the cached client (and its pinned SSH host key) stays.
   run("UPDATE connections SET config = json_set(config, '$.available', json(?)) WHERE id = ?", JSON.stringify(available), id);
+  publish('connections');
+  kick();
+  res.json(hostViews().find((h) => h.id === id));
+});
+
+apiRouter.put('/hosts/:id/schedule', (req, res) => {
+  const id = hostId(req);
+  const b = req.body ?? {};
+  const chosen = days(b.days);
+  check(chosen.length > 0, 'Choose at least one day. To stop new agents on this host, switch it off instead.');
+  const schedule: HostSchedule = { days: chosen, start: time(b.start), end: time(b.end), timezone: null };
+  if (b.timezone !== undefined && b.timezone !== null) {
+    check(validTimeZone(b.timezone), `"${b.timezone}" isn't a time zone. Use a name like Australia/Melbourne.`);
+    schedule.timezone = b.timezone;
+  }
+  run("UPDATE connections SET config = json_set(config, '$.schedule', json(?)) WHERE id = ?", JSON.stringify(schedule), id);
+  publish('connections');
+  kick();
+  res.json(hostViews().find((h) => h.id === id));
+});
+
+apiRouter.delete('/hosts/:id/schedule', (req, res) => {
+  const id = hostId(req);
+  run("UPDATE connections SET config = json_remove(config, '$.schedule') WHERE id = ?", id);
   publish('connections');
   kick();
   res.json(hostViews().find((h) => h.id === id));

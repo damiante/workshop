@@ -924,6 +924,64 @@ describe('agent host availability', () => {
   });
 });
 
+describe('agent host schedules', () => {
+  it('sets, reads and removes a schedule and keeps the host switch', async () => {
+    const { run, one } = await import('../src/db.ts');
+    run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Night box', '{\"slots\":1}', '', 'ok', 0, 0)");
+    const id = one<{ id: number }>("SELECT id FROM connections WHERE name = 'Night box'")!.id;
+    const url = `/api/hosts/${id}/schedule`;
+    const put = (body: object) => request(app).put(url).set('cookie', cookie).send(body);
+    const mine = async (path = '/api/hosts') => {
+      const body = (await request(app).get(path).set('cookie', cookie)).body;
+      return (Array.isArray(body) ? body : body.hosts).find((h: { id: number }) => h.id === id);
+    };
+
+    await request(app).put(`/api/hosts/${id}`).set('cookie', cookie).send({ available: false });
+    expect(await mine()).toMatchObject({ schedule: null, inSchedule: true });
+
+    const all = await put({ days: [3, 1, 3], start: '00:00', end: '00:00' });
+    expect(all.status).toBe(200);
+    expect(all.body).toMatchObject({ id, available: false, schedule: { days: [1, 3], start: '00:00', end: '00:00', timezone: null } });
+    expect(await mine('/api/overview')).toMatchObject({ schedule: { days: [1, 3] }, available: false });
+
+    const none = await put({ days: [0, 1, 2, 3, 4, 5, 6], start: '09:00', end: '09:01', timezone: 'UTC', extra: 1 });
+    expect(none.body.schedule).toEqual({ days: [0, 1, 2, 3, 4, 5, 6], start: '09:00', end: '09:01', timezone: 'UTC' });
+    expect(typeof none.body.inSchedule).toBe('boolean');
+
+    const removed = await request(app).delete(url).set('cookie', cookie);
+    expect(removed.status).toBe(200);
+    expect(removed.body).toMatchObject({ schedule: null, inSchedule: true, available: false });
+    expect((await request(app).delete(url).set('cookie', cookie)).status).toBe(200);
+  });
+
+  it('refuses a bad schedule with a readable message', async () => {
+    const { run, one } = await import('../src/db.ts');
+    run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Box 2', '{}', '', 'ok', 0, 0)");
+    const id = one<{ id: number }>("SELECT id FROM connections WHERE name = 'Box 2'")!.id;
+    const ok = { days: [1], start: '09:00', end: '17:00' };
+    const put = (body: object) => request(app).put(`/api/hosts/${id}/schedule`).set('cookie', cookie).send(body);
+    const cases: [object, string][] = [
+      [{ ...ok, days: [] }, 'Choose at least one day. To stop new agents on this host, switch it off instead.'],
+      [{ ...ok, days: [7] }, 'Days must be numbers from 0 (Sunday) to 6.'],
+      [{ ...ok, days: undefined }, 'Days must be numbers from 0 (Sunday) to 6.'],
+      [{ ...ok, start: '9:00' }, 'Times must be HH:MM, e.g. 22:00.'],
+      [{ ...ok, end: undefined }, 'Times must be HH:MM, e.g. 22:00.'],
+      [{ ...ok, timezone: 'Mars/Base' }, '"Mars/Base" isn\'t a time zone. Use a name like Australia/Melbourne.'],
+    ];
+    for (const [body, error] of cases) {
+      const res = await put(body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+    }
+    expect((await request(app).put('/api/hosts/9999/schedule').set('cookie', cookie).send(ok)).status).toBe(404);
+    expect((await request(app).put('/api/hosts/1/schedule').set('cookie', cookie).send(ok)).status).toBe(404);
+    expect((await request(app).delete('/api/hosts/9999/schedule').set('cookie', cookie)).status).toBe(404);
+    expect((await request(app).put(`/api/hosts/${id}/schedule`).send(ok)).status).toBeGreaterThanOrEqual(401);
+    const spec = (await request(app).get('/api/openapi.json').set('cookie', cookie)).body;
+    if (spec.paths) expect(Object.keys(spec.paths)).toContain('/hosts/{id}/schedule');
+  });
+});
+
 describe('AI model order', () => {
   it('puts Claude connections in your order and refuses an incomplete list', async () => {
     const { run, all } = await import('../src/db.ts');
