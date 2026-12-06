@@ -8,7 +8,7 @@ The config that feeds it:
 |---|---|---|
 | Tickets to work on (`repos.selection`) | Repository settings | `all`, or only tickets labelled `workshop/nominated` |
 | Repository priority (`repos.priority`) | Repository settings | Higher goes first, across repositories. Default 0 |
-| Allowed authors | Settings | Tickets from anyone else are never queued |
+| Allowed authors | Settings and the repository | Tickets from anyone else are never queued |
 | Operation mode and hours | Settings | `paused` or outside hours holds every ticket that isn't pushed |
 | Ticket order (`ticketOrder`) | Settings | The last tie-breaker: least or most recently updated, oldest or newest |
 | Push (`tickets.push`) | Ticket card | Goes first, and lifts the mode gate |

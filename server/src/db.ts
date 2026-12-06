@@ -334,6 +334,10 @@ export const MIGRATIONS = [
   // Per-ticket run lookups (Needs you, the ticket list, ticket totals) scanned every run without it.
   `CREATE INDEX runs_ticket ON runs (ticket_id, started_at);`,
   `
+  ALTER TABLE repos ADD COLUMN authors TEXT NOT NULL DEFAULT 'yours'; -- yours, selected or any: whose tickets this repository works on
+  ALTER TABLE repos ADD COLUMN selected_authors TEXT NOT NULL DEFAULT '[]'; -- JSON logins allowed with 'selected', besides your ticket authors
+  `,
+  `
   -- Tasks (#102): virtual tickets outside the label workflow, with agents you start on them by hand.
   -- A run belongs to a ticket or a task. SQLite can't drop NOT NULL in place, so runs is rebuilt;
   -- It comes after main's migrations, so it carries their columns and the run_stats rows that point at runs.

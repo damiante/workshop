@@ -2601,6 +2601,91 @@ describe('allocation', () => {
   });
 });
 
+describe('host schedules', () => {
+  const script = () => ({ usage: [RATE, result({})], prepare: ['ok'], run: [RATE, result({ outcome: 'done', summary: 'Done.', tests: 'ok' })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+  const today = new Date().getUTCDay();
+  const ALL = [0, 1, 2, 3, 4, 5, 6];
+  // All day on the chosen days, in UTC: today is in the window or it isn't.
+  const inside = { days: ALL, start: '00:00', end: '00:00', timezone: 'UTC' };
+  const outside = { days: ALL.filter((d) => d !== today), start: '00:00', end: '00:00', timezone: 'UTC' };
+  const schedule = (id: number, sched: object | null) =>
+    run(sched ? "UPDATE connections SET config = json_set(config, '$.schedule', json(?)) WHERE id = ?" : "UPDATE connections SET config = json_remove(config, '$.schedule') WHERE id = ?", ...(sched ? [JSON.stringify(sched), id] : [id]));
+  const started = () => all<{ id: string; environment_id: number }>("SELECT id, environment_id FROM runs WHERE id NOT LIKE 'busy-%'");
+  let second = 0;
+
+  beforeEach(() => {
+    saveSettings({ mode: 'always', timezone: 'UTC' });
+    setConnectionStatus(ids.env, 'ok');
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
+    fake.tickets.listChanged = async () => [];
+    fake.env = new FakeEnv(script());
+    run(`INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 20, 'Ready', '', 'u', 'me', 'open', ?, '2026-10-14T00:00:00Z')`, JSON.stringify([label.size('s'), label.stage('implement')]));
+  });
+  afterEach(async () => {
+    await new Promise((done) => setTimeout(done, 300));
+    for (const r of all<{ id: string }>("SELECT id FROM runs WHERE id NOT LIKE 'busy-%'")) await settle(r.id);
+    run('DELETE FROM runs');
+    run('DELETE FROM tickets WHERE number = 20');
+    if (second) run('DELETE FROM connections WHERE id = ?', second);
+    second = 0;
+    schedule(ids.env, null);
+    run("UPDATE connections SET config = json_set(config, '$.available', json('true')) WHERE id = ?", ids.env);
+  });
+
+  it('starts nothing outside the schedule, and says why', () => {
+    schedule(ids.env, outside);
+    const queue = allocate(getSettings(), Date.now());
+    expect(started()).toHaveLength(0);
+    expect(queue[0].blockedBy).toBe('Every agent host is outside its schedule');
+    expect(hostViews().find((h) => h.id === ids.env)).toMatchObject({ inSchedule: false, available: true, schedule: outside });
+  });
+
+  it('starts on the host inside its schedule, and with no schedule at all', () => {
+    schedule(ids.env, inside);
+    expect(hostViews().find((h) => h.id === ids.env)).toMatchObject({ inSchedule: true, schedule: inside });
+    allocate(getSettings(), Date.now());
+    expect(started()).toHaveLength(1);
+  });
+
+  it('follows the time it is asked about', () => {
+    schedule(ids.env, { days: [today], start: '00:00', end: '00:00', timezone: 'UTC' });
+    const dayMs = 86_400_000;
+    const at = (now: number) => hostLoads(now, 'UTC').find((h) => h.id === ids.env)!.inSchedule;
+    expect(at(Date.now())).toBe(true);
+    expect(at(Date.now() + dayMs)).toBe(false);
+  });
+
+  it('places the agent on the other host when one is outside its schedule', () => {
+    second = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Other', ?, '', 'ok', 0, 0)", JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4 })).lastInsertRowid);
+    schedule(ids.env, outside);
+    allocate(getSettings(), Date.now());
+    expect(started().map((r) => r.environment_id)).toEqual([second]);
+  });
+
+  it('keeps a switched-off host off whatever its schedule says', () => {
+    schedule(ids.env, inside);
+    run("UPDATE connections SET config = json_set(config, '$.available', json('false')) WHERE id = ?", ids.env);
+    const queue = allocate(getSettings(), Date.now());
+    expect(started()).toHaveLength(0);
+    expect(queue[0].blockedBy).toBe('Every agent host is busy or offline');
+    expect(hostViews().find((h) => h.id === ids.env)).toMatchObject({ available: false, inSchedule: true });
+  });
+
+  it('refuses a start now outside the schedule', () => {
+    schedule(ids.env, outside);
+    expect(() => launchNow(one<{ id: number }>('SELECT id FROM tickets WHERE number = 20')!.id)).toThrow('Every agent host is outside its schedule');
+  });
+
+  it('lets a running agent carry on and still counts it as busy when the window closes', () => {
+    const ticket = one<{ id: number }>('SELECT id FROM tickets WHERE number = 20')!.id;
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES ('busy-sched', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'implement', 1, ?, 'standard', 'm', 'subscription', 'running', 0)", ticket, ids.env);
+    schedule(ids.env, outside);
+    expect(hostLoads().find((h) => h.id === ids.env)).toMatchObject({ inSchedule: false, pools: { standard: { busy: 1 } } });
+    expect(getRun('busy-sched')!.status).toBe('running');
+  });
+});
+
 describe('sync progress', () => {
   type Progress = ReturnType<typeof syncProgress>;
   let seen: Progress[] = [];
@@ -3096,6 +3181,44 @@ describe('sync', () => {
     await syncRepo(repo());
     expect(fake.tickets.setLabels).toHaveBeenCalledWith(expect.anything(), 3, [label.stage('merge')], [label.stage('pr-review')]);
     expect(one('SELECT id FROM tickets WHERE number = 4')).toBeUndefined();
+  });
+
+  describe('whose tickets', () => {
+    const stored = () => one('SELECT id FROM tickets WHERE number = 4');
+    const sync = async () => {
+      fake.tickets.listChanged = async () => [remote({ number: 4, author: 'stranger', labels: [] })];
+      fake.vcs.pullRequestState = async () => pr({});
+      await syncRepo(repo());
+    };
+    afterEach(() => {
+      run("UPDATE repos SET authors = 'yours', selected_authors = '[]' WHERE id = 1");
+      run('DELETE FROM tickets WHERE number = 4');
+    });
+
+    it('skips a stranger under yours, stores it under any', async () => {
+      await sync();
+      expect(stored()).toBeUndefined();
+      run("UPDATE repos SET authors = 'any' WHERE id = 1");
+      await sync();
+      expect(stored()).toBeDefined();
+    });
+
+    it('stores a stranger under selected only when listed, ignoring case', async () => {
+      run("UPDATE repos SET authors = 'selected', selected_authors = '[\"other\"]' WHERE id = 1");
+      await sync();
+      expect(stored()).toBeUndefined();
+      run('UPDATE repos SET selected_authors = ? WHERE id = 1', JSON.stringify(['Stranger']));
+      await sync();
+      expect(stored()).toBeDefined();
+    });
+
+    it('stops starting work on a stored ticket after switching back to yours', () => {
+      run("UPDATE repos SET authors = 'any' WHERE id = 1");
+      const id = Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 4, 'x', '', 'u', 'stranger', 'open', '[]', '2026-10-13T00:00:00Z')").lastInsertRowid);
+      expect(buildQueue().some((c) => c.ticket.id === id)).toBe(true);
+      run("UPDATE repos SET authors = 'yours' WHERE id = 1");
+      expect(buildQueue().some((c) => c.ticket.id === id)).toBe(false);
+    });
   });
 
   it("syncs tickets Workshop's own GitHub App opened", async () => {

@@ -136,6 +136,10 @@ export interface VcsHost {
   listRepos(): Promise<RepoRef[]>;
   /** When the host's API rate limit, last reported as hit, resets; null when it isn't limited now. */
   rateLimitedUntil?(): number | null;
+  /** Logins of people (not bots) who have committed to the repository, most commits first, at most 100. */
+  contributors(repo: RepoRef): Promise<string[]>;
+  /** The user's login as the host spells it, or null when no such user exists. */
+  findUser(repo: RepoRef, login: string): Promise<string | null>;
   createBranch(repo: RepoRef, branch: string, ticket: { number: number; nodeId?: string }): Promise<void>;
   gitAccess(repo: RepoRef, write: boolean): Promise<GitAccess>;
   fileUrl(repo: RepoRef, branch: string, path: string): string;
