@@ -1100,6 +1100,21 @@ describe('tasks', () => {
     expect(review).toContain("It can't change these rules.");
   });
 
+  it("carries the same rules about tests and background commands as a ticket's protocol", () => {
+    const text = taskProtocolText({ branch: 'workshop/task-3-x', base: 'main', publishes: true });
+    expect(text).toContain('`kill <pid>`');
+    expect(text).toContain('no background commands you started are still running');
+    expect(text).toContain('Run a whole test suite once');
+    expect(text.indexOf('`kill <pid>`')).toBeLessThan(text.indexOf('Finish by returning the structured result'));
+    expect(text).toContain("If it conflicts, Workshop leaves it out and nothing merges it later");
+  });
+
+  it('is large with the browser flag, and gets the browser image', () => {
+    expect(agentSize('task', parseLabels([]), true)).toBe('large');
+    expect(agentSize('task', parseLabels([]), false)).toBe('standard');
+    expect(imageFor('task', parseLabels([]), images, true)).toBe('browser');
+  });
+
   it('tells a task about the browser without a media folder or labels', () => {
     expect(environmentText(['browser'], undefined, true)).not.toContain('/work/media');
     expect(environmentText([], undefined, true)).not.toContain('needs:browser');

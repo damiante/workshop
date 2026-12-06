@@ -938,7 +938,7 @@ describe('tasks', () => {
     [{ repoId: 1, body: 7 }, 'Describe the task for the agent.'],
     [{ repoId: 1, body: 'Do it', title: 'x'.repeat(201) }, 'Keep the title under 200 characters.'],
     [{ repoId: 1, body: 'Do it', title: 3 }, 'title must be text.'],
-    [{ repoId: 1, body: 'Do it', browser: 'yes' }, 'browser must be true or false.'],
+    [{ repoId: 1, body: 'Do it', browser: 'yes' }, 'Say whether the agent gets a browser: browser must be true or false.'],
     [{ repoId: 1, body: 'Do it', agent: 'nobody' }, 'Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.'],
     [{ repoId: 1, body: 'Do it', agent: 'classifier' }, 'Choose one of these agents'],
   ])('refuses to create %j', async (body, message) => {
@@ -961,7 +961,7 @@ describe('tasks', () => {
     [{ agent: 'merge' }, 'Choose one of these agents'],
     [{ agent: 'task', prompt: 5 }, 'prompt must be text.'],
     [{ agent: 'task', prompt: 'x'.repeat(20_001) }, 'Keep the instructions under 20,000 characters.'],
-    [{ agent: 'task', browser: 1 }, 'browser must be true or false.'],
+    [{ agent: 'task', browser: 1 }, 'Say whether the agent gets a browser: browser must be true or false.'],
   ])('refuses to start a run with %j', async (body, message) => {
     const res = await follow(task, body);
     expect(res.status).toBe(400);
@@ -977,7 +977,8 @@ describe('tasks', () => {
   });
 
   it('closes and reopens a task, but not while an agent works on it', async () => {
-    expect((await close(closedTask, { closed: 'yes' })).status).toBe(400);
+    const bad = await close(closedTask, { closed: 'yes' });
+    expect([bad.status, bad.body.error]).toEqual([400, 'Say whether the task is closed: closed must be true or false.']);
     expect((await close(99_999, { closed: true })).status).toBe(404);
     const busy = await close(task, { closed: true });
     expect([busy.status, busy.body.error]).toEqual([409, 'Stop the running agent before closing this task.']);

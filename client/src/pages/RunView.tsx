@@ -321,8 +321,15 @@ export function RunView() {
         </Panel>
       )}
       <ErrorNote error={actionError} />
-      {run.error && <p className="notice error">{run.error}</p>}
-      {run.summary && <Markdown className="notice ok" text={run.summary} />}
+      {/* A task agent that reports "failed" has its summary stored as the error too: show it once, in red. */}
+      {run.error && run.error === run.summary ? (
+        <Markdown className="notice error" text={run.summary} />
+      ) : (
+        <>
+          {run.error && <p className="notice error">{run.error}</p>}
+          {run.summary && <Markdown className="notice ok" text={run.summary} />}
+        </>
+      )}
       {showProgress && <RunProgress run={run} t={transcript.current} now={now} />}
       {todos.length > 0 && (
         <Panel title="The agent's to-do list">

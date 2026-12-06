@@ -283,7 +283,7 @@ function taskAgent(value: unknown, fallback: AgentName | null): AgentName {
 }
 
 const browserFlag = (value: unknown) => {
-  check(value === undefined || typeof value === 'boolean', 'browser must be true or false.');
+  check(value === undefined || typeof value === 'boolean', 'Say whether the agent gets a browser: browser must be true or false.');
   return value === true;
 };
 
@@ -327,7 +327,7 @@ apiRouter.post('/tasks/:id/runs', async (req, res) => {
 
 apiRouter.put('/tasks/:id/closed', (req, res) => {
   const task = taskOf(req.params.id);
-  check(typeof req.body?.closed === 'boolean', 'closed must be true or false.');
+  check(typeof req.body?.closed === 'boolean', 'Say whether the task is closed: closed must be true or false.');
   setTaskClosed(task.id, req.body.closed);
   res.json(taskView(task.id));
 });

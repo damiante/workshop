@@ -18,6 +18,7 @@ function Findings({ findings }: { findings: Finding[] }) {
             {SEVERITY[f.severity]}: {f.title}
           </strong>
           <div>{f.detail}</div>
+          {f.consequence && <div className="small">What goes wrong: {f.consequence}</div>}
           <div className="small">Fix: {f.fix}</div>
           {f.file && (
             <div className="small muted mono">
@@ -116,7 +117,7 @@ function StartAgent({ task, agents }: { task: TaskView; agents: AgentName[] }) {
 
 export function Task() {
   const { id } = useParams();
-  const { data, error } = useApi<TaskView>(`/tasks/${id}`, ['tasks', 'runs']);
+  const { data, error } = useApi<TaskView>(`/tasks/${id}`, ['tasks', 'runs', 'activity']);
   const now = useNow();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);

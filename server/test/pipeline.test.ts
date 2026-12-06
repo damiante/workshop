@@ -5523,6 +5523,182 @@ describe('tasks', () => {
     });
   });
 
+  describe("on main's allocation", () => {
+    const configure = (cfg: object) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, ...cfg }), ids.env);
+    /** A run holding the host's standard slot, so a standard run has to borrow the large one. */
+    const occupyStandard = () => {
+      const other = createTask({ repoId: 1, title: 'Occupant', body: 'Busy.' });
+      run("INSERT INTO runs (id, task_id, repo_id, agent, attempt, environment_id, size, slot, model, billing, status, started_at) VALUES ('busy-standard', ?, 1, 'task', 1, ?, 'standard', 'standard', 'm', 'subscription', 'running', 0)", other.id, ids.env);
+    };
+    const original = () => getTicket(1)!.labels;
+    afterEach(() => {
+      configure({});
+      run("DELETE FROM runs WHERE id = 'busy-standard'");
+      run('DELETE FROM tasks');
+      onRunSettled(() => {});
+    });
+
+    it('stops the run container after the result when it stays up, and frees the slot, as for a ticket run', async () => {
+      const PUSHED = line({ before: '', after: 'def5678', ahead: 1 });
+      const env = new FakeEnv({ prepare: ['ok'], publish: [PUSHED] });
+      const stream = { emit: null as ((text: string) => void) | null, end: () => {}, killed: false };
+      env.follow = async (id: string, _skip: number, onLine: (l: { stream: 'stdout'; text: string }) => void) => {
+        if (!id.startsWith('run')) return onLine({ stream: 'stdout', text: id.startsWith('publish') ? PUSHED : 'ok' });
+        await new Promise<void>((resolve) => {
+          stream.emit = (text) => onLine({ stream: 'stdout', text });
+          stream.end = resolve;
+        });
+      };
+      env.kill = async () => {
+        stream.killed = true;
+        stream.end();
+      };
+      env.wait = async (id: string) => ({ running: false, exitCode: id.startsWith('run') && stream.killed ? 137 : 0, oomKilled: false });
+      fake.env = env;
+      let settledRuns = 0;
+      onRunSettled(() => settledRuns++);
+      const taskId = await create();
+      const [id] = runsOf(taskId);
+      await vi.waitFor(() => expect(stream.emit).not.toBeNull());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        stream.emit!(done());
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS - 1000);
+        expect(stream.killed).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stream.killed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await settle(id)).toMatchObject({ status: 'succeeded', summary: 'Fixed the host count.' });
+      await vi.waitFor(() => expect(isDriving(id)).toBe(false));
+      expect(settledRuns).toBeGreaterThan(0);
+      expect(fake.env.spec('publish')).toBeDefined();
+      expect(all("SELECT id FROM alerts WHERE kind = 'container-killed'")).toHaveLength(0);
+    });
+
+    it("tells a task agent main's rules about tests and background commands", async () => {
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      await settle(runsOf(await create())[0]);
+      const system = fake.env.spec('run')!.files!['.workshop/system.md'] as string;
+      expect(system).toContain('`kill <pid>`');
+      expect(system).toContain('no background commands you started are still running');
+    });
+
+    it('borrows the large slot for a standard run when no ready ticket could use it', async () => {
+      configure({ largeSlots: 1, largeCpus: 4, largeMemoryGb: 8 });
+      occupyStandard();
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      const taskId = await create();
+      expect(getRun(runsOf(taskId)[0])).toMatchObject({ size: 'standard', slot: 'large', environment_id: ids.env });
+    });
+
+    it('leaves the large slot to a ready large ticket, as Start now on a standard ticket does', async () => {
+      configure({ largeSlots: 1, largeCpus: 4, largeMemoryGb: 8 });
+      occupyStandard();
+      const labels = original();
+      saveSettings({ mode: 'always' });
+      run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('xl'), label.stage('implement')]));
+      try {
+        await expect(create()).rejects.toThrow("Can't start the agent yet: Every agent host is busy or offline.");
+        expect(all('SELECT id FROM runs WHERE task_id IS NOT NULL AND id != ?', 'busy-standard')).toHaveLength(0);
+        // The operation mode off: the scheduler won't start that ticket, so it holds nothing back.
+        saveSettings({ mode: 'paused' });
+        fake.env = new FakeEnv(pushed({ ahead: 0 }));
+        const taskId = await create();
+        expect(getRun(runsOf(taskId)[0])).toMatchObject({ size: 'standard', slot: 'large' });
+      } finally {
+        run('UPDATE tickets SET labels = ? WHERE id = 1', labels);
+      }
+    });
+
+    it('gives a browser task a large slot and the browser image', async () => {
+      configure({ largeSlots: 1, largeCpus: 4, largeMemoryGb: 8 });
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      const taskId = await create({ browser: true });
+      const r = await settle(runsOf(taskId)[0]);
+      expect(r).toMatchObject({ size: 'large', slot: 'large', image: config.agentBrowserImage });
+    });
+
+    it("is refused while the repository's GitHub rate limit is used up, and creates nothing", async () => {
+      fake.vcs.rateLimitedUntil = () => Date.now() + 40 * 60_000;
+      try {
+        await expect(create()).rejects.toThrow(/Can't start the agent yet: GitHub's rate limit is used up until /);
+        expect(all('SELECT id FROM tasks')).toHaveLength(0);
+        expect(all('SELECT id FROM runs')).toHaveLength(0);
+      } finally {
+        delete fake.vcs.rateLimitedUntil;
+      }
+    });
+
+    it('goes to the next subscription when the first is over its limits', async () => {
+      const second = createConnection('model', 'anthropic', 'Claude 2', {}, { oauthToken: 'sk-ant-oat01-two' });
+      try {
+        recordProbe(ids.model, { pct: 99, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+        recordProbe(second, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+        fake.env = new FakeEnv(pushed({ ahead: 0 }));
+        const taskId = await create();
+        expect(getRun(runsOf(taskId)[0])!.model_connection_id).toBe(second);
+      } finally {
+        run('DELETE FROM connections WHERE id = ?', second);
+        run('DELETE FROM allowance_samples');
+        fresh();
+      }
+    });
+
+    it('fails a run that hits its turn limit without touching a ticket or splitting anything', async () => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [line({ type: 'result', subtype: 'error_max_turns', is_error: true, errors: [] })] });
+      const taskId = await create();
+      const r = await settle(runsOf(taskId)[0]);
+      expect(r).toMatchObject({ status: 'failed', ticket_id: null });
+      expect(r.error).toMatch(/turn limit/);
+      expect(getTicket(1)!.failures).toBe(0);
+      expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+      expect(all("SELECT id FROM alerts WHERE kind = 'ticket-failed'")).toHaveLength(0);
+    });
+
+    it('records what a run that moved the branch changed', async () => {
+      fake.vcs.diffStats = vi.fn(async () => ({ files: 2, additions: 30, deletions: 4 }));
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [RATE, result({ outcome: 'done', summary: 'Done.' })], publish: [line({ before: 'abc1234', after: 'def5678', ahead: 1 })] });
+      const taskId = await create();
+      const id = runsOf(taskId)[0];
+      await settle(id);
+      expect(fake.vcs.diffStats).toHaveBeenCalledWith(expect.anything(), 'main', 'def5678');
+      expect(runView(id)).toMatchObject({ diff: { files: 2, additions: 30, deletions: 4 } });
+      // No commits, no count.
+      fake.vcs.diffStats = vi.fn(async () => ({ files: 1, additions: 1, deletions: 1 }));
+      fake.env = new FakeEnv(pushed({ before: 'abc1234', after: 'abc1235', ahead: 0 }));
+      const empty = runsOf(await create())[0];
+      await settle(empty);
+      expect(fake.vcs.diffStats).not.toHaveBeenCalled();
+      expect(runView(empty)!.diff).toBeNull();
+    });
+
+    it("defers publishing at GitHub's rate limit until it resets, from the run's repository", async () => {
+      const resets = Date.now() + 40 * 60_000;
+      let limited = false;
+      fake.vcs.rateLimitedUntil = () => (limited ? resets : null);
+      const env = new FakeEnv(pushed({ ahead: 0 }));
+      const start = env.start;
+      env.start = async (spec: StepSpec) => {
+        if (spec.cmd[0] === 'publish') {
+          limited = true;
+          throw Object.assign(new Error('API rate limit exceeded'), { status: 403, response: { headers: { 'x-ratelimit-remaining': '0' } } });
+        }
+        return start(spec);
+      };
+      fake.env = env;
+      try {
+        const id = runsOf(await create())[0];
+        await vi.waitFor(() => expect(getRun(id)).toMatchObject({ status: 'publishing', publish_retry_at: resets + 30_000 }), { timeout: 3000 });
+        expect(getRun(id)!.error).toContain("after GitHub's rate limit resets at");
+      } finally {
+        delete fake.vcs.rateLimitedUntil;
+        run("UPDATE runs SET status = 'cancelled' WHERE task_id IS NOT NULL AND status = 'publishing'");
+      }
+    });
+  });
+
   it('resumes after a usage limit while Workshop is paused', async () => {
     saveSettings({ mode: 'paused' });
     const task = createTask({ repoId: 1, title: TITLE, body: BODY });
