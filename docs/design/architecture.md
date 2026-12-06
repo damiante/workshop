@@ -112,7 +112,7 @@ Lax rather than Strict is needed so the session survives GitHub redirecting back
 
 ### Only your tickets
 
-Anyone can open issues on a public repository. Workshop only acts on issues opened by the ticket authors you list (default: the GitHub App's owner). It leaves comments from anyone else out of what agents read.
+Anyone can open issues on a public repository. Workshop only acts on issues opened by the ticket authors you list (default: the GitHub App's owner). A repository can add selected people or allow anyone, and the same rule then applies to comments. It leaves comments from anyone else out of what agents read.
 
 ## Data
 

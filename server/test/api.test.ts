@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, onTestFinished, describe, expect, it, vi } from 'vitest';
 import { checkPromptDefaults, seedAgents } from '../src/agents.ts';
 import { createApp } from '../src/app.ts';
 import { initCrypto, totp } from '../src/crypto.ts';
@@ -12,7 +12,7 @@ import { mediaDir } from '../src/media.ts';
 import { createConnection } from '../src/providers/index.ts';
 import { publish } from '../src/events.ts';
 import { appendLog, readLog } from '../src/runs.ts';
-import { saveSettings } from '../src/settings.ts';
+import { getSettings, saveSettings } from '../src/settings.ts';
 import { getTicket, setLinks } from '../src/tickets.ts';
 import { apiRouter } from '../src/http/api.ts';
 import { OPENAPI } from '../src/http/openapi.ts';
@@ -20,7 +20,7 @@ import { sweepExpiredTokens } from '../src/http/tokens.ts';
 
 // The ticket source is faked, so label edits can be recorded or made to fail, and the code host's branch rules.
 const fakeTickets = vi.hoisted(() => ({ setLabels: null as any, createTicket: null as any }));
-const fakeVcs = vi.hoisted(() => ({ mergeRules: null as any }));
+const fakeVcs = vi.hoisted(() => ({ mergeRules: null as any, contributors: null as any, findUser: null as any }));
 vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   ticketsOf: () => fakeTickets,
@@ -1586,4 +1586,78 @@ describe('pausing and resuming a run', () => {
     run("UPDATE runs SET status = 'cancelled' WHERE id = 'p-running'");
   });
 
+});
+
+describe('whose tickets', () => {
+  let id = 0;
+  beforeAll(() => {
+    const conn = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('vcs', 'github', 'GH authors', '{}', '', 'ok', 0, 0)").lastInsertRowid);
+    id = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled) VALUES (?, 'me/open', 'main', 'u', 0)", conn).lastInsertRowid);
+  });
+  beforeEach(() => {
+    fakeVcs.findUser = vi.fn(async (_repo: unknown, login: string) => (login === 'ghost' ? null : login.toLowerCase() === 'octocat' ? 'Octocat' : login));
+  });
+  const put = (body: object) => request(app).put(`/api/repos/${id}`).set('cookie', cookie).send(body);
+  const row = () => one<{ authors: string; selected_authors: string; synced_at: string | null; priority: number }>('SELECT * FROM repos WHERE id = ?', id)!;
+
+  it('refuses a mode or handle that makes no sense', async () => {
+    expect((await put({ authors: 'everyone' })).status).toBe(400);
+    expect((await put({ selectedAuthors: ['bad name!'] })).status).toBe(400);
+    expect((await put({ selectedAuthors: 'octocat' })).status).toBe(400);
+    expect(row().authors).toBe('yours');
+  });
+
+  it('writes nothing when a handle is unknown', async () => {
+    const res = await put({ authors: 'selected', selectedAuthors: ['ghost'], priority: 5 });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('GitHub has no user called "ghost".');
+    expect(row()).toMatchObject({ authors: 'yours', selected_authors: '[]', priority: 0 });
+  });
+
+  it("reports a failed lookup as a bad gateway", async () => {
+    fakeVcs.findUser = vi.fn(async () => {
+      throw new Error('rate limited');
+    });
+    const res = await put({ selectedAuthors: ['octocat'] });
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe('Workshop couldn\'t check "octocat" on GitHub: rate limited');
+  });
+
+  it("stores handles with GitHub's spelling, skips lookups for saved ones and resets the sync", async () => {
+    run('UPDATE repos SET synced_at = ? WHERE id = ?', '2026-10-13T00:00:00Z', id);
+    const res = await put({ authors: 'selected', selectedAuthors: ['@octocat', 'OCTOCAT'] });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ authors: 'selected', selectedAuthors: ['Octocat'] });
+    expect(row().synced_at).toBeNull();
+    expect(fakeVcs.findUser).toHaveBeenCalledTimes(1);
+
+    run('UPDATE repos SET synced_at = ? WHERE id = ?', '2026-10-13T00:00:00Z', id);
+    await put({ selectedAuthors: ['octocat', 'hubot'] });
+    expect(fakeVcs.findUser).toHaveBeenCalledTimes(2);
+    expect(fakeVcs.findUser).toHaveBeenLastCalledWith(expect.anything(), 'hubot');
+    expect(JSON.parse(row().selected_authors)).toEqual(['Octocat', 'hubot']);
+
+    run('UPDATE repos SET synced_at = ? WHERE id = ?', '2026-10-13T00:00:00Z', id);
+    await put({ authors: 'selected' });
+    expect(row().synced_at).not.toBeNull();
+  });
+
+  it('lists contributors without your ticket authors', async () => {
+    const before = getSettings().authors;
+    saveSettings({ authors: ['Me'] });
+    onTestFinished(() => void saveSettings({ authors: before }));
+    fakeVcs.contributors = vi.fn(async () => ['me', 'alice']);
+    const res = await request(app).get(`/api/repos/${id}/contributors`).set('cookie', cookie);
+    expect(res.body).toEqual({ logins: ['alice'] });
+  });
+
+  it('answers 502 when contributors cannot be listed, and 404 for an unknown repository', async () => {
+    fakeVcs.contributors = vi.fn(async () => {
+      throw new Error('boom');
+    });
+    const res = await request(app).get(`/api/repos/${id}/contributors`).set('cookie', cookie);
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe("Workshop couldn't list the contributors: boom");
+    expect((await request(app).get('/api/repos/99999/contributors').set('cookie', cookie)).status).toBe(404);
+  });
 });

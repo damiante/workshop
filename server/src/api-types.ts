@@ -102,7 +102,12 @@ export interface RepoView {
   pushToDefault: boolean;
   /** The lowest code review severity that sends a ticket back to design or implementation. */
   reworkOn: ReworkOn;
+  /** Whose tickets this repository works on. Your ticket authors (Settings) and Workshop's App always count. */
+  authors: RepoAuthors;
+  selectedAuthors: string[];
 }
+
+export type RepoAuthors = 'yours' | 'selected' | 'any';
 
 /** The lowest code review severity that sends a ticket back for rework. */
 export type ReworkOn = 'severe' | 'moderate' | 'minor';

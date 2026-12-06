@@ -3095,6 +3095,44 @@ describe('sync', () => {
     expect(one('SELECT id FROM tickets WHERE number = 4')).toBeUndefined();
   });
 
+  describe('whose tickets', () => {
+    const stored = () => one('SELECT id FROM tickets WHERE number = 4');
+    const sync = async () => {
+      fake.tickets.listChanged = async () => [remote({ number: 4, author: 'stranger', labels: [] })];
+      fake.vcs.pullRequestState = async () => pr({});
+      await syncRepo(repo());
+    };
+    afterEach(() => {
+      run("UPDATE repos SET authors = 'yours', selected_authors = '[]' WHERE id = 1");
+      run('DELETE FROM tickets WHERE number = 4');
+    });
+
+    it('skips a stranger under yours, stores it under any', async () => {
+      await sync();
+      expect(stored()).toBeUndefined();
+      run("UPDATE repos SET authors = 'any' WHERE id = 1");
+      await sync();
+      expect(stored()).toBeDefined();
+    });
+
+    it('stores a stranger under selected only when listed, ignoring case', async () => {
+      run("UPDATE repos SET authors = 'selected', selected_authors = '[\"other\"]' WHERE id = 1");
+      await sync();
+      expect(stored()).toBeUndefined();
+      run('UPDATE repos SET selected_authors = ? WHERE id = 1', JSON.stringify(['Stranger']));
+      await sync();
+      expect(stored()).toBeDefined();
+    });
+
+    it('stops starting work on a stored ticket after switching back to yours', () => {
+      run("UPDATE repos SET authors = 'any' WHERE id = 1");
+      const id = Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 4, 'x', '', 'u', 'stranger', 'open', '[]', '2026-10-13T00:00:00Z')").lastInsertRowid);
+      expect(buildQueue().some((c) => c.ticket.id === id)).toBe(true);
+      run("UPDATE repos SET authors = 'yours' WHERE id = 1");
+      expect(buildQueue().some((c) => c.ticket.id === id)).toBe(false);
+    });
+  });
+
   it("syncs tickets Workshop's own GitHub App opened", async () => {
     fake.tickets.listChanged = async () => [remote({ number: 5, author: 'bot[bot]', labels: [] })];
     fake.vcs.pullRequestState = async () => pr({});

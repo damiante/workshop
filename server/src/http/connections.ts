@@ -342,10 +342,22 @@ async function checkMergeRules(repo: RepoRow): Promise<{ error: string } | { war
   }
 }
 
+connectionsRouter.get('/repos/:id/contributors', async (req, res) => {
+  const repo = one<RepoRow>('SELECT * FROM repos WHERE id = ?', Number(req.params.id));
+  check(repo, 'Repository not found.', 404);
+  const mine = new Set(getSettings().authors.map((a) => a.toLowerCase()));
+  try {
+    const logins = await vcsFor(repo).contributors(repoRef(repo));
+    res.json({ logins: logins.filter((l) => !mine.has(l.toLowerCase())) });
+  } catch (err) {
+    throw new HttpError(502, `Workshop couldn't list the contributors: ${(err as Error).message}`);
+  }
+});
+
 connectionsRouter.put('/repos/:id', async (req, res) => {
   const repo = one<RepoRow>('SELECT * FROM repos WHERE id = ?', Number(req.params.id));
   check(repo, 'Repository not found.', 404);
-  const { enabled, image, priority, selection, mergeWithoutReview, raiseTickets, pushToDefault, reworkOn } = req.body ?? {};
+  const { enabled, image, priority, selection, mergeWithoutReview, raiseTickets, pushToDefault, reworkOn, authors } = req.body ?? {};
   // Check every field before writing any, so a rejected one doesn't leave the others half saved.
   if (selection !== undefined) check(selection === 'all' || selection === 'nominated', 'Choose "all" or "nominated".');
   if (image !== undefined) check(image === null || image === '' || (typeof image === 'string' && /^[\w.\-/:@]+$/.test(image)), 'The image must be a Docker image reference.');
@@ -354,6 +366,32 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
   if (raiseTickets !== undefined) check(typeof raiseTickets === 'boolean', 'Say whether agents may open tickets.');
   if (pushToDefault !== undefined) check(typeof pushToDefault === 'boolean', 'Say whether to push to the default branch.');
   if (reworkOn !== undefined) check(['severe', 'moderate', 'minor'].includes(reworkOn), 'Choose severe, moderate or minor for "Send back for rework on".');
+  if (authors !== undefined) check(authors === 'yours' || authors === 'selected' || authors === 'any', 'Choose your ticket authors, selected people or anyone.');
+  let selectedAuthors: string[] | undefined;
+  if (req.body?.selectedAuthors !== undefined) {
+    const list: unknown = req.body.selectedAuthors;
+    check(Array.isArray(list) && list.length <= 100 && list.every((a) => typeof a === 'string'), 'Selected people must be a list of up to 100 GitHub usernames.');
+    const names = [...new Map((list as string[]).map((a) => a.trim().replace(/^@/, '')).filter(Boolean).map((a) => [a.toLowerCase(), a])).values()];
+    check(names.every((a) => /^[A-Za-z0-9-]{1,39}$/.test(a)), 'GitHub usernames contain only letters, numbers and hyphens.');
+    // Logins already saved are trusted; new ones must exist on GitHub, and are stored as GitHub spells them.
+    const known = new Map((JSON.parse(repo.selected_authors) as string[]).map((a) => [a.toLowerCase(), a]));
+    selectedAuthors = [];
+    for (const name of names) {
+      const saved = known.get(name.toLowerCase());
+      if (saved) {
+        selectedAuthors.push(saved);
+        continue;
+      }
+      let found: string | null;
+      try {
+        found = await vcsFor(repo).findUser(repoRef(repo), name);
+      } catch (err) {
+        throw new HttpError(502, `Workshop couldn't check "${name}" on GitHub: ${(err as Error).message}`);
+      }
+      check(found, `GitHub has no user called "${name}".`);
+      selectedAuthors.push(found);
+    }
+  }
   let mergeWarning: string | null = null;
   if (mergeWithoutReview === true) {
     const verdict = await checkMergeRules(repo);
@@ -386,6 +424,11 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
     if (pushToDefault) syncSoon();
   }
   if (reworkOn !== undefined) run('UPDATE repos SET rework_on = ? WHERE id = ?', reworkOn, repo.id);
+  const authorsChanged = (authors !== undefined && authors !== repo.authors) || (selectedAuthors !== undefined && JSON.stringify(selectedAuthors) !== repo.selected_authors);
+  if (authorsChanged) {
+    run('UPDATE repos SET authors = ?, selected_authors = ?, synced_at = NULL WHERE id = ?', authors ?? repo.authors, JSON.stringify(selectedAuthors ?? JSON.parse(repo.selected_authors)), repo.id);
+    syncSoon(); // open tickets by people now allowed were skipped before
+  }
   if (enabled === true) {
     const ticketConnection = repo.ticket_connection_id ?? listConnections('tickets').find((c) => Number(c.config.appConnectionId) === repo.vcs_connection_id)?.id;
     check(ticketConnection, 'Add a ticket source (GitHub Issues) under Connections first.');
@@ -396,10 +439,10 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
     run('UPDATE repos SET enabled = 0 WHERE id = ?', repo.id);
   }
   publish('repos');
-  if (selection !== undefined) {
+  if (selection !== undefined || authorsChanged) {
     publish('tickets');
     publish('runs');
-    if (selection === 'nominated') kick();
+    if (selection === 'nominated' || authorsChanged) kick();
   }
   res.json(repoView(one<RepoRow>('SELECT * FROM repos WHERE id = ?', repo.id)!));
 });
