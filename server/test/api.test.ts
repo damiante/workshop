@@ -576,6 +576,20 @@ describe('repository priority', () => {
   });
 });
 
+describe('repository list order', () => {
+  it('lists connected repositories first, then by priority, then by name', async () => {
+    const add = (name: string, enabled: number, priority: number) =>
+      run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled, priority) VALUES (1, ?, 'main', 'u', ?, ?)", name, enabled, priority);
+    add('zz-order/off-high', 0, 50);
+    add('zz-order/on-low-b', 1, 1);
+    add('zz-order/on-low-a', 1, 1);
+    add('zz-order/on-high', 1, 40);
+    const res = await request(app).get('/api/repos').set('cookie', cookie);
+    const names = res.body.map((r: { fullName: string }) => r.fullName).filter((n: string) => n.startsWith('zz-order/'));
+    expect(names).toEqual(['zz-order/on-high', 'zz-order/on-low-a', 'zz-order/on-low-b', 'zz-order/off-high']);
+  });
+});
+
 describe('repository settings', () => {
   it('saves several fields at once, and none of them when one is rejected', async () => {
     const id = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled, selection) VALUES (1, 'me/settings', 'main', 'u', 1, 'nominated')").lastInsertRowid);
