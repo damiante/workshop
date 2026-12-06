@@ -20,6 +20,8 @@ import { Ticket } from './pages/Ticket.tsx';
 import { RunView } from './pages/RunView.tsx';
 import { Runs } from './pages/Runs.tsx';
 import { SettingsPage } from './pages/Settings.tsx';
+import { Task } from './pages/Task.tsx';
+import { Tasks } from './pages/Tasks.tsx';
 import { Tickets } from './pages/Tickets.tsx';
 import { TicketTotalsPage } from './pages/TicketTotals.tsx';
 import { Usage } from './pages/Usage.tsx';
@@ -47,6 +49,8 @@ function App() {
           <Route path="tickets/all" element={<TicketTotalsPage />} />
           <Route path="tickets/:id" element={<Ticket />} />
           <Route path="tickets/:id/media" element={<Media />} />
+          <Route path="tasks" element={<Tasks />} />
+          <Route path="tasks/:id" element={<Task />} />
           <Route path="dependencies" element={<Dependencies />} />
           <Route path="runs" element={<Runs />} />
           <Route path="runs/:id" element={<RunView />} />

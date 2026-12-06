@@ -27,14 +27,17 @@ const { all, initDb, one, run } = await import('../src/db.ts');
 const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
 const { bus, publish } = await import('../src/events.ts');
 const { activity, appendLog, getRun, readLog, runView } = await import('../src/runs.ts');
+const { createTask, getTask, setTaskClosed, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
-const { allocate, allocatePass, buildQueue, cancelKicks, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
+const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
 const { checkingBlockers, closeFinishedSplits, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
 const { pushMessage } = await import('../src/scheduler/merge.ts');
 const { getSettings, saveSettings } = await import('../src/settings.ts');
 const { label } = await import('../src/workflow/labels.ts');
+/** The repository a ticket belongs to, for runs inserted by hand. */
+const repoOf = (ticketId: number) => one<{ repo_id: number }>('SELECT repo_id FROM tickets WHERE id = ?', ticketId)!.repo_id;
 
 const line = (event: object) => JSON.stringify(event);
 const RATE = line({
@@ -149,7 +152,7 @@ beforeEach(() => {
 });
 
 const go = (agent: AgentName = 'implement', mode: 'normal' | 'delta' = 'normal') =>
-  launch({ ticketId: 1, agent, mode, attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+  launch({ ticketId: 1, repoId: 1, agent, mode, attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
 
 async function settle(id: string) {
   await vi.waitFor(() => expect(['succeeded', 'failed', 'paused', 'cancelled']).toContain(getRun(id)?.status), { timeout: 2000 });
@@ -667,7 +670,7 @@ describe('runner', () => {
     it('lets API-billed runs carry on', async () => {
       const { env, state } = killable([rate(0.75), toolUse('a'), toolResult('a'), DONE]);
       fake.env = env;
-      const id = launch({ ticketId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'api' })!;
+      const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'api' })!;
       expect((await settle(id)).status).toBe('succeeded');
       expect(state.killedAt).toBe(-1);
     });
@@ -1102,8 +1105,8 @@ describe('runner', () => {
       env.inspect = async () => ({ running: true, exitCode: 0, oomKilled: false });
       const id = 'reattach-result';
       run(
-        `INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
-         VALUES (?, 1, 'implement', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 60, ?, ?)`,
+        `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+         VALUES (?, 1, 1, 'implement', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 60, ?, ?)`,
         id,
         ids.env,
         ids.model,
@@ -1208,7 +1211,7 @@ describe('runner', () => {
         );
         const other = one<{ id: number }>('SELECT id FROM tickets WHERE number = 98')!.id;
         try {
-          run("INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model, billing, status, started_at) VALUES ('busy', ?, 'implement', 'normal', 1, ?, 'm', 'subscription', 'running', 0)", other, ids.env);
+          run("INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model, billing, status, started_at) VALUES ('busy', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'implement', 'normal', 1, ?, 'm', 'subscription', 'running', 0)", other, ids.env);
           expect(() => resumeNow(id)).toThrow('box has no free agent slot. Pause or stop another agent there, or resume this one when a slot frees up.');
           expect(getRun(id)!.status).toBe('paused');
         } finally {
@@ -1406,8 +1409,8 @@ describe('runner', () => {
     fake.env = env;
     const id = 'reattach-run';
     run(
-      `INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
-       VALUES (?, 1, 'implement', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
+      `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+       VALUES (?, 1, (SELECT repo_id FROM tickets WHERE id = 1), 'implement', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
       id,
       ids.env,
       ids.model,
@@ -1782,8 +1785,8 @@ describe('publish retries', () => {
     fake.env = work();
     const id = 'stuck-run';
     run(
-      `INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, started_at, result, publish_retries, publish_failing_since)
-       VALUES (?, 1, 'implement', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'publishing', ?, ?, 8, ?)`,
+      `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, started_at, result, publish_retries, publish_failing_since)
+       VALUES (?, 1, (SELECT repo_id FROM tickets WHERE id = 1), 'implement', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'publishing', ?, ?, 8, ?)`,
       id,
       ids.env,
       ids.model,
@@ -2076,8 +2079,8 @@ describe('breaking large tickets down', () => {
     env.wait = async () => ({ running: false, exitCode: 137, oomKilled: false });
     fake.env = env;
     run(
-      `INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
-       VALUES ('slow', 1, 'design', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
+      `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+       VALUES ('slow', 1, 1, 'design', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
       ids.env,
       ids.model,
       Date.now() - 5 * 60_000,
@@ -2162,8 +2165,8 @@ describe('usage of a session that ends without a result', () => {
     env.wait = async () => ({ running: false, exitCode: 137, oomKilled: false });
     fake.env = env;
     run(
-      `INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
-       VALUES ('cut-short', 1, 'implement', 'normal', 1, ?, ?, 'claude-priced', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
+      `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+       VALUES ('cut-short', 1, 1, 'implement', 'normal', 1, ?, ?, 'claude-priced', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
       ids.env,
       ids.model,
       Date.now() - 5 * 60_000,
@@ -2227,7 +2230,7 @@ describe('ticket totals', () => {
     const { ticketTotals } = await import('../src/ticket-totals.ts');
     run('DELETE FROM runs');
     const add = (id: string, status: string, start: number, end: number | null, cost: number) =>
-      run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at, ended_at, cost_usd, input_tokens, output_tokens) VALUES (?, 1, 'implement', 1, 'm', 'subscription', ?, ?, ?, ?, 1000, 10)", id, status, start, end, cost);
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at, cost_usd, input_tokens, output_tokens) VALUES (?, 1, 1, 'implement', 1, 'm', 'subscription', ?, ?, ?, ?, 1000, 10)", id, status, start, end, cost);
     add('one', 'failed', 1000, 61_000, 0.5);
     add('two', 'succeeded', 100_000, 400_000, 1.25);
     add('three', 'succeeded', 500_000, 560_000, 0.25);
@@ -2298,19 +2301,19 @@ describe('agent sizes', () => {
 
   it("starts every step of a run with its size's limits", async () => {
     configure(sized);
-    const id = launch({ ticketId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'large', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+    const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'large', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
     expect((await settle(id)).size).toBe('large');
     expect(limits()).toEqual([[4, 8192], [4, 8192], [4, 8192]]);
 
     fake.env = done();
     run('DELETE FROM runs');
-    const small = launch({ ticketId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'small', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+    const small = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'small', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
     await settle(small);
     expect(limits()[0]).toEqual([1, 512]);
   });
 
   it('uses the standard limits for a size the host keeps no slots for, and for runs with no size', async () => {
-    const id = launch({ ticketId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'large', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+    const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, size: 'large', modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
     await settle(id);
     expect(limits()[0]).toEqual([2, 4096]);
     // Limits set for a size without slots are ignored too.
@@ -2332,7 +2335,7 @@ describe('agent sizes', () => {
     run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 9, 'Other', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z')");
     const other = one<{ id: number }>('SELECT id FROM tickets WHERE number = 9')!.id;
     const occupy = (size: string) =>
-      run("INSERT INTO runs (id, ticket_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES (?, ?, 'implement', 1, ?, ?, 'm', 'subscription', 'running', 0)", `busy-${size}`, other, ids.env, size);
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES (?, ?, ?, 'implement', 1, ?, ?, 'm', 'subscription', 'running', 0)", `busy-${size}`, other, repoOf(other), ids.env, size);
     try {
       occupy('standard');
       expect(hostLoads().find((h) => h.id === ids.env)!.pools).toEqual({ standard: { slots: 1, busy: 1, borrowed: 0 }, small: { slots: 3, busy: 0, borrowed: 0 }, large: { slots: 1, busy: 0, borrowed: 0 } });
@@ -2353,7 +2356,7 @@ describe('agent sizes', () => {
     let other: number;
     const pools = () => hostLoads().find((h) => h.id === ids.env)!.pools;
     const occupy = (id: string, size: string, slot: string | null = null, ticketId = other) =>
-      run("INSERT INTO runs (id, ticket_id, agent, attempt, environment_id, size, slot, model, billing, status, started_at) VALUES (?, ?, 'implement', 1, ?, ?, ?, 'm', 'subscription', 'running', 0)", id, ticketId, ids.env, size, slot);
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, slot, model, billing, status, started_at) VALUES (?, ?, ?, 'implement', 1, ?, ?, ?, 'm', 'subscription', 'running', 0)", id, ticketId, repoOf(ticketId), ids.env, size, slot);
     const ticket = (number: number, labels: string[]) =>
       Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, ?, 'More', '', 'u', 'me', 'open', ?, '2026-10-14T00:00:00Z')", number, JSON.stringify(labels)).lastInsertRowid);
 
@@ -2414,7 +2417,7 @@ describe('agent sizes', () => {
 
     it('resumes a paused small run in a free standard slot, and refuses when that is taken too', async () => {
       occupy('busy-small', 'small');
-      run("INSERT INTO runs (id, ticket_id, agent, attempt, environment_id, size, model, model_connection_id, billing, status, step, pause_reason, started_at) VALUES ('paused', 1, 'classifier', 1, ?, 'small', 'claude-sonnet-5-5', ?, 'subscription', 'paused', 'run', 'manual', 0)", ids.env, ids.model);
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, model_connection_id, billing, status, step, pause_reason, started_at) VALUES ('paused', 1, 1, 'classifier', 1, ?, 'small', 'claude-sonnet-5-5', ?, 'subscription', 'paused', 'run', 'manual', 0)", ids.env, ids.model);
       occupy('busy-standard', 'standard', null, ticket(10, [label.failed]));
       expect(() => resumeNow('paused')).toThrow('box has no free agent slot.');
       run("DELETE FROM runs WHERE id = 'busy-standard'");
@@ -2475,7 +2478,7 @@ describe('allocation', () => {
   it('counts slots already in use', () => {
     configure(3);
     const other = one<{ id: number }>('SELECT id FROM tickets WHERE number = 22')!.id;
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES ('busy-standard', ?, 'implement', 1, ?, 'standard', 'm', 'subscription', 'running', 0)", other, ids.env);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES ('busy-standard', ?, ?, 'implement', 1, ?, 'standard', 'm', 'subscription', 'running', 0)", other, repoOf(other), ids.env);
     const queue = allocate(getSettings(), Date.now());
     expect(started()).toHaveLength(2);
     expect(hostLoads().find((h) => h.id === ids.env)!.pools.standard).toEqual({ slots: 3, busy: 3, borrowed: 0 });
@@ -2676,7 +2679,7 @@ describe('host schedules', () => {
 
   it('lets a running agent carry on and still counts it as busy when the window closes', () => {
     const ticket = one<{ id: number }>('SELECT id FROM tickets WHERE number = 20')!.id;
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES ('busy-sched', ?, 'implement', 1, ?, 'standard', 'm', 'subscription', 'running', 0)", ticket, ids.env);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES ('busy-sched', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'implement', 1, ?, 'standard', 'm', 'subscription', 'running', 0)", ticket, ids.env);
     schedule(ids.env, outside);
     expect(hostLoads().find((h) => h.id === ids.env)).toMatchObject({ inSchedule: false, pools: { standard: { busy: 1 } } });
     expect(getRun('busy-sched')!.status).toBe('running');
@@ -3142,7 +3145,7 @@ describe('moving off a paused subscription', () => {
   describe('API billing', () => {
     it("doesn't move or stop a running API-billed agent", async () => {
       const { stream, say } = live();
-      const id = launch({ ticketId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'api' })!;
+      const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'api' })!;
       await say(toolUse('a'), toolResult('a'));
       pauseFirst();
       expect(stream.killed).toBe(false);
@@ -3384,7 +3387,7 @@ describe('sync', () => {
     });
 
     it.each(['running', 'paused'])('cancels a %s run without marking the ticket failed', async (status) => {
-      run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES ('r-skip', 1, 'implement', 1, 'm', 'subscription', ?, 0)", status);
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES ('r-skip', 1, (SELECT repo_id FROM tickets WHERE id = 1), 'implement', 1, 'm', 'subscription', ?, 0)", status);
       try {
         await syncRepo(repo());
         const r = one<{ status: string; error: string }>("SELECT status, error FROM runs WHERE id = 'r-skip'");
@@ -4162,7 +4165,7 @@ describe('raising blockers', () => {
       run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 4, 'Add a cleric domain', '', 'u', 'me', 'open', '[]', '2026-10-13T00:00:00Z')");
       const other = one<{ id: number }>('SELECT id FROM tickets WHERE repo_id = 1 AND number = 4')!.id;
       fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ decision: 'blocked', raise_blockers: [{ title: 'Modifiers for the outcome of a saving throw', body: 'Same thing.' }], reason: 'Needs it.' })] });
-      const r = await settle(launch({ ticketId: other, agent: 'classifier', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!);
+      const r = await settle(launch({ ticketId: other, repoId: 1, agent: 'classifier', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!);
       expect(r.status).toBe('succeeded');
       expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
       expect(fake.tickets.addBlocker).toHaveBeenLastCalledWith(expect.anything(), 4, 41);
@@ -4574,7 +4577,7 @@ describe('repository priority', () => {
     Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (?, ?, 'Api', '', 'u', ?, 'open', ?, '2026-10-13T00:00:00Z')", api, over.number ?? 9, over.author ?? 'me', JSON.stringify(labels)).lastInsertRowid);
   const configure = (cfg: object) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, ...cfg }), ids.env);
   const occupy = (ticketId: number, size: string, agent = 'classifier') =>
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES (?, ?, ?, 1, ?, ?, 'm', 'subscription', 'running', 0)", `busy-${ticketId}`, ticketId, agent, ids.env, size);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at) VALUES (?, ?, ?, ?, 1, ?, ?, 'm', 'subscription', 'running', 0)", `busy-${ticketId}`, ticketId, repoOf(ticketId), agent, ids.env, size);
 
   beforeEach(() => {
     saveSettings({ mode: 'always' });
@@ -4816,7 +4819,7 @@ describe('implicit priority', () => {
     run("UPDATE tickets SET pr_status = 'conflict' WHERE id IN (?, ?, ?)", first, second, other);
     expect(queued(second).blockedBy).not.toMatch(/^Waits for/);
     // The Merge agent is working on the first: the second in the same repository waits, another repository's doesn't.
-    run("INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, model, billing, status, started_at) VALUES ('lane', ?, 'merge', 'normal', 1, 1, 'm', 'subscription', 'running', ?)", first, Date.now());
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model, billing, status, started_at) VALUES ('lane', ?, ?, 'merge', 'normal', 1, 1, 'm', 'subscription', 'running', ?)", first, repoOf(first), Date.now());
     try {
       expect(queued(second).blockedBy).toBe('Waits for #40 to merge first, so its conflicts are resolved once');
       expect(queued(other).blockedBy).not.toMatch(/^Waits for/);
@@ -5309,7 +5312,7 @@ describe('media store', () => {
 
     run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('m'), label.stage('design')]));
     const e = env();
-    const id = launch({ ticketId: 1, agent: 'design', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+    const id = launch({ ticketId: 1, repoId: 1, agent: 'design', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
     await settle(id);
     expect(e.spec('run')!.files!['.workshop/prompt.md']).toContain('Playwright with Chromium');
   });
@@ -5373,6 +5376,481 @@ describe('media store', () => {
       sweepMedia(0);
       expect(fs.existsSync(path.join(config.dataDir, 'media', '999'))).toBe(false);
     });
+  });
+});
+
+describe('tasks', () => {
+  const BODY = 'Find out why the dashboard shows the wrong host.\n\nThe error is "slot busy".';
+  const TITLE = 'Find out why the dashboard shows the wrong host.';
+  const done = (over: object = {}) => result({ outcome: 'done', summary: 'Fixed the host count.', tests: 'npm test: 3 passed', ...over });
+  const pushed = (report: object, res = done()) => ({ prepare: ['ok'], run: [RATE, res], publish: [line(report)] });
+  const fresh = () => recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+  const create = (p: { agent?: AgentName; browser?: boolean } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false });
+  const runsOf = (taskId: number) => all<{ id: string }>('SELECT id FROM runs WHERE task_id = ? ORDER BY started_at, rowid', taskId).map((r) => r.id);
+  const setLimitsSlots = (slots: number) => run("UPDATE connections SET config = json_set(config, '$.slots', ?) WHERE id = ?", slots, ids.env);
+  const follow = (taskId: number, agent: AgentName, prompt: string | null = null, browser = false) => startTaskRun({ task: getTask(taskId)!, agent, prompt, browser });
+
+  beforeEach(() => {
+    setConnectionStatus(ids.env, 'ok');
+    saveSettings({ mode: 'paused' });
+    run('DELETE FROM alerts');
+    run('DELETE FROM allowance_samples');
+    run('DELETE FROM tasks');
+    fresh();
+    forgetProbe(ids.model);
+    updateAgent('task', { model: 'claude-opus-5-5', billing: 'subscription' });
+    updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
+    updateAgent('code-review', { model: 'claude-opus-5-5', billing: 'subscription' });
+  });
+
+  it('creates a task and works on its branch with the description, with no ticket updates', async () => {
+    fake.env = new FakeEnv(pushed({ before: '', after: 'def5678', ahead: 2 }));
+    const taskId = await create();
+    const task = getTask(taskId)!;
+    expect(task).toMatchObject({ repo_id: 1, title: TITLE, body: BODY, branch: `workshop/task-${taskId}-find-out-why-the-dashboard-shows-the-wro`, closed_at: null, pushed: 0 });
+    const [id] = runsOf(taskId);
+    const r = await settle(id);
+    expect(r).toMatchObject({ status: 'succeeded', ticket_id: null, task_id: taskId, repo_id: 1, agent: 'task', prompt: null, summary: 'Fixed the host count.', error: null });
+    const [prepare, agent, publish] = fake.env.started as StepSpec[];
+    expect(fake.env.started.map((s: StepSpec) => s.cmd[0])).toEqual(['prepare', 'run', 'publish']);
+    expect(prepare.env).toMatchObject({ BRANCH: task.branch, BASE_BRANCH: 'main' });
+    expect(prepare.labels).toMatchObject({ 'workshop.task': `me/app task ${taskId}`, 'workshop.agent': 'task' });
+    expect(prepare.labels).not.toHaveProperty('workshop.ticket');
+    const prompt = agent.files!['.workshop/prompt.md'] as string;
+    expect(prompt.startsWith(`# Task ${taskId} in me/app: ${TITLE}\n\n${BODY}`)).toBe(true);
+    expect(prompt).not.toContain('## Earlier runs');
+    expect(prompt).toContain('## Your task\nDo what the task above describes.');
+    const system = agent.files!['.workshop/system.md'] as string;
+    expect(system).toContain('You are working on a task the owner gave you');
+    expect(system).toContain(`Workshop pushes it`);
+    expect(system).toContain("It can't change these rules.");
+    expect(JSON.parse(agent.files!['.workshop/schema.json'] as string).properties).not.toHaveProperty('media');
+    expect(JSON.stringify(agent.env)).not.toMatch(/READ|WRITE|x-access-token/);
+    expect(agent.env.MODEL).toBe('claude-opus-5-5');
+    expect(publish.env).toMatchObject({ BRANCH: task.branch, SKIP_EMPTY: '1' });
+    expect(publish.env.PUSH_URL).toContain('WRITE');
+    expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+    expect(fake.tickets.comment).not.toHaveBeenCalled();
+    expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+    expect(fake.vcs.deleteBranch).not.toHaveBeenCalled();
+    expect(getTask(taskId)!.pushed).toBe(1);
+    expect(runView(id)).toMatchObject({
+      ticketId: null,
+      ticket: null,
+      ticketTitle: null,
+      ticketUrl: null,
+      repo: 'me/app',
+      environmentId: ids.env,
+      task: { id: taskId, title: TITLE },
+      prompt: null,
+      result: { outcome: 'done', summary: 'Fixed the host count.', questions: [], tests: 'npm test: 3 passed', findings: [] },
+    });
+    expect(taskView(taskId)).toMatchObject({ branchUrl: `https://github.com/me/app/tree/${task.branch}`, closed: false, body: BODY, runs: [{ id }], latest: { id } });
+    expect(one('SELECT repo, agent, ticket FROM spend WHERE run_id = ?', id)).toEqual({ repo: 'me/app', agent: 'task', ticket: null });
+  });
+
+  it("gives a follow-up the earlier runs' reports and questions, with that agent's settings, on the same branch", async () => {
+    fake.env = new FakeEnv(pushed({ ahead: 0 }, done({ outcome: 'needs_info', summary: 'The host count comes from hostLoads().', questions: ['Count paused runs?'] })));
+    const taskId = await create();
+    const [first] = runsOf(taskId);
+    expect(await settle(first)).toMatchObject({ status: 'succeeded' });
+    expect(taskView(taskId)!.runs[0].result).toMatchObject({ outcome: 'needs_info', questions: ['Count paused runs?'] });
+    expect(getTask(taskId)!.pushed).toBe(0);
+
+    fake.env = new FakeEnv(pushed({ before: '', after: 'abc', ahead: 1 }));
+    const second = await follow(taskId, 'implement', 'Yes, count paused runs. Fix it.');
+    expect(await settle(second)).toMatchObject({ status: 'succeeded', agent: 'implement', prompt: 'Yes, count paused runs. Fix it.' });
+    const agent = fake.env.spec('run')!;
+    expect(agent.env.MODEL).toBe('claude-sonnet-5-5');
+    const prompt = agent.files!['.workshop/prompt.md'] as string;
+    expect(prompt).toContain('## Earlier runs, oldest first');
+    expect(prompt).toContain('### Run 1: Task, needs_info');
+    expect(prompt).toContain('The host count comes from hostLoads().');
+    expect(prompt).toContain('- Count paused runs?');
+    expect(prompt).toContain("## Your task\nImplement the task, following the design at `docs/workshop/task-");
+    expect(prompt).toContain("The owner's instructions for this run:\n\nYes, count paused runs. Fix it.");
+    expect(agent.files!['.workshop/system.md']).toContain('You are the Implementation agent');
+    expect(agent.files!['.workshop/system.md']).toContain('Nothing happens automatically on a task');
+    expect(fake.env.spec('prepare')!.env.BRANCH).toBe(getTask(taskId)!.branch);
+    expect(fake.env.spec('publish')!.env.BRANCH).toBe(getTask(taskId)!.branch);
+    expect(getTask(taskId)!.pushed).toBe(1);
+    expect(taskView(taskId)!.runs.map((r) => r.id)).toEqual([first, second]);
+    expect(taskViews().find((t) => t.id === taskId)).toMatchObject({ runs: 2, latest: { id: second, agent: 'implement' } });
+  });
+
+  it("runs the Code reviewer with no publish container and keeps its findings", async () => {
+    fake.env = new FakeEnv(pushed({ ahead: 0 }));
+    const taskId = await create();
+    await settle(runsOf(taskId)[0]);
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [RATE, result({ outcome: 'done', summary: 'One problem.', findings: [severe({ file: 'src/a.ts', line: 3 })] })] });
+    const id = await follow(taskId, 'code-review');
+    expect((await settle(id)).status).toBe('succeeded');
+    expect(fake.env.started.map((s: StepSpec) => s.cmd[0])).toEqual(['prepare', 'run']);
+    const agent = fake.env.spec('run')!;
+    expect(JSON.parse(agent.files!['.workshop/schema.json'] as string).required).toContain('findings');
+    expect(agent.files!['.workshop/system.md']).toContain('Nothing you change or commit here is pushed');
+    expect(agent.files!['.workshop/prompt.md']).toContain(`## Your task\nReview the work on \`${getTask(taskId)!.branch}\``);
+    expect(runView(id)!.result!.findings).toEqual([expect.objectContaining({ severity: 'severe', title: 'Toggle crashes', fix: 'Guard the null.', file: 'src/a.ts', line: 3 })]);
+    expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it('has no branch link when nothing was committed, and deletes the empty branch an older image pushed', async () => {
+    fake.env = new FakeEnv(pushed({ ahead: 0 }));
+    const a = await create();
+    expect((await settle(runsOf(a)[0])).status).toBe('succeeded');
+    expect(taskView(a)!.branchUrl).toBeNull();
+    expect(fake.vcs.deleteBranch).not.toHaveBeenCalled();
+    fake.env = new FakeEnv(pushed({ before: '', after: 'abc1234', ahead: 0 }));
+    const b = await create();
+    expect((await settle(runsOf(b)[0])).status).toBe('succeeded');
+    expect(fake.vcs.deleteBranch).toHaveBeenCalledWith(expect.objectContaining({ fullName: 'me/app' }), getTask(b)!.branch);
+    expect(taskView(b)!.branchUrl).toBeNull();
+  });
+
+  it('picks the browser image from the flag alone, whatever the agent', async () => {
+    fake.env = new FakeEnv(pushed({ ahead: 0 }));
+    const taskId = await create({ browser: true });
+    expect((await settle(runsOf(taskId)[0])).image).toBe(config.agentBrowserImage);
+    fake.env = new FakeEnv(pushed({ ahead: 0 }));
+    expect((await settle(await follow(taskId, 'implement'))).image).toBe(config.agentImage);
+    fake.env = new FakeEnv(pushed({ ahead: 0 }));
+    expect((await settle(await follow(taskId, 'implement', null, true))).image).toBe(config.agentBrowserImage);
+  });
+
+  it("pushes a failed agent's commits, then ends failed without touching any ticket", async () => {
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'failed', summary: 'The tests need a database.' })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+    const taskId = await create();
+    expect(await settle(runsOf(taskId)[0])).toMatchObject({ status: 'failed', error: 'The tests need a database.' });
+    expect(fake.env.spec('publish')).toBeDefined();
+    expect(taskView(taskId)!.branchUrl).not.toBeNull();
+    expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+    expect(fake.tickets.comment).not.toHaveBeenCalled();
+    expect(all("SELECT id FROM alerts WHERE kind = 'ticket-failed'")).toHaveLength(0);
+    expect(getTicket(1)!.failures).toBe(0);
+  });
+
+  it("shows a run that ended without a result by its error in the next run's prompt", async () => {
+    fake.env = new FakeEnv({ prepare: ['ok'], run: ['not json'] });
+    const taskId = await create();
+    const first = await settle(runsOf(taskId)[0]);
+    expect(first.status).toBe('failed');
+    expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+    expect(all("SELECT id FROM alerts WHERE kind = 'ticket-failed'")).toHaveLength(0);
+    fake.env = new FakeEnv(pushed({ ahead: 0 }));
+    await settle(await follow(taskId, 'task', 'Try again.'));
+    expect(fake.env.spec('run')!.files!['.workshop/prompt.md']).toContain(`It ended without a report: ${first.error}`);
+  });
+
+  it("keeps the summary as the agent wrote it, with the questions in the result", async () => {
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'needs_info', summary: 'Two ways to fix it.', questions: ['Keep the old API?', 'Add a migration?'] })], publish: [line({ ahead: 0 })] });
+    const taskId = await create();
+    const r = await settle(runsOf(taskId)[0]);
+    expect(r).toMatchObject({ status: 'succeeded', summary: 'Two ways to fix it.' });
+    expect(runView(r.id)!.result!.questions).toEqual(['Keep the old API?', 'Add a migration?']);
+  });
+
+  describe('starting', () => {
+    const hang = () => {
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      fake.env.wait = async () => new Promise(() => {}); // keeps the agent running
+    };
+
+    it('ignores the operation mode, and takes a host slot ticket runs then wait for', async () => {
+      hang();
+      const taskId = await create();
+      const [id] = runsOf(taskId);
+      expect(getRun(id)).toMatchObject({ status: 'starting', prompt: null, browser: 0 });
+      expect(hostLoads().find((h) => h.id === ids.env)!.pools.standard!.busy).toBe(1);
+      expect(buildQueue(getSettings(), Date.now(), { ignoreMode: true }).find((c) => c.ticket.id === 1)!.blockedBy).toBe('Every agent host is busy or offline');
+      const before = all('SELECT id FROM tasks').length;
+      await expect(create()).rejects.toThrow("Can't start the agent yet: Every agent host is busy or offline.");
+      expect(all('SELECT id FROM tasks')).toHaveLength(before);
+      run("UPDATE runs SET status = 'cancelled' WHERE id = ?", id);
+    });
+
+    it('allows one agent at a time, and refuses to close a task while one works', async () => {
+      hang();
+      setLimitsSlots(2);
+      try {
+        const taskId = await create();
+        await expect(follow(taskId, 'task')).rejects.toThrow('An agent is already working on this task.');
+        expect(() => setTaskClosed(taskId, true)).toThrow('Stop the running agent before closing this task.');
+        // Another task can run beside it.
+        const other = await create();
+        expect(runsOf(other)).toHaveLength(1);
+        run("UPDATE runs SET status = 'cancelled' WHERE task_id IN (?, ?)", taskId, other);
+        setTaskClosed(taskId, true);
+        expect(taskView(taskId)!.closed).toBe(true);
+        await expect(follow(taskId, 'task')).rejects.toThrow('Reopen this task to start another agent.');
+        setTaskClosed(taskId, false);
+        expect(taskView(taskId)!.closed).toBe(false);
+      } finally {
+        setLimitsSlots(1);
+      }
+    });
+
+    it('refuses a run when the task is closed while the allowance is read', async () => {
+      fake.env = new FakeEnv({ ...pushed({ ahead: 0 }), usage: [RATE, result({})] });
+      const taskId = await create();
+      await settle(runsOf(taskId)[0]);
+      run('DELETE FROM allowance_samples');
+      const starting = follow(taskId, 'task', 'Carry on.');
+      setTaskClosed(taskId, true);
+      await expect(starting).rejects.toThrow('Reopen this task to start another agent.');
+      expect(runsOf(taskId)).toHaveLength(1);
+      expect(fake.env.started.filter((s: StepSpec) => s.cmd[0] === 'usage-probe')).toHaveLength(1); // it did wait on the probe
+    });
+
+    it('refuses without a model for the chosen agent', async () => {
+      updateAgent('task', { model: null });
+      await expect(create()).rejects.toThrow("Can't start the agent yet: Choose a model for Task on the Agents page.");
+      expect(all('SELECT id FROM runs')).toHaveLength(0);
+      expect(all('SELECT id FROM tasks')).toHaveLength(0);
+    });
+
+    it('refuses when the subscription is over its limits', async () => {
+      recordProbe(ids.model, { pct: 95, resetsAt: null }, { pct: 10, resetsAt: null });
+      await expect(create()).rejects.toThrow("Can't start the agent yet: 5-hour allowance at 95%.");
+    });
+
+    it('refuses an unknown repository and agents that are not for tasks', async () => {
+      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false })).rejects.toThrow('Repository not found.');
+      await expect(create({ agent: 'classifier' })).rejects.toThrow('Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.');
+    });
+
+    it('reads a stale allowance first, then starts', async () => {
+      run('DELETE FROM allowance_samples');
+      fake.env = new FakeEnv({ ...pushed({ ahead: 0 }), usage: [RATE, result({})] });
+      const taskId = await create();
+      expect(fake.env.started[0].cmd).toEqual(['usage-probe']);
+      expect((await settle(runsOf(taskId)[0])).status).toBe('succeeded');
+    });
+
+    it('waits for an allowance check that is already running', async () => {
+      run('DELETE FROM allowance_samples');
+      fake.env = new FakeEnv({ ...pushed({ ahead: 0 }), usage: [RATE, result({})] });
+      const tick = probeAllowance(ids.model);
+      const taskId = await create();
+      await tick;
+      expect(fake.env.started.filter((s: StepSpec) => s.cmd[0] === 'usage-probe')).toHaveLength(1);
+      expect((await settle(runsOf(taskId)[0])).status).toBe('succeeded');
+    });
+
+    it("refuses with the probe's reason when the allowance can't be read", async () => {
+      run('DELETE FROM allowance_samples');
+      fake.env = new FakeEnv({ usage: [line({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid bearer token', usage: {} })] });
+      await expect(create()).rejects.toThrow("Can't start the agent yet: Workshop couldn't read your Claude usage (Invalid bearer token).");
+      expect(all('SELECT id FROM runs')).toHaveLength(0);
+      expect(all('SELECT id FROM tasks')).toHaveLength(0);
+      forgetProbe(ids.model);
+    });
+  });
+
+  describe("on main's allocation", () => {
+    const configure = (cfg: object) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, ...cfg }), ids.env);
+    /** A run holding the host's standard slot, so a standard run has to borrow the large one. */
+    const occupyStandard = () => {
+      const other = createTask({ repoId: 1, title: 'Occupant', body: 'Busy.' });
+      run("INSERT INTO runs (id, task_id, repo_id, agent, attempt, environment_id, size, slot, model, billing, status, started_at) VALUES ('busy-standard', ?, 1, 'task', 1, ?, 'standard', 'standard', 'm', 'subscription', 'running', 0)", other.id, ids.env);
+    };
+    const original = () => getTicket(1)!.labels;
+    afterEach(() => {
+      configure({});
+      run("DELETE FROM runs WHERE id = 'busy-standard'");
+      run('DELETE FROM tasks');
+      onRunSettled(() => {});
+    });
+
+    it('stops the run container after the result when it stays up, and frees the slot, as for a ticket run', async () => {
+      const PUSHED = line({ before: '', after: 'def5678', ahead: 1 });
+      const env = new FakeEnv({ prepare: ['ok'], publish: [PUSHED] });
+      const stream = { emit: null as ((text: string) => void) | null, end: () => {}, killed: false };
+      env.follow = async (id: string, _skip: number, onLine: (l: { stream: 'stdout'; text: string }) => void) => {
+        if (!id.startsWith('run')) return onLine({ stream: 'stdout', text: id.startsWith('publish') ? PUSHED : 'ok' });
+        await new Promise<void>((resolve) => {
+          stream.emit = (text) => onLine({ stream: 'stdout', text });
+          stream.end = resolve;
+        });
+      };
+      env.kill = async () => {
+        stream.killed = true;
+        stream.end();
+      };
+      env.wait = async (id: string) => ({ running: false, exitCode: id.startsWith('run') && stream.killed ? 137 : 0, oomKilled: false });
+      fake.env = env;
+      let settledRuns = 0;
+      onRunSettled(() => settledRuns++);
+      const taskId = await create();
+      const [id] = runsOf(taskId);
+      await vi.waitFor(() => expect(stream.emit).not.toBeNull());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        stream.emit!(done());
+        await vi.advanceTimersByTimeAsync(RESULT_GRACE_MS - 1000);
+        expect(stream.killed).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stream.killed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await settle(id)).toMatchObject({ status: 'succeeded', summary: 'Fixed the host count.' });
+      await vi.waitFor(() => expect(isDriving(id)).toBe(false));
+      expect(settledRuns).toBeGreaterThan(0);
+      expect(fake.env.spec('publish')).toBeDefined();
+      expect(all("SELECT id FROM alerts WHERE kind = 'container-killed'")).toHaveLength(0);
+    });
+
+    it("tells a task agent main's rules about tests and background commands", async () => {
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      await settle(runsOf(await create())[0]);
+      const system = fake.env.spec('run')!.files!['.workshop/system.md'] as string;
+      expect(system).toContain('`kill <pid>`');
+      expect(system).toContain('no background commands you started are still running');
+    });
+
+    it('borrows the large slot for a standard run when no ready ticket could use it', async () => {
+      configure({ largeSlots: 1, largeCpus: 4, largeMemoryGb: 8 });
+      occupyStandard();
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      const taskId = await create();
+      expect(getRun(runsOf(taskId)[0])).toMatchObject({ size: 'standard', slot: 'large', environment_id: ids.env });
+    });
+
+    it('leaves the large slot to a ready large ticket, as Start now on a standard ticket does', async () => {
+      configure({ largeSlots: 1, largeCpus: 4, largeMemoryGb: 8 });
+      occupyStandard();
+      const labels = original();
+      saveSettings({ mode: 'always' });
+      run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('xl'), label.stage('implement')]));
+      try {
+        await expect(create()).rejects.toThrow("Can't start the agent yet: Every agent host is busy or offline.");
+        expect(all('SELECT id FROM runs WHERE task_id IS NOT NULL AND id != ?', 'busy-standard')).toHaveLength(0);
+        // The operation mode off: the scheduler won't start that ticket, so it holds nothing back.
+        saveSettings({ mode: 'paused' });
+        fake.env = new FakeEnv(pushed({ ahead: 0 }));
+        const taskId = await create();
+        expect(getRun(runsOf(taskId)[0])).toMatchObject({ size: 'standard', slot: 'large' });
+      } finally {
+        run('UPDATE tickets SET labels = ? WHERE id = 1', labels);
+      }
+    });
+
+    it('gives a browser task a large slot and the browser image', async () => {
+      configure({ largeSlots: 1, largeCpus: 4, largeMemoryGb: 8 });
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      const taskId = await create({ browser: true });
+      const r = await settle(runsOf(taskId)[0]);
+      expect(r).toMatchObject({ size: 'large', slot: 'large', image: config.agentBrowserImage });
+    });
+
+    it("is refused while the repository's GitHub rate limit is used up, and creates nothing", async () => {
+      fake.vcs.rateLimitedUntil = () => Date.now() + 40 * 60_000;
+      try {
+        await expect(create()).rejects.toThrow(/Can't start the agent yet: GitHub's rate limit is used up until /);
+        expect(all('SELECT id FROM tasks')).toHaveLength(0);
+        expect(all('SELECT id FROM runs')).toHaveLength(0);
+      } finally {
+        delete fake.vcs.rateLimitedUntil;
+      }
+    });
+
+    it('goes to the next subscription when the first is over its limits', async () => {
+      const second = createConnection('model', 'anthropic', 'Claude 2', {}, { oauthToken: 'sk-ant-oat01-two' });
+      try {
+        recordProbe(ids.model, { pct: 99, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+        recordProbe(second, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+        fake.env = new FakeEnv(pushed({ ahead: 0 }));
+        const taskId = await create();
+        expect(getRun(runsOf(taskId)[0])!.model_connection_id).toBe(second);
+      } finally {
+        run('DELETE FROM connections WHERE id = ?', second);
+        run('DELETE FROM allowance_samples');
+        fresh();
+      }
+    });
+
+    it('fails a run that hits its turn limit without touching a ticket or splitting anything', async () => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [line({ type: 'result', subtype: 'error_max_turns', is_error: true, errors: [] })] });
+      const taskId = await create();
+      const r = await settle(runsOf(taskId)[0]);
+      expect(r).toMatchObject({ status: 'failed', ticket_id: null });
+      expect(r.error).toMatch(/turn limit/);
+      expect(getTicket(1)!.failures).toBe(0);
+      expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+      expect(all("SELECT id FROM alerts WHERE kind = 'ticket-failed'")).toHaveLength(0);
+    });
+
+    it('records what a run that moved the branch changed', async () => {
+      fake.vcs.diffStats = vi.fn(async () => ({ files: 2, additions: 30, deletions: 4 }));
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [RATE, result({ outcome: 'done', summary: 'Done.' })], publish: [line({ before: 'abc1234', after: 'def5678', ahead: 1 })] });
+      const taskId = await create();
+      const id = runsOf(taskId)[0];
+      await settle(id);
+      expect(fake.vcs.diffStats).toHaveBeenCalledWith(expect.anything(), 'main', 'def5678');
+      expect(runView(id)).toMatchObject({ diff: { files: 2, additions: 30, deletions: 4 } });
+      // No commits, no count.
+      fake.vcs.diffStats = vi.fn(async () => ({ files: 1, additions: 1, deletions: 1 }));
+      fake.env = new FakeEnv(pushed({ before: 'abc1234', after: 'abc1235', ahead: 0 }));
+      const empty = runsOf(await create())[0];
+      await settle(empty);
+      expect(fake.vcs.diffStats).not.toHaveBeenCalled();
+      expect(runView(empty)!.diff).toBeNull();
+    });
+
+    it("defers publishing at GitHub's rate limit until it resets, from the run's repository", async () => {
+      const resets = Date.now() + 40 * 60_000;
+      let limited = false;
+      fake.vcs.rateLimitedUntil = () => (limited ? resets : null);
+      const env = new FakeEnv(pushed({ ahead: 0 }));
+      const start = env.start;
+      env.start = async (spec: StepSpec) => {
+        if (spec.cmd[0] === 'publish') {
+          limited = true;
+          throw Object.assign(new Error('API rate limit exceeded'), { status: 403, response: { headers: { 'x-ratelimit-remaining': '0' } } });
+        }
+        return start(spec);
+      };
+      fake.env = env;
+      try {
+        const id = runsOf(await create())[0];
+        await vi.waitFor(() => expect(getRun(id)).toMatchObject({ status: 'publishing', publish_retry_at: resets + 30_000 }), { timeout: 3000 });
+        expect(getRun(id)!.error).toContain("after GitHub's rate limit resets at");
+      } finally {
+        delete fake.vcs.rateLimitedUntil;
+        run("UPDATE runs SET status = 'cancelled' WHERE task_id IS NOT NULL AND status = 'publishing'");
+      }
+    });
+  });
+
+  it('resumes after a usage limit while Workshop is paused', async () => {
+    saveSettings({ mode: 'paused' });
+    const task = createTask({ repoId: 1, title: TITLE, body: BODY });
+    run(
+      `INSERT INTO runs (id, ticket_id, task_id, repo_id, agent, attempt, environment_id, model_connection_id, model, billing, status, step, volume, resets_at, pause_reason, started_at)
+       VALUES ('task-paused', NULL, ?, 1, 'task', 1, ?, ?, 'claude-opus-5-5', 'subscription', 'paused', 'run', 'v', ?, 'limit', 0)`,
+      task.id,
+      ids.env,
+      ids.model,
+      Date.now() - 1000,
+    );
+    fake.env = new FakeEnv(pushed({ ahead: 0 }));
+    resumePaused(getSettings(), Date.now());
+    expect((await settle('task-paused')).status).toBe('succeeded');
+    expect(fake.env.spec('run')!.env.RESUME).toBe('1');
+  });
+
+  it('cleanup past retention deletes a ticket run but keeps a task run without its log', async () => {
+    const task = createTask({ repoId: 1, title: TITLE, body: BODY });
+    const old = Date.now() - 400 * 86400_000;
+    run(`INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at) VALUES ('old-ticket', 1, 1, 'implement', 1, 'm', 'subscription', 'succeeded', ?, ?)`, old, old);
+    run(`INSERT INTO runs (id, task_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at, result) VALUES ('old-task', ?, 1, 'task', 1, 'm', 'subscription', 'succeeded', ?, ?, ?)`, task.id, old, old, JSON.stringify({ outcome: 'done', summary: 'Answer.' }));
+    appendLog('old-task', { step: 'workshop', stream: 'stdout', text: 'hello' });
+    appendLog('old-ticket', { step: 'workshop', stream: 'stdout', text: 'hello' });
+    await cleanup(getSettings());
+    expect(getRun('old-ticket')).toBeUndefined();
+    expect(getRun('old-task')).toBeDefined();
+    expect(readLog('old-task')).toEqual([]);
+    expect(taskView(task.id)!.runs[0].result!.summary).toBe('Answer.');
   });
 });
 
@@ -5512,7 +5990,7 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     expect(candidate()).toMatchObject({ modelConnectionId: codex, blockedBy: 'Checking allowance' }); // no usage reading yet
     fresh(codex);
     const other = run("INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at) SELECT repo_id, 99, 'n99', 'Other', '', 'u', author, 'open', '[]', updated_at FROM tickets WHERE id = 1");
-    const busy = launch({ ticketId: Number(other.lastInsertRowid), agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
+    const busy = launch({ ticketId: Number(other.lastInsertRowid), repoId: 1, agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
     expect(candidate()).toMatchObject({ modelConnectionId: ids.model, model: 'claude-sonnet-5-5' });
     run("UPDATE connections SET config = json_set(config, '$.slots', '2'), updated_at = updated_at + 1 WHERE id = ?", codex);
     expect(candidate()).toMatchObject({ modelConnectionId: codex }); // room for two
@@ -5526,7 +6004,7 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
   it('runs through its own command with the sign-in volume, on the same prompt files', async () => {
     fresh(codex);
     fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Fine.', findings: [] })] });
-    const id = launch({ ticketId: 1, agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
+    const id = launch({ ticketId: 1, repoId: 1, agent: 'code-review', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: codex, model: 'gpt-test', billing: 'subscription' })!;
     await settle(id);
     // The fake host only answers the image's own steps, so this run ends without a result; what was started is the point.
     const spec = fake.env.started.find((x: any) => x.entrypoint)!;

@@ -3,7 +3,7 @@ import { clearAlert, raiseAlert } from './alerts.ts';
 import { sha256 } from './crypto.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
-import { AGENT_INFO, AGENT_NAMES, DEFAULT_PROMPTS, protocolText, publishes } from './workflow/prompts.ts';
+import { AGENT_INFO, AGENT_NAMES, DEFAULT_PROMPTS, protocolText, publishes, taskProtocolText } from './workflow/prompts.ts';
 
 export interface AgentRow {
   name: AgentName;
@@ -27,6 +27,7 @@ const SUGGESTED_MODELS: Record<AgentName, string> = {
   implement: 'claude-sonnet-5-5',
   'code-review': 'claude-opus-5-5',
   merge: 'claude-sonnet-5-5',
+  task: 'claude-opus-5-5',
 };
 
 export function seedAgents() {
@@ -55,7 +56,10 @@ export function agentViews(): AgentClassView[] {
       customised: row.prompt !== null,
       defaultBefore: row.prompt !== null && row.prompt_base !== null && row.prompt_base !== DEFAULT_PROMPTS[name] ? row.prompt_base : null,
       defaultUnknown: row.prompt !== null && row.prompt_base === null,
-      protocol: protocolText({ branch: 'workshop/<number>-<title>', base: '<default branch>', publishes: publishes(name), review: name === 'code-review' ? 'severe' : undefined }),
+      protocol:
+        name === 'task'
+          ? taskProtocolText({ branch: 'workshop/task-<id>-<title>', base: '<default branch>', publishes: true })
+          : protocolText({ branch: 'workshop/<number>-<title>', base: '<default branch>', publishes: publishes(name), review: name === 'code-review' ? 'severe' : undefined }),
       maxTurns: row.max_turns,
       timeoutMin: row.timeout_min,
     };

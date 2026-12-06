@@ -321,7 +321,7 @@ export function activeRunId(ticketId: number) {
 
 /** Every ticket's active run id in one query, for code that would otherwise call `activeRunId` per ticket. */
 export function activeRunIds(): Map<number, string> {
-  const rows = all<{ ticket_id: number; id: string }>("SELECT ticket_id, id FROM runs WHERE status IN ('starting', 'running', 'publishing', 'paused')");
+  const rows = all<{ ticket_id: number; id: string }>("SELECT ticket_id, id FROM runs WHERE ticket_id IS NOT NULL AND status IN ('starting', 'running', 'publishing', 'paused')");
   return new Map(rows.map((r) => [r.ticket_id, r.id]));
 }
 
