@@ -298,11 +298,11 @@ describe('API tokens', () => {
     }
   });
 
-  it('sweeps tokens a week after they expire', async () => {
+  it('sweeps tokens a day after they expire', async () => {
     const ids = [];
-    for (const [name, ago] of [['Old', 8], ['Recent', 1], ['Endless', null]] as const) {
+    for (const [name, ago] of [['Old', 25], ['Recent', 23], ['Endless', null]] as const) {
       const id = (await create({ name, scope: 'read', expiresInMinutes: ago === null ? null : 60 })).body.view.id as number;
-      if (ago !== null) run('UPDATE api_tokens SET expires_at = ? WHERE id = ?', Date.now() - ago * 86400_000, id);
+      if (ago !== null) run('UPDATE api_tokens SET expires_at = ? WHERE id = ?', Date.now() - ago * 3600_000, id);
       ids.push(id);
     }
     sweepExpiredTokens();
@@ -573,6 +573,20 @@ describe('repository priority', () => {
       expect(res.status).toBe(400);
       expect(res.body.error).toBe('Priority must be a whole number from -100 to 100.');
     }
+  });
+});
+
+describe('repository list order', () => {
+  it('lists connected repositories first, then by priority, then by name', async () => {
+    const add = (name: string, enabled: number, priority: number) =>
+      run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled, priority) VALUES (1, ?, 'main', 'u', ?, ?)", name, enabled, priority);
+    add('zz-order/off-high', 0, 50);
+    add('zz-order/on-low-b', 1, 1);
+    add('zz-order/on-low-a', 1, 1);
+    add('zz-order/on-high', 1, 40);
+    const res = await request(app).get('/api/repos').set('cookie', cookie);
+    const names = res.body.map((r: { fullName: string }) => r.fullName).filter((n: string) => n.startsWith('zz-order/'));
+    expect(names).toEqual(['zz-order/on-high', 'zz-order/on-low-a', 'zz-order/on-low-b', 'zz-order/off-high']);
   });
 });
 

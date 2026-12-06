@@ -14,7 +14,7 @@ export TOKEN=wks_…
 - **Full** tokens can use every endpoint described in the schema.
 - **Read only** tokens can only make `GET` requests. Other methods get 403.
 - Connections and API tokens can't be reached with a token. Managing them needs the web sign-in.
-- A token can expire: pick its lifetime when you create it. An expired token gets 401. Revoke one in Settings and it stops working immediately.
+- A token can expire: pick its lifetime when you create it. An expired token gets 401, and Workshop removes it from the list 24 hours after it expires. Revoke one in Settings and it stops working immediately.
 
 ### Debugging with Claude
 
