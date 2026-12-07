@@ -10,7 +10,7 @@ import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
 import { getConnection, hasSubscription, listConnections, modelsOf, setBurndown, setLimits } from '../providers/index.ts';
 import { ACTIVE_STATUSES, getRun, logBus, readLog, runView, runViews, ticketRunViews } from '../runs.ts';
-import { pushRefusal, startOfDay, withinHours } from '../scheduler/gates.ts';
+import { pushRefusal, startOfDay } from '../scheduler/gates.ts';
 import { hostViews, kick, launchNow, MAX_TASK_PROMPT, newTask, queueView, refreshNow, resumeNow, startTaskRun, syncProgress, syncSoon, TASK_AGENT_ERROR } from '../scheduler/loop.ts';
 import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
@@ -59,7 +59,6 @@ apiRouter.get('/overview', (_req, res) => {
   const queue = queueView();
   const overview: Overview = {
     mode: s.mode,
-    withinHours: withinHours(s, new Date()),
     allowance: allowanceViews(),
     running: runViews("runs.status IN ('starting', 'running', 'publishing', 'paused') AND runs.publish_retry_at IS NULL"),
     publishWaiting: runViews("runs.status = 'publishing' AND runs.publish_retry_at IS NOT NULL"),
@@ -77,7 +76,6 @@ apiRouter.get('/status', (_req, res) => {
   const s = getSettings();
   const status: StatusSummary = {
     mode: s.mode,
-    withinHours: withinHours(s, new Date()),
     allowance: allowanceViews(),
     openAlerts: one<{ n: number }>('SELECT COUNT(*) AS n FROM alerts WHERE ack_at IS NULL')!.n,
   };
@@ -145,20 +143,14 @@ apiRouter.put('/settings', (req, res) => {
   const b = req.body ?? {};
   const patch: Partial<Settings> = {};
   if (b.mode !== undefined) {
-    check(['paused', 'scheduled', 'always'].includes(b.mode), 'Unknown operation mode.');
+    check(['paused', 'always'].includes(b.mode), 'Unknown operation mode.');
     patch.mode = b.mode;
   }
   if (b.timezone !== undefined) {
     check(validTimeZone(b.timezone), `"${b.timezone}" isn't a time zone. Use a name like Australia/Melbourne.`);
     patch.timezone = b.timezone;
   }
-  if (b.days !== undefined) {
-    patch.days = days(b.days);
-  }
-  for (const key of ['start', 'end'] as const) {
-    if (b[key] === undefined) continue;
-    patch[key] = time(b[key]);
-  }
+  check(b.days === undefined && b.start === undefined && b.end === undefined, 'Operating hours are set per agent host now: PUT /api/hosts/:id/schedule.');
   check(b.fiveHourMax === undefined && b.weeklyMax === undefined, 'Usage limits are set per subscription now: PUT /api/usage/limits/:connectionId.');
   if (b.apiRunCapUsd !== undefined) patch.apiRunCapUsd = num(b.apiRunCapUsd, 'API cap per run', 0, 1000);
   if (b.apiDailyCapUsd !== undefined) patch.apiDailyCapUsd = num(b.apiDailyCapUsd, 'API cap per day', 0, 10000);
@@ -181,7 +173,7 @@ apiRouter.put('/settings', (req, res) => {
   }
   const before = getSettings();
   const next = saveSettings(patch);
-  forgetBurndown(); // operating hours shape the burndown
+  forgetBurndown(); // the time zone shapes the burndown
   // Newly allowed authors may have open tickets that earlier syncs skipped.
   if (patch.authors && patch.authors.join() !== before.authors.join()) run('UPDATE repos SET synced_at = NULL');
   publish('settings');
@@ -291,6 +283,7 @@ apiRouter.put('/hosts/:id/schedule', (req, res) => {
     schedule.timezone = b.timezone;
   }
   run("UPDATE connections SET config = json_set(config, '$.schedule', json(?)) WHERE id = ?", JSON.stringify(schedule), id);
+  forgetBurndown(); // host schedules shape the burndown
   publish('connections');
   kick();
   res.json(hostViews().find((h) => h.id === id));
@@ -299,6 +292,7 @@ apiRouter.put('/hosts/:id/schedule', (req, res) => {
 apiRouter.delete('/hosts/:id/schedule', (req, res) => {
   const id = hostId(req);
   run("UPDATE connections SET config = json_remove(config, '$.schedule') WHERE id = ?", id);
+  forgetBurndown(); // host schedules shape the burndown
   publish('connections');
   kick();
   res.json(hostViews().find((h) => h.id === id));

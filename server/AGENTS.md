@@ -128,7 +128,7 @@ Add a schema change as a **new entry** at the end of `MIGRATIONS` in `db.ts`. Ne
 
 ## Testing
 
-- `test/workflow.test.ts`, `test/gates.test.ts`: the state machine, transitions, prompts, operating hours (including time zones and DST), allowance.
+- `test/workflow.test.ts`, `test/gates.test.ts`: the state machine, transitions, prompts, host schedules (including time zones and DST), allowance.
 - `test/pipeline.test.ts`: runner and sync end to end, with `vi.mock` replacing the provider factories (fake Docker host and GitHub).
 - `test/api.test.ts`: sign-in, lockout, validation, cross-site refusal (supertest).
 - `test/claude-stream.test.ts`: stream-json parsing, using shapes copied from real output.

@@ -423,6 +423,19 @@ export const MIGRATIONS = [
   INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
     SELECT 'task', model, effort, billing, 200, 120 FROM agent_classes WHERE name = 'implement';
   `,
+  `
+  -- The global Scheduled mode is gone (#194): its hours move onto every agent host without a schedule of its own,
+  -- in the instance's time zone, and the instance runs Always on.
+  UPDATE connections SET config = json_set(config, '$.schedule', json_object(
+      'days', json(COALESCE((SELECT value -> '$.days' FROM settings WHERE key = 'settings'), '[0,1,2,3,4,5,6]')),
+      'start', COALESCE((SELECT value ->> '$.start' FROM settings WHERE key = 'settings'), '00:00'),
+      'end', COALESCE((SELECT value ->> '$.end' FROM settings WHERE key = 'settings'), '00:00'),
+      'timezone', NULL))
+    WHERE kind = 'environment' AND json_type(config, '$.schedule') IS NULL
+      AND (SELECT value ->> '$.mode' FROM settings WHERE key = 'settings') = 'scheduled';
+  UPDATE settings SET value = json_set(value, '$.mode', 'always') WHERE key = 'settings' AND value ->> '$.mode' = 'scheduled';
+  UPDATE settings SET value = json_remove(value, '$.days', '$.start', '$.end') WHERE key = 'settings';
+  `,
 ];
 
 export let db: DatabaseSync;

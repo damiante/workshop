@@ -98,9 +98,9 @@ Resource use comes from a project's build and tests, not from the ticket's size,
 
 Each stage gets two attempts. After that, the ticket gets `workshop/failed`, a comment with the last error, and an alert; removing the label retries. A run that hits the usage limit is paused, not failed. Its volume, and with it the Claude session (`CLAUDE_CONFIG_DIR` is on the volume), are kept. It resumes with `claude --resume` on the same host once the window resets.
 
-### Operating hours use one explicit time zone
+### Host schedules use one explicit time zone
 
-"Host environment time" is ambiguous with several hosts, so hours are evaluated in one IANA time zone (default: the server's `TZ`). The top bar has three modes. **Scheduled** follows the hours. **Always on** ignores them (the requirements' override). **Paused** is a kill switch for new launches; Workshop starts paused. Agents that are already running always finish.
+"Host environment time" is ambiguous with several hosts, so schedules are evaluated in one IANA time zone (default: the server's `TZ`) unless a host sets its own. The top bar has two modes. **Always on** lets agents start (subject to every host's schedule). **Paused** is a kill switch for new launches; Workshop starts paused. Hours live on each agent host as a schedule. Agents that are already running always finish.
 
 ### API billing has dollar caps
 

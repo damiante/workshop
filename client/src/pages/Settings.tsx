@@ -6,7 +6,6 @@ import { api, useApi, useNow } from '../api.ts';
 import { ErrorNote, Panel } from '../components/ui.tsx';
 import { ago, clock } from '../format.ts';
 
-const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ORDERS: { value: TicketOrder; label: string }[] = [
   { value: 'updated-asc', label: 'Least recently updated first' },
   { value: 'updated-desc', label: 'Most recently updated first' },
@@ -166,7 +165,6 @@ export function SettingsPage() {
     setLimits({ ...limits, [connectionId]: { ...current, ...patch } });
     setSaved(false);
   };
-  const toggleDay = (d: number) => set({ days: draft.days.includes(d) ? draft.days.filter((x) => x !== d) : [...draft.days, d].sort() });
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -191,32 +189,13 @@ export function SettingsPage() {
     <div className="stack">
     <form className="stack" onSubmit={save}>
       <h1>Settings</h1>
-      <Panel title="Operating hours">
+      <Panel title="Time zone">
         <div className="panel-body stack">
-          <p className="small muted">
-            When the top bar is set to Scheduled, agents only start inside these hours. Agents already running always finish. Same start and end time means all day.
-          </p>
-          <div className="row" role="group" aria-label="Days">
-            {DAYS.map((name, d) => (
-              <label key={name} className="row" style={{ gap: 4 }}>
-                <input type="checkbox" checked={draft.days.includes(d)} onChange={() => toggleDay(d)} />
-                {name}
-              </label>
-            ))}
-          </div>
           <div className="fields">
-            <label className="field">
-              <span>Start</span>
-              <input type="time" value={draft.start} onChange={(e) => set({ start: e.target.value })} required />
-            </label>
-            <label className="field">
-              <span>End</span>
-              <input type="time" value={draft.end} onChange={(e) => set({ end: e.target.value })} required />
-              <span className="help">An end before the start runs overnight.</span>
-            </label>
             <label className="field">
               <span>Time zone</span>
               <input list="zones" value={draft.timezone} onChange={(e) => set({ timezone: e.target.value })} required />
+              <span className="help">Used for agent host schedules that don't set their own, the API daily cap and usage charts.</span>
               <datalist id="zones">
                 {ZONES.map((z) => (
                   <option key={z} value={z} />

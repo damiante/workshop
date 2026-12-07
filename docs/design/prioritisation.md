@@ -9,7 +9,7 @@ The config that feeds it:
 | Tickets to work on (`repos.selection`) | Repository settings | `all`, or only tickets labelled `workshop/nominated` |
 | Repository priority (`repos.priority`) | Repository settings | Higher goes first, across repositories. Default 0 |
 | Allowed authors | Settings and the repository | Tickets from anyone else are never queued |
-| Operation mode and hours | Settings | `paused` or outside hours holds every ticket that isn't pushed |
+| Operation mode | Settings | `paused` holds every ticket that isn't pushed |
 | Ticket order (`ticketOrder`) | Settings | The last tie-breaker: least or most recently updated, oldest or newest |
 | Push (`tickets.push`) | Ticket card | Goes first, and lifts the mode gate |
 | Prioritise (`tickets.prioritised`) | Ticket card | Goes ahead of everything not pushed, and pulls up what it depends on |
@@ -45,8 +45,8 @@ flowchart TD
     G2 -- no --> G3{GitHub rate limit<br/>used up?}
     G3 -- yes --> H3[GitHub's rate limit is used up]
     G3 -- no --> G4{"Pushed?"}
-    G4 -- no --> G4b{Paused, or outside<br/>operating hours?}
-    G4b -- yes --> H4[Workshop is paused /<br/>Outside operating hours]
+    G4 -- no --> G4b{Paused?}
+    G4b -- yes --> H4[Workshop is paused]
     G4b -- no --> G5
     G4 -- yes --> G5{"Merge agent step and the<br/>repo's merge lane is taken?"}
     G5 -- yes --> H5["Waits for #n to merge first"]

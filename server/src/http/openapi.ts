@@ -17,7 +17,7 @@ const enumOf = (...values: string[]): Schema => ({ type: 'string', enum: values 
 const schemas: Record<string, Schema> = {
   Error: object({ error: str }),
   Ok: object({ ok: bool }),
-  Mode: enumOf('paused', 'scheduled', 'always'),
+  Mode: enumOf('paused', 'always'),
   TicketOrder: enumOf('updated-asc', 'updated-desc', 'created-asc', 'created-desc'),
   Billing: enumOf('subscription', 'api'),
   Stage: enumOf('design', 'design-review', 'implement', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'),
@@ -28,9 +28,6 @@ const schemas: Record<string, Schema> = {
     mode: ref('Mode'),
     ticketOrder: ref('TicketOrder'),
     timezone: str,
-    days: array(int),
-    start: str,
-    end: str,
     apiRunCapUsd: num,
     apiDailyCapUsd: num,
     pollMinutes: int,
@@ -344,7 +341,6 @@ const schemas: Record<string, Schema> = {
   }),
   Overview: object({
     mode: ref('Mode'),
-    withinHours: bool,
     allowance: array(ref('AllowanceView')),
     running: array(ref('RunView')),
     publishWaiting: array(ref('RunView')),
@@ -357,7 +353,6 @@ const schemas: Record<string, Schema> = {
   }),
   StatusSummary: object({
     mode: ref('Mode'),
-    withinHours: bool,
     allowance: array(ref('AllowanceView')),
     openAlerts: int,
   }),
@@ -427,7 +422,7 @@ function operation(method: string, op: Op) {
 
 const paths: Record<string, Record<string, Op>> = {
   '/overview': { get: { summary: 'Status: mode, running agents, the front of the queue, hosts, allowance and open alerts.', ok: ref('Overview') } },
-  '/status': { get: { summary: 'Mode, operating hours, Claude allowance and the number of open alerts: what the top bar and sidebar show.', ok: ref('StatusSummary') } },
+  '/status': { get: { summary: 'Mode, Claude allowance and the number of open alerts: what the top bar and sidebar show.', ok: ref('StatusSummary') } },
   '/usage': { get: { summary: 'Claude allowance and limits per subscription, and today\'s API spend against the caps.', ok: ref('Usage') } },
   '/usage/limits/{connectionId}': {
     put: {

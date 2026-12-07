@@ -17,7 +17,7 @@ import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '
 import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
-import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, withinHours, type ClockState, type HostLoad } from './gates.ts';
+import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, resume, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
@@ -219,7 +219,6 @@ async function allocateOnce() {
   const queue = allocate(s, now);
   probeStale(queue);
   const nextClock: ClockState = {
-    withinHours: withinHours(s, new Date(now)),
     // The burndown's whole points: the meters move with the line.
     blocks: JSON.stringify(allowanceViews().map((a) => [a.connectionId, a.blockedUntil, a.burndown.ceiling === null ? null : Math.floor(a.burndown.ceiling)])),
     queue: JSON.stringify(queue.map((c) => [c.ticket.id, c.blockedBy])),
@@ -486,7 +485,7 @@ function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number
 const onPausedSubscription = (r: RunRow) => r.billing === 'subscription' && Boolean(getConnection(r.model_connection_id)?.paused);
 
 export function resumePaused(s: Settings, now: number) {
-  const modeReason = modeBlock(s, new Date(now));
+  const modeReason = modeBlock(s);
   const hosts = hostLoads();
   for (let r of all<RunRow>("SELECT * FROM runs WHERE status = 'paused'")) {
     if (onPausedSubscription(r)) {
@@ -814,7 +813,7 @@ type Ranked = Candidate & { priority: number; repoPriority: number; boosted: boo
 
 /** Every ticket Workshop could work on next, with the reason it's waiting (if any) but no host yet, in no order. */
 function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean }): Ranked[] {
-  const modeReason = opts.ignoreMode ? null : modeBlock(s, new Date(now));
+  const modeReason = opts.ignoreMode ? null : modeBlock(s);
   const spentToday = apiSpendSince(startOfDay(now, s.timezone));
   const repos = new Map(all<RepoRow>('SELECT * FROM repos').map((r) => [r.id, r]));
   const rows = all<TicketRow>(`${openTicketsSql} ORDER BY ${ORDER_SQL[s.ticketOrder] ?? ORDER_SQL['updated-asc']}, t.id`);
