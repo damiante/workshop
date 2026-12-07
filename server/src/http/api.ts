@@ -3,14 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router, type Request } from 'express';
 import { acceptDefault, agentViews, updateAgent } from '../agents.ts';
-import { allowanceOf, allowanceViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
+import { allowanceOf, allowanceViews, apiCapViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
 import type { AgentClassView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
-import { getConnection, hasSubscription, listConnections, modelsOf, setBurndown, setLimits } from '../providers/index.ts';
+import { getConnection, hasApiKey, hasSubscription, listConnections, modelsOf, setApiCaps, setBurndown, setLimits } from '../providers/index.ts';
 import { ACTIVE_STATUSES, getRun, logBus, readLog, runView, runViews, ticketRunViews } from '../runs.ts';
-import { pushRefusal, startOfDay, withinHours } from '../scheduler/gates.ts';
+import { pushRefusal, startOfDay } from '../scheduler/gates.ts';
 import { hostViews, kick, launchNow, MAX_TASK_PROMPT, newTask, queueView, refreshNow, resumeNow, startTaskRun, syncProgress, syncSoon, TASK_AGENT_ERROR } from '../scheduler/loop.ts';
 import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
@@ -59,7 +59,6 @@ apiRouter.get('/overview', (_req, res) => {
   const queue = queueView();
   const overview: Overview = {
     mode: s.mode,
-    withinHours: withinHours(s, new Date()),
     allowance: allowanceViews(),
     running: runViews("runs.status IN ('starting', 'running', 'publishing', 'paused') AND runs.publish_retry_at IS NULL"),
     publishWaiting: runViews("runs.status = 'publishing' AND runs.publish_retry_at IS NOT NULL"),
@@ -77,7 +76,6 @@ apiRouter.get('/status', (_req, res) => {
   const s = getSettings();
   const status: StatusSummary = {
     mode: s.mode,
-    withinHours: withinHours(s, new Date()),
     allowance: allowanceViews(),
     openAlerts: one<{ n: number }>('SELECT COUNT(*) AS n FROM alerts WHERE ack_at IS NULL')!.n,
   };
@@ -95,12 +93,11 @@ apiRouter.get('/usage/history', (req, res) => {
 });
 
 apiRouter.get('/usage', (_req, res) => {
-  const s = getSettings();
+  const dayStart = startOfDay(Date.now(), getSettings().timezone);
   const usage: Usage = {
     allowance: allowanceViews(),
-    apiSpendTodayUsd: apiSpendSince(startOfDay(Date.now(), s.timezone)),
-    apiRunCapUsd: s.apiRunCapUsd,
-    apiDailyCapUsd: s.apiDailyCapUsd,
+    apiSpendTodayUsd: apiSpendSince(dayStart),
+    apiCaps: apiCapViews(dayStart),
   };
   res.json(usage);
 });
@@ -120,6 +117,19 @@ apiRouter.put('/usage/limits/:connectionId', (req, res) => {
   // Launches and threshold-paused runs are reconsidered at once.
   kick();
   res.json(allowanceOf(c.id, c.name, limits));
+});
+
+/** An API key's own billing limits. */
+apiRouter.put('/usage/api-caps/:connectionId', (req, res) => {
+  const c = getConnection(Number(req.params.connectionId));
+  check(hasApiKey(c), "That isn't a Claude connection with an API key.", 404);
+  const b = req.body ?? {};
+  const caps = { ...c.apiCaps };
+  if (b.perRunUsd !== undefined) caps.perRunUsd = num(b.perRunUsd, 'Limit per run', 0, 1000);
+  if (b.dailyUsd !== undefined) caps.dailyUsd = num(b.dailyUsd, 'Limit per day', 0, 10000);
+  setApiCaps(c.id, caps);
+  kick();
+  res.json(apiCapViews(startOfDay(Date.now(), getSettings().timezone)).find((v) => v.connectionId === c.id));
 });
 
 apiRouter.get('/openapi.json', (_req, res) => {
@@ -145,23 +155,16 @@ apiRouter.put('/settings', (req, res) => {
   const b = req.body ?? {};
   const patch: Partial<Settings> = {};
   if (b.mode !== undefined) {
-    check(['paused', 'scheduled', 'always'].includes(b.mode), 'Unknown operation mode.');
+    check(['paused', 'always'].includes(b.mode), 'Unknown operation mode.');
     patch.mode = b.mode;
   }
   if (b.timezone !== undefined) {
     check(validTimeZone(b.timezone), `"${b.timezone}" isn't a time zone. Use a name like Australia/Melbourne.`);
     patch.timezone = b.timezone;
   }
-  if (b.days !== undefined) {
-    patch.days = days(b.days);
-  }
-  for (const key of ['start', 'end'] as const) {
-    if (b[key] === undefined) continue;
-    patch[key] = time(b[key]);
-  }
+  check(b.days === undefined && b.start === undefined && b.end === undefined, 'Operating hours are set per agent host now: PUT /api/hosts/:id/schedule.');
   check(b.fiveHourMax === undefined && b.weeklyMax === undefined, 'Usage limits are set per subscription now: PUT /api/usage/limits/:connectionId.');
-  if (b.apiRunCapUsd !== undefined) patch.apiRunCapUsd = num(b.apiRunCapUsd, 'API cap per run', 0, 1000);
-  if (b.apiDailyCapUsd !== undefined) patch.apiDailyCapUsd = num(b.apiDailyCapUsd, 'API cap per day', 0, 10000);
+  check(b.apiRunCapUsd === undefined && b.apiDailyCapUsd === undefined, 'API billing limits are set per connection now: PUT /api/usage/api-caps/:connectionId.');
   if (b.pollMinutes !== undefined) patch.pollMinutes = int(b.pollMinutes, 'Polling interval', 1, 60);
   if (b.ticketOrder !== undefined) {
     check(TICKET_ORDERS.includes(b.ticketOrder), 'Unknown ticket order.');
@@ -181,7 +184,7 @@ apiRouter.put('/settings', (req, res) => {
   }
   const before = getSettings();
   const next = saveSettings(patch);
-  forgetBurndown(); // operating hours shape the burndown
+  forgetBurndown(); // the time zone shapes the burndown
   // Newly allowed authors may have open tickets that earlier syncs skipped.
   if (patch.authors && patch.authors.join() !== before.authors.join()) run('UPDATE repos SET synced_at = NULL');
   publish('settings');
@@ -291,6 +294,7 @@ apiRouter.put('/hosts/:id/schedule', (req, res) => {
     schedule.timezone = b.timezone;
   }
   run("UPDATE connections SET config = json_set(config, '$.schedule', json(?)) WHERE id = ?", JSON.stringify(schedule), id);
+  forgetBurndown(); // host schedules shape the burndown
   publish('connections');
   kick();
   res.json(hostViews().find((h) => h.id === id));
@@ -299,6 +303,7 @@ apiRouter.put('/hosts/:id/schedule', (req, res) => {
 apiRouter.delete('/hosts/:id/schedule', (req, res) => {
   const id = hostId(req);
   run("UPDATE connections SET config = json_remove(config, '$.schedule') WHERE id = ?", id);
+  forgetBurndown(); // host schedules shape the burndown
   publish('connections');
   kick();
   res.json(hostViews().find((h) => h.id === id));

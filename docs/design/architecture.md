@@ -49,7 +49,7 @@ Each run is three containers sharing one volume:
 
 1. `prepare`: fetches the repository with a read-only token scoped to that one repository and valid for an hour. The token is never written to the volume. On a branch that already exists, it merges the base branch in, so fixes pushed to the base since the ticket started reach its later runs. The Code reviewer and Design adversary are left out, so they see the change as it was made. A conflicting merge is dropped and left for the Merge agent at merge time.
 2. `run`: Claude Code, as a non-root user, with permission prompts skipped. It has **no git credentials**.
-3. `publish`: commits anything left uncommitted, then pushes with a write token scoped to that one repository.
+3. `publish`: copies the agent's commits into a fresh repository, commits anything left uncommitted there and pushes with a write token scoped to that one repository. Nothing the agent left in `.git` (hooks, filters, config) runs while the token is present.
 
 The agent returns a result validated against a JSON schema (`--json-schema`). Workshop then applies every label, comment, branch, pull request and merge itself, through the provider interfaces. This keeps the state machine deterministic: no LLM can forget a label. It also limits what a prompt injection in issue text can do: the agent can't push anywhere or leak a GitHub token. And it keeps prompts provider-agnostic.
 
@@ -98,9 +98,9 @@ Resource use comes from a project's build and tests, not from the ticket's size,
 
 Each stage gets two attempts. After that, the ticket gets `workshop/failed`, a comment with the last error, and an alert; removing the label retries. A run that hits the usage limit is paused, not failed. Its volume, and with it the Claude session (`CLAUDE_CONFIG_DIR` is on the volume), are kept. It resumes with `claude --resume` on the same host once the window resets.
 
-### Operating hours use one explicit time zone
+### Host schedules use one explicit time zone
 
-"Host environment time" is ambiguous with several hosts, so hours are evaluated in one IANA time zone (default: the server's `TZ`). The top bar has three modes. **Scheduled** follows the hours. **Always on** ignores them (the requirements' override). **Paused** is a kill switch for new launches; Workshop starts paused. Agents that are already running always finish.
+"Host environment time" is ambiguous with several hosts, so schedules are evaluated in one IANA time zone (default: the server's `TZ`) unless a host sets its own. The top bar has two modes. **Always on** lets agents start (subject to every host's schedule). **Paused** is a kill switch for new launches; Workshop starts paused. Hours live on each agent host as a schedule. Agents that are already running always finish.
 
 ### API billing has dollar caps
 

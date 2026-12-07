@@ -16,7 +16,7 @@ import {
   windowProjection,
   type DrainWindow,
 } from './projection.ts';
-import { getConnection } from './providers/index.ts';
+import { getConnection, hasApiKey, listConnections } from './providers/index.ts';
 import type { RunRow } from './runs.ts';
 import { startOfDay } from './scheduler/gates.ts';
 import { getSettings } from './settings.ts';
@@ -285,7 +285,7 @@ export function usageHistory(range: UsageRange, timeZone: string, now = Date.now
   const api = pace('api');
   const subscription = pace('subscription');
   const todayUsd = apiSpendSince(dayStart);
-  const dailyCapUsd = getSettings().apiDailyCapUsd;
+  const dailyCapUsd = listConnections('model').filter(hasApiKey).reduce((n, c) => n + c.apiCaps.dailyUsd, 0);
 
   const allowance: AllowanceHistory[] = allowanceViews().map((v) => ({
     connectionId: v.connectionId,

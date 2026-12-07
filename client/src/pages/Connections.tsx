@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
-import type { ConnectionKind, ConnectionView, FieldDef, HostView, Installation, ProviderInfo, RepoAuthors, RepoView, ReworkOn, TestResult } from '../../../server/src/api-types.ts';
+import { DAYS, ZONES, draftOf, scheduleBody, scheduleSummary, type ScheduleDraft } from '../host-schedule.ts';
+import type { AllowanceView, ApiCapView, ConnectionKind, ConnectionView, FieldDef, HostView, Installation, Limits, ProviderInfo, RepoAuthors, RepoView, ReworkOn, TestResult, Usage } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
-import { DAYS, ZONES, draftOf, scheduleBody, scheduleSummary, type ScheduleDraft } from '../host-schedule.ts';
+import { money } from '../format.ts';
 import { repoChanges, type RepoDraft } from '../repo-settings.ts';
 
 const SECTIONS: { kind: ConnectionKind; title: string; blurb: string }[] = [
@@ -228,6 +229,127 @@ function HostScheduleForm({ host, onDone }: { host: HostView; onDone: () => void
           </button>
         )}
         <button type="button" disabled={busy} onClick={onDone}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+function LimitField({ label, help, value, max = 100, step = 1, onChange }: { label: string; help: string; value: number; max?: number; step?: number; onChange: (n: number) => void }) {
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <input type="number" min={0} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} required />
+      <span className="help">{help}</span>
+    </label>
+  );
+}
+
+/** One subscription's usage limits, and whether its weekly limit follows the burndown. */
+function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
+  const [draft, setDraft] = useState<(Limits & { burndown: boolean }) | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const current = draft ?? { ...a.limits, burndown: a.burndown.enabled };
+  const { ceiling, target } = a.burndown;
+  const edit = (patch: Partial<Limits & { burndown: boolean }>) => {
+    setDraft({ ...current, ...patch });
+    setSaved(false);
+  };
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await api(`/usage/limits/${a.connectionId}`, { method: 'PUT', body: current });
+      setDraft(null);
+      setSaved(true);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <form className="stack" style={{ gap: 8 }} onSubmit={save}>
+      <strong className="small">Subscription limits</strong>
+      <div className="fields">
+        <LimitField
+          label="5-hour limit (%)"
+          help="No new agents start on this subscription above this, and its running agents pause after their current step until usage drops back under it. Claude's own warning at 90% also holds them, so higher values have no effect."
+          value={current.fiveHour}
+          onChange={(n) => edit({ fiveHour: n })}
+        />
+        <LimitField
+          label="Weekly limit (%)"
+          help="No new agents start on this subscription above this, and its running agents pause after their current step until usage drops back under it."
+          value={current.weekly}
+          onChange={(n) => edit({ weekly: n })}
+        />
+      </div>
+      <div className="stack" style={{ gap: 4 }}>
+        <label className="row" style={{ gap: 6 }}>
+          <input type="checkbox" checked={current.burndown} onChange={(e) => edit({ burndown: e.target.checked })} />
+          Follow the weekly burndown
+        </label>
+        <span className="small muted">
+          Workshop raises this subscription's weekly limit through the week, so usage reaches about {target}% when it resets. Your weekly limit above still caps it: set it to 100% to let the
+          burndown decide. {ceiling === null ? 'Needs a reading from this week.' : `Now ${Math.round(ceiling)}%.`}
+          {current.burndown && current.weekly < target && ` Your weekly limit of ${current.weekly}% stops it first.`}
+        </span>
+      </div>
+      <ErrorNote error={error} />
+      <div className="row">
+        <button disabled={!draft || saving}>{saving ? 'Saving…' : 'Save limits'}</button>
+        {saved && <span className="small muted">Saved.</span>}
+      </div>
+    </form>
+  );
+}
+
+/** One API key's spend limits: per run, and per day. */
+function ApiLimits({ caps: v }: { caps: ApiCapView }) {
+  const [draft, setDraft] = useState<ApiCapView['caps'] | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const current = draft ?? v.caps;
+  const edit = (patch: Partial<ApiCapView['caps']>) => {
+    setDraft({ ...current, ...patch });
+    setSaved(false);
+  };
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await api(`/usage/api-caps/${v.connectionId}`, { method: 'PUT', body: current });
+      setDraft(null);
+      setSaved(true);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <form className="stack" style={{ gap: 8 }} onSubmit={save}>
+      <strong className="small">API billing limits</strong>
+      <div className="fields">
+        <LimitField label="Limit per run (USD)" help="A run on this key stops when it has spent this much." value={current.perRunUsd} max={1000} step={0.5} onChange={(n) => edit({ perRunUsd: n })} />
+        <LimitField
+          label="Limit per day (USD)"
+          help="API-billed agents stop starting on this key once today's runs reach this. The next key in your order takes over."
+          value={current.dailyUsd}
+          max={10000}
+          onChange={(n) => edit({ dailyUsd: n })}
+        />
+      </div>
+      <span className="small muted">Spent today: {money(v.spentTodayUsd)}.</span>
+      <ErrorNote error={error} />
+      <div className="row">
+        <button disabled={!draft || saving}>{saving ? 'Saving…' : 'Save limits'}</button>
+        {saved && <span className="small muted">Saved.</span>}
       </div>
     </form>
   );
@@ -608,11 +730,25 @@ function Repos() {
   );
 }
 
+/** The limits that apply to a Claude connection: a subscription's, an API key's, or both. */
+function ModelLimits({ usage, id }: { usage: Usage; id: number }) {
+  const allowance = usage.allowance.find((a) => a.connectionId === id);
+  const caps = usage.apiCaps.find((a) => a.connectionId === id);
+  if (!allowance && !caps) return null;
+  return (
+    <>
+      {allowance && <UsageLimits allowance={allowance} />}
+      {caps && <ApiLimits caps={caps} />}
+    </>
+  );
+}
+
 export function Connections() {
   const { data: providers } = useApi<ProviderInfo[]>('/providers');
   const { data: connections, error } = useApi<ConnectionView[]>('/connections', ['connections']);
   const { data: hosts } = useApi<HostView[]>('/hosts', ['connections']);
   const [params, setParams] = useSearchParams();
+  const usage = useApi<Usage>('/usage', ['allowance', 'connections']);
   const [editing, setEditing] = useState<{ provider: ProviderInfo; connection?: ConnectionView } | null>(null);
   if (!providers || !connections) return <ErrorNote error={error} />;
 
@@ -663,7 +799,13 @@ export function Connections() {
                     {...(section.kind === 'model' && items.length > 1 ? { rank: i, last: i === items.length - 1, onMove: (by: -1 | 1) => move(items, i, by) } : {})}
                     provider={providerFor(c.provider)}
                     onEdit={() => setEditing({ provider: providerFor(c.provider), connection: c })}
-                    extra={c.provider === 'github' && c.config.auth !== 'token' ? <Installations connection={c} /> : undefined}
+                    extra={
+                      c.provider === 'github' && c.config.auth !== 'token' ? (
+                        <Installations connection={c} />
+                      ) : c.kind === 'model' && usage.data ? (
+                        <ModelLimits usage={usage.data} id={c.id} />
+                      ) : undefined
+                    }
                   />
                 ))}
               </ul>

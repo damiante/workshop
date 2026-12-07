@@ -2,20 +2,13 @@
 
 export type Topic = 'runs' | 'tickets' | 'alerts' | 'connections' | 'settings' | 'allowance' | 'repos' | 'agents' | 'tokens' | 'media' | 'activity' | 'sync' | 'tasks';
 
-export type Mode = 'paused' | 'scheduled' | 'always';
+export type Mode = 'paused' | 'always';
 
 export type TicketOrder = 'updated-asc' | 'updated-desc' | 'created-asc' | 'created-desc';
 
 export interface Settings {
   mode: Mode;
   timezone: string;
-  /** 0 = Sunday … 6 = Saturday */
-  days: number[];
-  /** 'HH:MM'. start === end means all day; start > end spans midnight. */
-  start: string;
-  end: string;
-  apiRunCapUsd: number;
-  apiDailyCapUsd: number;
   pollMinutes: number;
   /** GitHub logins whose tickets Workshop acts on. */
   authors: string[];
@@ -559,7 +552,6 @@ export interface AlertView {
 
 export interface Overview {
   mode: Mode;
-  withinHours: boolean;
   allowance: AllowanceView[];
   /** Runs using an agent slot, plus paused ones. */
   running: RunView[];
@@ -577,17 +569,29 @@ export interface Overview {
 
 export interface StatusSummary {
   mode: Mode;
-  withinHours: boolean;
   allowance: AllowanceView[];
   /** Unacknowledged alerts. */
   openAlerts: number;
 }
 
+/** What an API key's runs may spend. */
+export interface ApiCaps {
+  perRunUsd: number;
+  dailyUsd: number;
+}
+
+export interface ApiCapView {
+  connectionId: number;
+  connectionName: string;
+  caps: ApiCaps;
+  spentTodayUsd: number;
+}
+
 export interface Usage {
   allowance: AllowanceView[];
+  /** Today's API spend over every connection. */
   apiSpendTodayUsd: number;
-  apiRunCapUsd: number;
-  apiDailyCapUsd: number;
+  apiCaps: ApiCapView[];
 }
 
 export interface SpendTotals {
