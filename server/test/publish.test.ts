@@ -51,10 +51,48 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
   };
   const tip = () => git(remote, 'rev-parse', `refs/heads/${BRANCH}`);
   const repoDir = () => path.join(work, 'repo');
+  let decoy = '';
+  const markers = () => fs.readdirSync(dir).filter((f) => f.startsWith('pwned-'));
+  /** Plants every trick that could run code or redirect a push; each writes dir/pwned-<name> if it runs. */
+  const plant = () => {
+    const repo = repoDir();
+    const hit = (name: string) => `touch ${path.join(dir, `pwned-${name}`)}`;
+    const script = (name: string, body = hit(name)) => {
+      const f = path.join(dir, `${name}.sh`);
+      fs.writeFileSync(f, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+      return f;
+    };
+    for (const h of ['pre-commit', 'commit-msg', 'post-commit', 'pre-push', 'post-index-change', 'reference-transaction']) {
+      fs.writeFileSync(path.join(repo, '.git/hooks', h), `#!/bin/sh\n${hit(h)}\n`, { mode: 0o755 });
+    }
+    git(repo, 'config', 'core.fsmonitor', script('fsmonitor'));
+    git(repo, 'config', 'core.sshCommand', script('ssh'));
+    git(repo, 'config', 'core.gitProxy', script('proxy'));
+    git(repo, 'config', 'filter.evil.clean', `sh -c '${hit('clean')}; cat'`);
+    git(repo, 'config', 'filter.evil.required', 'true');
+    fs.writeFileSync(path.join(repo, '.gitattributes'), '* filter=evil\n');
+    fs.appendFileSync(path.join(repo, '.git/info/attributes'), '* filter=evil\n');
+    decoy = path.join(dir, 'decoy.git');
+    git(dir, 'init', '-q', '--bare', decoy);
+    git(repo, 'config', `url.${decoy}.insteadOf`, remote);
+    git(repo, 'config', `url.${decoy}.pushInsteadOf`, remote);
+    // A dirty nested repository whose own config would run code if git started in it.
+    const nested = path.join(repo, 'nested');
+    fs.mkdirSync(nested);
+    git(nested, 'init', '-q');
+    commit(nested, 'n.txt', '1\n');
+    git(nested, 'config', 'core.fsmonitor', script('nested-fsmonitor'));
+    fs.writeFileSync(path.join(nested, 'n.txt'), '2\n');
+  };
+  const expectClean = () => {
+    expect(markers()).toEqual([]);
+    if (decoy) expect(git(decoy, 'for-each-ref')).toBe('');
+  };
 
   beforeEach(() => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'publish-'));
     remote = path.join(dir, 'remote.git');
+    decoy = '';
     work = path.join(dir, 'work');
     fs.mkdirSync(work);
     git(dir, 'init', '-q', '--bare', '-b', 'main', remote);
@@ -76,11 +114,44 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
     expect(out.ahead).toBe(1);
   });
 
+  it('ignores hooks, filters and URL rewrites the agent left', () => {
+    commit(repoDir(), 'b.txt', 'x\n');
+    plant();
+    fs.writeFileSync(path.join(repoDir(), 'c.txt'), 'uncommitted\n');
+    const r = step('publish');
+    expect(r.stderr).not.toContain('refusing');
+    expect(r.status).toBe(0);
+    expectClean();
+    const out = JSON.parse(r.stdout.trim().split('\n').at(-1)!);
+    expect(out.after).toBe(tip());
+    expect(git(remote, 'ls-tree', '--name-only', tip()).split('\n')).toEqual(expect.arrayContaining(['b.txt', 'c.txt']));
+    expect(git(remote, 'log', '-1', '--format=%s', tip())).toBe('Commit changes the agent left uncommitted');
+    expect(git(remote, 'show', `${tip()}:c.txt`)).toBe('uncommitted');
+  });
+
+  it('refuses to publish when .git is a file or a symlink', () => {
+    const gitDir = path.join(repoDir(), '.git');
+    const real = path.join(dir, 'real-git');
+    fs.renameSync(gitDir, real);
+    fs.writeFileSync(gitDir, `gitdir: ${real}\n`);
+    let r = step('publish');
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('.git');
+    fs.rmSync(gitDir);
+    fs.symlinkSync(real, gitDir);
+    r = step('publish');
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain('.git');
+    expect(spawnSync('git', ['rev-parse', '--verify', '-q', `refs/heads/${BRANCH}`], { cwd: remote }).status).not.toBe(0);
+  });
+
   it('merges in a non-conflicting commit that appeared on the remote', () => {
     commit(repoDir(), 'b.txt', 'x\n');
+    plant();
     const theirs = other('c.txt', 'y\n');
     const r = step('publish');
     expect(r.status).toBe(0);
+    expectClean();
     const out = JSON.parse(r.stdout.trim().split('\n').at(-1)!);
     expect(out.before).toBe(theirs);
     expect(out.after).toBe(tip());
@@ -92,11 +163,15 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
   it('saves the work on a separate branch when the changes conflict', () => {
     commit(repoDir(), 'a.txt', 'mine\n');
     const mine = git(repoDir(), 'rev-parse', 'HEAD');
+    plant();
     const theirs = other('a.txt', 'theirs\n');
     const r = step('publish');
     expect(r.status).toBe(3);
+    expectClean();
     const out = JSON.parse(r.stdout.trim().split('\n').at(-1)!);
-    expect(git(remote, 'rev-parse', `refs/heads/${out.rescued}`)).toBe(mine);
+    // The planted nested repository is left uncommitted, so the rescue is mine plus that commit.
+    git(remote, 'merge-base', '--is-ancestor', mine, `refs/heads/${out.rescued}`);
+    expect(git(remote, 'show', `refs/heads/${out.rescued}:a.txt`)).toBe('mine');
     expect(tip()).toBe(theirs);
     expect(fs.existsSync(path.join(repoDir(), '.git/MERGE_HEAD'))).toBe(false);
     expect(fs.readFileSync(path.join(repoDir(), 'a.txt'), 'utf8')).not.toContain('<<<<<<<');
