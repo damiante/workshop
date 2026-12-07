@@ -365,6 +365,10 @@ export interface TaskSummary {
   branch: string;
   /** Set once Workshop pushed the branch with commits on it. */
   branchUrl: string | null;
+  /** Workshop opens or updates a pull request when a run pushes commits. */
+  openPullRequest: boolean;
+  /** The pull request Workshop opened for the branch, if any. */
+  pullRequestUrl: string | null;
   createdAt: number;
   updatedAt: number;
   /** How many agents have run on the task. */

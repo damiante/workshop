@@ -5,7 +5,7 @@ import { api, useApi, useNow } from '../api.ts';
 import { Markdown } from '../components/Markdown.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
 import { AGENT_LABEL, clock, duration, isActive, taskState } from '../format.ts';
-import { AgentSelect, BrowserBox } from './Tasks.tsx';
+import { AgentSelect, BrowserBox, PullRequestBox } from './Tasks.tsx';
 
 const SEVERITY: Record<Finding['severity'], string> = { severe: 'Severe', moderate: 'Moderate', minor: 'Minor' };
 
@@ -133,6 +133,13 @@ export function Task() {
       .finally(() => setBusy(false));
   };
 
+  const setOpenPr = (openPullRequest: boolean) => {
+    setBusy(true);
+    api<TaskView>(`/tasks/${t.id}/open-pull-request`, { method: 'PUT', body: { openPullRequest } })
+      .then(() => setProblem(null), (err: Error) => setProblem(err.message))
+      .finally(() => setBusy(false));
+  };
+
   return (
     <div className="stack">
       <div className="spread">
@@ -147,6 +154,11 @@ export function Task() {
           </div>
         </div>
         <div className="row">
+          {t.pullRequestUrl && (
+            <a className="button" href={t.pullRequestUrl} target="_blank" rel="noreferrer">
+              View pull request
+            </a>
+          )}
           {t.branchUrl && (
             <a className="button" href={t.branchUrl} target="_blank" rel="noreferrer">
               View branch
@@ -163,6 +175,10 @@ export function Task() {
           )}
         </div>
       </div>
+      <PullRequestBox checked={t.openPullRequest} onChange={setOpenPr} disabled={busy} />
+      <p className="small muted" style={{ marginTop: -8 }}>
+        Opens when a run pushes new commits; turning it on doesn't open one for commits already pushed.
+      </p>
       <ErrorNote error={problem} />
       <Panel title="Description">
         <p className="prompt panel-body">{t.body}</p>
