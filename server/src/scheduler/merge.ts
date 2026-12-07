@@ -2,7 +2,7 @@ import { raiseAlert } from '../alerts.ts';
 import { run } from '../db.ts';
 import { publish } from '../events.ts';
 import { deleteMedia } from '../media.ts';
-import type { MergeRules } from '../providers/types.ts';
+import type { MergeRules, PullRequestState } from '../providers/types.ts';
 import { getSettings } from '../settings.ts';
 import { branchOf, editLabels, followUpsOf, getRepo, labelsOf, repoRef, rescueOf, sourceFor, vcsFor, type TicketRow } from '../tickets.ts';
 import { label, moveTo } from '../workflow/labels.ts';
@@ -11,9 +11,41 @@ import { raiseFollowUps } from './raise.ts';
 
 const setPrStatus = (t: TicketRow, status: string) => run('UPDATE tickets SET pr_status = ? WHERE id = ?', status, t.id);
 
+/** The commits an outside pull request's approval may rest on: the one you reviewed and the head Workshop may merge. */
+export const reviewedCommits = (t: TicketRow): string[] => [...new Set([t.reviewed_sha ?? t.approved_sha!, t.approved_sha!])];
+
+/**
+ * Whether `headSha` is a head of an outside pull request Workshop may merge: the approved commit, or Workshop's own
+ * update on top of it (then the approved commit moves there).
+ */
+export async function trustHead(t: TicketRow, headSha: string): Promise<boolean> {
+  if (headSha === t.approved_sha) return true;
+  const repo = getRepo(t.repo_id)!;
+  if (!(await vcsFor(repo).isOwnUpdate(repoRef(repo), headSha, t.approved_sha!))) return false;
+  run('UPDATE tickets SET approved_sha = ? WHERE id = ?', headSha, t.id);
+  t.approved_sha = headSha;
+  return true;
+}
+
+/** Takes Workshop's labels off an outside pull request and drops its row. Nothing else on GitHub is touched. */
+export async function dropOutsidePull(t: TicketRow) {
+  await editLabels(t, [], labelsOf(t).filter((l) => l.startsWith('workshop/'))).catch((err) => console.warn(`Couldn't clear the labels of ${t.number}: ${(err as Error).message}`));
+  run('DELETE FROM tickets WHERE id = ?', t.id);
+  publish('tickets');
+  deleteMedia(t.id);
+}
+
 /** PR merged (by Workshop or by you): close the ticket, clear Workshop's stage labels and delete its branches. */
 export async function finishMerged(t: TicketRow) {
   const repo = getRepo(t.repo_id)!;
+  if (t.kind === 'pr') {
+    // Someone else's pull request: no issue to close, and their branch (or fork) stays.
+    await editLabels(t, [], [...moveTo(labelsOf(t), null).remove, label.running]);
+    run("UPDATE tickets SET state = 'closed', pr_status = 'merged' WHERE id = ?", t.id);
+    publish('tickets');
+    deleteMedia(t.id);
+    return;
+  }
   if (t.state !== 'closed') await sourceFor(repo).close(repoRef(repo), t.number);
   await editLabels(t, [], [...moveTo(labelsOf(t), null).remove, label.running]);
   run("UPDATE tickets SET state = 'closed', pr_status = 'merged', follow_ups = NULL WHERE id = ?", t.id);
@@ -30,6 +62,7 @@ export async function finishMerged(t: TicketRow) {
 
 /** You closed the pull request without merging: close the issue as not planned. Reopening it starts again. */
 export async function stopAfterClosedPr(t: TicketRow) {
+  if (t.kind === 'pr') return dropOutsidePull(t);
   const repo = getRepo(t.repo_id)!;
   await editLabels(t, [], [...moveTo(labelsOf(t), null).remove, label.running, label.needsInfo]);
   await sourceFor(repo).close(repoRef(repo), t.number, 'not_planned');
@@ -45,6 +78,7 @@ export async function stopAfterClosedPr(t: TicketRow) {
 
 /** You closed the issue: close Workshop's open pull request, delete its branch and clear its labels. */
 export async function cleanUpClosedIssue(t: TicketRow) {
+  if (t.kind === 'pr') return dropOutsidePull(t);
   const repo = getRepo(t.repo_id)!;
   const vcs = vcsFor(repo);
   const ref = repoRef(repo);
@@ -144,6 +178,62 @@ async function finishPush(t: TicketRow, commit: { sha: string; url: string }, fo
 }
 
 /**
+ * A pull request someone else opened, approved by you: merged through the API like Workshop's own, but only the
+ * commit you approved (or Workshop's own update of it) is ever merged. Conflicts wait: the Merge agent can't take
+ * these yet. Nothing here asks the contributor for a review or moves the row back.
+ */
+async function advanceOutside(t: TicketRow, number: number, pr: PullRequestState): Promise<'merged' | 'agent' | 'waiting'> {
+  const repo = getRepo(t.repo_id)!;
+  const vcs = vcsFor(repo);
+  const ref = repoRef(repo);
+  if (!(await trustHead(t, pr.headSha))) {
+    await dropOutsidePull(t);
+    return 'waiting';
+  }
+  // pr.decision counts a comment review from you as changes under a token; here only a real review of these commits counts.
+  if (!(await vcs.approvedBy(ref, number, reviewedCommits(t), getSettings().authors))) {
+    await dropOutsidePull(t);
+    return 'waiting';
+  }
+  setPrStatus(t, pr.mergeable);
+  const sha = t.approved_sha!;
+  switch (pr.mergeable) {
+    case 'clean': {
+      const result = await vcs.merge(ref, number, sha);
+      if (result.merged) {
+        await finishMerged(t);
+        return 'merged';
+      }
+      raiseAlert('warning', 'merge-failed', `Couldn't merge ${repo.full_name}#${number}: ${result.message}`, `ticket:${t.id}`);
+      return 'waiting';
+    }
+    case 'conflict':
+      return 'agent';
+    case 'behind': {
+      if (t.head_repo === null || t.maintainer_can_modify === 1) {
+        try {
+          await vcs.updateBranch(ref, number, sha);
+          return 'waiting'; // the new head is trusted when it shows up
+        } catch (err) {
+          console.warn(`Couldn't update ${repo.full_name}#${number}: ${(err as Error).message}`);
+        }
+      }
+      if (t.update_requested_sha !== sha) {
+        await vcs.commentOnPullRequest(
+          ref,
+          number,
+          `This pull request is behind \`${repo.default_branch}\` and Workshop can't update it. Please merge \`${repo.default_branch}\` into your branch; you'll need a fresh approval afterwards.`,
+        );
+        run('UPDATE tickets SET update_requested_sha = ? WHERE id = ?', sha, t.id);
+      }
+      return 'waiting';
+    }
+    default:
+      return 'waiting'; // blocked: waits for checks or for you, nobody is asked; or GitHub is still computing
+  }
+}
+
+/**
  * Moves an approved ticket (or any, with merge without review) towards merged without an LLM where possible.
  * Returns 'agent' when only the Merge agent can help (conflicts).
  */
@@ -167,6 +257,7 @@ export async function advanceMerge(t: TicketRow): Promise<'merged' | 'agent' | '
     await stopAfterClosedPr(t);
     return 'waiting';
   }
+  if (t.kind === 'pr') return advanceOutside(t, number, pr);
   setPrStatus(t, pr.mergeable);
   // With merge without review, nothing else stops a merge, so requested changes are checked here.
   if (repo.merge_without_review && pr.decision === 'changes_requested') {
