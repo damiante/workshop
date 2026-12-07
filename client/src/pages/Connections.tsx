@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
-import type { ConnectionKind, ConnectionView, FieldDef, Installation, ProviderInfo, RepoAuthors, RepoView, ReworkOn, TestResult } from '../../../server/src/api-types.ts';
+import type { ConnectionKind, ConnectionView, FieldDef, HostView, Installation, ProviderInfo, RepoAuthors, RepoView, ReworkOn, TestResult } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
+import { DAYS, ZONES, draftOf, scheduleBody, scheduleSummary, type ScheduleDraft } from '../host-schedule.ts';
 import { repoChanges, type RepoDraft } from '../repo-settings.ts';
 
 const SECTIONS: { kind: ConnectionKind; title: string; blurb: string }[] = [
@@ -172,8 +173,69 @@ function Installations({ connection }: { connection: ConnectionView }) {
   );
 }
 
-export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInfo; onEdit: () => void; extra?: ReactNode; rank?: number; onMove?: (by: -1 | 1) => Promise<unknown>; last?: boolean }) {
-  const { c, provider, onEdit, extra, rank, onMove, last } = props;
+function HostScheduleForm({ host, onDone }: { host: HostView; onDone: () => void }) {
+  const [draft, setDraft] = useState<ScheduleDraft>(() => draftOf(host.schedule));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const set = (patch: Partial<ScheduleDraft>) => setDraft({ ...draft, ...patch });
+  const toggleDay = (d: number) => set({ days: draft.days.includes(d) ? draft.days.filter((x) => x !== d) : [...draft.days, d].sort() });
+  const run = (request: Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    request.then(onDone, (e: Error) => { setError(e.message); setBusy(false); });
+  };
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    run(api(`/hosts/${host.id}/schedule`, { method: 'PUT', body: scheduleBody(draft) }));
+  };
+  return (
+    <form className="stack" onSubmit={save}>
+      <div className="row" role="group" aria-label="Days">
+        {DAYS.map((name, d) => (
+          <label key={name} className="row" style={{ gap: 4 }}>
+            <input type="checkbox" checked={draft.days.includes(d)} onChange={() => toggleDay(d)} />
+            {name}
+          </label>
+        ))}
+      </div>
+      <div className="fields">
+        <label className="field">
+          <span>Start</span>
+          <input type="time" value={draft.start} onChange={(e) => set({ start: e.target.value })} required />
+        </label>
+        <label className="field">
+          <span>End</span>
+          <input type="time" value={draft.end} onChange={(e) => set({ end: e.target.value })} required />
+          <span className="help">An end before the start runs overnight.</span>
+        </label>
+        <label className="field">
+          <span>Time zone</span>
+          <input list={`zones-${host.id}`} value={draft.timezone} placeholder="Instance time zone" onChange={(e) => set({ timezone: e.target.value })} />
+          <datalist id={`zones-${host.id}`}>
+            {ZONES.map((z) => (
+              <option key={z} value={z} />
+            ))}
+          </datalist>
+          <span className="help">Leave empty to use the time zone in Settings.</span>
+        </label>
+      </div>
+      <ErrorNote error={error} />
+      <div className="row">
+        <button className="primary" type="submit" disabled={busy}>Save schedule</button>
+        {host.schedule && (
+          <button type="button" disabled={busy} onClick={() => run(api(`/hosts/${host.id}/schedule`, { method: 'DELETE' }))}>
+            Remove schedule
+          </button>
+        )}
+        <button type="button" disabled={busy} onClick={onDone}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInfo; onEdit: () => void; extra?: ReactNode; rank?: number; onMove?: (by: -1 | 1) => Promise<unknown>; last?: boolean; host?: HostView }) {
+  const { c, provider, onEdit, extra, rank, onMove, last, host } = props;
+  const [editingSchedule, setEditingSchedule] = useState(false);
   const [test, setTest] = useState<TestResult | null>(null);
   const [busy, setBusy] = useState(false);
   const check = () => {
@@ -219,6 +281,15 @@ export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInf
       </div>
       {isHost && <span className="small muted">Host ID <code>{c.id}</code></span>}
       {isHost && !available && <span className="small muted">Switched off: no new agents start here. Running agents carry on.</span>}
+      {isHost && host && !host.schedule && <span className="small muted">No schedule: new agents can start any time.</span>}
+      {isHost && host?.schedule && (
+        <>
+          <Status tone={host.inSchedule ? 'ok' : 'idle'}>{host.inSchedule ? 'Inside its schedule' : 'Outside its schedule'}</Status>
+          <span className="small muted">
+            New agents start {scheduleSummary(host.schedule)}.{!host.inSchedule && ' No new agents start here until it opens. Running agents carry on.'}
+          </span>
+        </>
+      )}
       {c.kind === 'model' && c.paused && (
         <span className="small muted">Paused: subscription agents use your other subscriptions, and running ones move over after their current step. API-billed agents still use its API key. Its settings are kept.</span>
       )}
@@ -226,6 +297,7 @@ export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInf
       {credentials && <span className="small muted">{credentials}</span>}
       {c.status === 'error' && c.error && <span className="small error-text">{c.error}</span>}
       {test && <span className={`small ${test.ok ? '' : 'error-text'}`}>{test.message}</span>}
+      {isHost && host && editingSchedule && <HostScheduleForm host={host} onDone={() => setEditingSchedule(false)} />}
       {extra}
       <div className="row">
         <button onClick={check} disabled={busy}>
@@ -235,6 +307,9 @@ export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInf
           <button onClick={toggle} disabled={toggling}>
             {available ? 'Switch off' : 'Switch on'}
           </button>
+        )}
+        {isHost && host && (
+          <button onClick={() => setEditingSchedule(!editingSchedule)}>{host.schedule ? 'Edit schedule' : 'Set schedule'}</button>
         )}
         {canPause && (
           <button onClick={pause} disabled={toggling}>
@@ -536,6 +611,7 @@ function Repos() {
 export function Connections() {
   const { data: providers } = useApi<ProviderInfo[]>('/providers');
   const { data: connections, error } = useApi<ConnectionView[]>('/connections', ['connections']);
+  const { data: hosts } = useApi<HostView[]>('/hosts', ['connections']);
   const [params, setParams] = useSearchParams();
   const [editing, setEditing] = useState<{ provider: ProviderInfo; connection?: ConnectionView } | null>(null);
   if (!providers || !connections) return <ErrorNote error={error} />;
@@ -583,6 +659,7 @@ export function Connections() {
                   <ConnectionItem
                     key={c.id}
                     c={c}
+                    {...(c.kind === 'environment' ? { host: hosts?.find((h) => h.id === c.id) } : {})}
                     {...(section.kind === 'model' && items.length > 1 ? { rank: i, last: i === items.length - 1, onMove: (by: -1 | 1) => move(items, i, by) } : {})}
                     provider={providerFor(c.provider)}
                     onEdit={() => setEditing({ provider: providerFor(c.provider), connection: c })}

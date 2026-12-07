@@ -5,15 +5,14 @@ import { TOKEN_LIFETIMES } from '../access.ts';
 import { api, useApi, useNow } from '../api.ts';
 import { ErrorNote, Panel } from '../components/ui.tsx';
 import { ago, clock } from '../format.ts';
+import { DAYS, ZONES } from '../host-schedule.ts';
 
-const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const ORDERS: { value: TicketOrder; label: string }[] = [
   { value: 'updated-asc', label: 'Least recently updated first' },
   { value: 'updated-desc', label: 'Most recently updated first' },
   { value: 'created-asc', label: 'Oldest first' },
   { value: 'created-desc', label: 'Newest first' },
 ];
-const ZONES = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
 
 function NumberField({ label, help, value, min, max, step = 1, onChange }: { label: string; help?: ReactNode; value: number; min: number; max: number; step?: number; onChange: (n: number) => void }) {
   return (
