@@ -33,7 +33,7 @@ const toMinutes = (hhmm: string) => {
 };
 
 /** start === end means all day; start > end spans midnight and belongs to the day it starts on. */
-export function withinHours(s: Pick<Settings, 'days' | 'start' | 'end' | 'timezone'>, now: Date): boolean {
+export function withinHours(s: Omit<HostSchedule, 'timezone'> & { timezone: string }, now: Date): boolean {
   const { day, minutes } = localTime(now, s.timezone);
   const start = toMinutes(s.start);
   const end = toMinutes(s.end);
@@ -47,10 +47,8 @@ export function hostInSchedule(schedule: HostSchedule | null | undefined, timeZo
   return !schedule || withinHours({ ...schedule, timezone: schedule.timezone ?? timeZone }, now);
 }
 
-export function modeBlock(s: Settings, now: Date): string | null {
-  if (s.mode === 'paused') return 'Workshop is paused';
-  if (s.mode === 'scheduled' && !withinHours(s, now)) return 'Outside operating hours';
-  return null;
+export function modeBlock(s: Pick<Settings, 'mode'>): string | null {
+  return s.mode === 'paused' ? 'Workshop is paused' : null;
 }
 
 export function formatTime(ms: number, timeZone: string, now = Date.now()): string {
@@ -288,7 +286,6 @@ export function pushRefusal(t: { labels: string[]; open: boolean; running: boole
 
 /** What changes with the clock alone, as fingerprints: compared between ticks to know what to announce. */
 export interface ClockState {
-  withinHours: boolean;
   blocks: string;
   queue: string;
   hosts: string;
@@ -298,7 +295,6 @@ export interface ClockState {
 export function clockTopics(prev: ClockState | null, next: ClockState): Topic[] {
   if (!prev) return [];
   const out: Topic[] = [];
-  if (prev.withinHours !== next.withinHours) out.push('settings');
   if (prev.blocks !== next.blocks) out.push('allowance');
   if (prev.queue !== next.queue) out.push('tickets');
   if (prev.hosts !== next.hosts) out.push('connections');
