@@ -61,6 +61,7 @@ apiRouter.get('/overview', (_req, res) => {
     mode: s.mode,
     allowance: allowanceViews(),
     running: runViews("runs.status IN ('starting', 'running', 'publishing', 'paused') AND runs.publish_retry_at IS NULL"),
+    queuedRuns: runViews("runs.status = 'queued'").reverse(),
     publishWaiting: runViews("runs.status = 'publishing' AND runs.publish_retry_at IS NOT NULL"),
     needsYou: waiting.filter((t) => !t.dismissed),
     dismissed: waiting.filter((t) => t.dismissed),

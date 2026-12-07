@@ -10,7 +10,7 @@ import { LiveStream } from '../live.ts';
 import { addEntry, emptyTranscript, type Item, type Transcript } from '../transcript.ts';
 import { diffText } from './TicketTotals.tsx';
 
-const ACTIVE = ['starting', 'running', 'publishing', 'paused'];
+const ACTIVE = ['queued', 'starting', 'running', 'publishing', 'paused'];
 
 function ItemView({ item }: { item: Item }) {
   switch (item.kind) {
@@ -197,8 +197,11 @@ export function RunView() {
       .finally(() => setBusy(false));
   };
   const task = run.task;
+  const queued = run.status === 'queued';
   const stop = () => {
-    const question = task
+    const question = queued
+      ? 'Cancel this agent? It hasn’t started yet. The task stays open.'
+      : task
       ? 'Stop this agent? Its work is discarded unless it was already pushed. The task stays open.'
       : 'Stop this run? The ticket gets the workshop/failed label, so it won’t start again until you remove it.';
     if (!confirm(question)) return;
@@ -273,7 +276,7 @@ export function RunView() {
           )}
           {active && (
             <button className="danger" onClick={stop}>
-              Stop
+              {queued ? 'Cancel' : 'Stop'}
             </button>
           )}
         </div>
@@ -282,10 +285,13 @@ export function RunView() {
         <Status tone={status.tone}>{status.label}</Status>
         <span>{run.model}</span>
         <span>{run.billing === 'api' ? 'API billing' : 'Subscription'}</span>
-        <span>{run.environment ?? 'Removed host'}</span>
+        {!queued && <span>{run.environment ?? 'Removed host'}</span>}
         <span>
-          Started {clock(run.startedAt)}, {active ? `running ${duration(run.startedAt, now)}` : `took ${duration(run.startedAt, run.endedAt ?? now)}`}
+          {queued
+            ? `Queued ${clock(run.startedAt)}, waiting ${duration(run.startedAt, now)}`
+            : `Started ${clock(run.startedAt)}, ${active ? `running ${duration(run.startedAt, now)}` : `took ${duration(run.startedAt, run.endedAt ?? now)}`}`}
         </span>
+        {queued && run.queueReason && <span>Waiting: {run.queueReason}</span>}
         {run.attempt > 1 && <span>Attempt {run.attempt}</span>}
         {run.turns !== null && !active && <span>{run.turns} turns</span>}
         {run.diff && <span title="The ticket's branch against the default branch after this run's push">{diffText(run.diff)}</span>}

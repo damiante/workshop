@@ -1104,6 +1104,46 @@ describe('tasks', () => {
     expect(again.body.closed).toBe(true);
   });
 
+  it('queues a run when no host is free and answers 202 with it', async () => {
+    const key = createConnection('model', 'anthropic', 'Tasks key', {}, { apiKey: 'sk-ant-api-tasks' });
+    const savedAgent = one<{ model: string | null; billing: string }>("SELECT model, billing FROM agent_classes WHERE name = 'task'")!;
+    run("UPDATE agent_classes SET model = 'claude-opus-5-5', billing = 'api' WHERE name = 'task'");
+    const hosts = all<{ id: number; status: string }>("SELECT id, status FROM connections WHERE kind = 'environment'");
+    run("UPDATE connections SET status = 'error' WHERE kind = 'environment'");
+    const host = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Offline box', '{}', '', 'error', 0, 0)").lastInsertRowid);
+    const fresh = Number(run("INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (?, 'Wait for a host', 'Later.', 'workshop/task-z-wait', 1, 1)", repo).lastInsertRowid);
+    try {
+      // With no host connected at all, nothing could ever start it, so it's refused.
+      run('DELETE FROM connections WHERE id = ?', host);
+      const none = all<{ id: number }>("SELECT id FROM connections WHERE kind = 'environment'").length === 0;
+      if (none) {
+        const refused = await follow(fresh, { agent: 'task' });
+        expect([refused.status, refused.body.error]).toEqual([409, "Can't start the agent yet: No agent hosts connected."]);
+      }
+      run("INSERT INTO connections (id, kind, provider, name, config, secret, status, created_at, updated_at) VALUES (?, 'environment', 'docker', 'Offline box', '{}', '', 'error', 0, 0)", host);
+      const res = await follow(fresh, { agent: 'task', prompt: 'Go.' });
+      expect(res.status).toBe(202);
+      expect(res.body).toMatchObject({ status: 'queued', queueReason: 'Every agent host is busy or offline', environment: null, prompt: 'Go.' });
+      expect(Object.keys(res.body).sort()).toEqual(Object.keys((OPENAPI.components.schemas.RunView as { properties: object }).properties).sort());
+      const overview = await request(app).get('/api/overview').set('cookie', cookie);
+      expect(overview.body.queuedRuns.map((r: { id: string }) => r.id)).toEqual([res.body.id]);
+      expect(Object.keys(overview.body).sort()).toEqual(Object.keys((OPENAPI.components.schemas.Overview as { properties: object }).properties).sort());
+      const again = await follow(fresh, { agent: 'task' });
+      expect([again.status, again.body.error]).toEqual([409, 'An agent is already working on this task.']);
+      const paused = await request(app).post(`/api/runs/${res.body.id}/pause`).set('cookie', cookie).send({});
+      expect([paused.status, paused.body.error]).toEqual([409, "This agent hasn't started yet. Cancel it instead."]);
+      // Closing the task cancels the queued run.
+      expect((await close(fresh, { closed: true })).status).toBe(200);
+      expect(one<{ status: string }>('SELECT status FROM runs WHERE id = ?', res.body.id)!.status).toBe('cancelled');
+    } finally {
+      for (const h of hosts) run('UPDATE connections SET status = ? WHERE id = ?', h.status, h.id);
+      run('UPDATE agent_classes SET model = ?, billing = ? WHERE name = ?', savedAgent.model, savedAgent.billing, 'task');
+      run('DELETE FROM runs WHERE task_id = ?', fresh);
+      run('DELETE FROM tasks WHERE id = ?', fresh);
+      run('DELETE FROM connections WHERE id IN (?, ?)', key, host);
+    }
+  });
+
   it('keeps a read-only token to reading', async () => {
     const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'tasks', scope: 'read' })).body.token;
     const auth = { authorization: `Bearer ${token}` };

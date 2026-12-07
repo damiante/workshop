@@ -2,7 +2,7 @@ import type { TaskSummary, TaskView } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
 import { check } from './http/util.ts';
-import { toView, VIEW_SQL, type ViewRow } from './runs.ts';
+import { getRun, toView, VIEW_SQL, type ViewRow } from './runs.ts';
 import { slugify } from './workflow/labels.ts';
 import { TASK_AGENTS } from './workflow/prompts.ts';
 
@@ -38,7 +38,7 @@ export const taskDocPath = (task: Pick<TaskRow, 'branch'>) => `docs/workshop/${t
 
 /** The task's active run, if an agent is working on it. */
 export const activeTaskRunId = (taskId: number) =>
-  one<{ id: string }>("SELECT id FROM runs WHERE task_id = ? AND status IN ('starting', 'running', 'publishing', 'paused')", taskId)?.id ?? null;
+  one<{ id: string }>("SELECT id FROM runs WHERE task_id = ? AND status IN ('queued', 'starting', 'running', 'publishing', 'paused')", taskId)?.id ?? null;
 
 /** Marks the task changed, for the Tasks page's order, and tells browsers. */
 export function touchTask(id: number | null) {
@@ -65,9 +65,15 @@ export function setTaskClosed(id: number, closed: boolean) {
   const task = getTask(id);
   check(task, 'Task not found.', 404);
   if (closed === (task.closed_at !== null)) return;
-  check(!closed || !activeTaskRunId(id), 'Stop the running agent before closing this task.', 409);
+  const active = activeTaskRunId(id);
+  const queued = active !== null && getRun(active)?.status === 'queued';
+  check(!closed || !active || queued, 'Stop the running agent before closing this task.', 409);
   const now = Date.now();
   run('UPDATE tasks SET closed_at = ?, updated_at = ? WHERE id = ?', closed ? now : null, now, id);
+  if (closed && queued) {
+    run("UPDATE runs SET status = 'cancelled', error = ?, queue_reason = NULL, ended_at = ? WHERE id = ? AND status = 'queued'", 'Cancelled: the task was closed before this agent started.', now, active);
+    publish('runs');
+  }
   publish('tasks');
 }
 

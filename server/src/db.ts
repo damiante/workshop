@@ -445,6 +445,13 @@ export const MIGRATIONS = [
   UPDATE settings SET value = json_set(value, '$.mode', 'always') WHERE key = 'settings' AND value ->> '$.mode' = 'scheduled';
   UPDATE settings SET value = json_remove(value, '$.days', '$.start', '$.end') WHERE key = 'settings';
   `,
+  `
+  -- A task run can wait ('queued') for a host slot or a limit that resets, and still counts as the task's active run.
+  ALTER TABLE runs ADD COLUMN queue_reason TEXT;
+  DROP INDEX runs_one_active_per_task;
+  CREATE UNIQUE INDEX runs_one_active_per_task ON runs(task_id)
+    WHERE status IN ('queued', 'starting', 'running', 'publishing', 'paused');
+  `,
 ];
 
 export let db: DatabaseSync;

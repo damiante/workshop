@@ -5622,10 +5622,69 @@ describe('tasks', () => {
       expect(getRun(id)).toMatchObject({ status: 'starting', prompt: null, browser: 0 });
       expect(hostLoads().find((h) => h.id === ids.env)!.pools.standard!.busy).toBe(1);
       expect(buildQueue(getSettings(), Date.now(), { ignoreMode: true }).find((c) => c.ticket.id === 1)!.blockedBy).toBe('Every agent host is busy or offline');
-      const before = all('SELECT id FROM tasks').length;
-      await expect(create()).rejects.toThrow("Can't start the agent yet: Every agent host is busy or offline.");
-      expect(all('SELECT id FROM tasks')).toHaveLength(before);
-      run("UPDATE runs SET status = 'cancelled' WHERE id = ?", id);
+      // A second task waits in the queue instead of being refused.
+      const second = await create();
+      const [queuedId] = runsOf(second);
+      expect(getRun(queuedId)).toMatchObject({ status: 'queued', queue_reason: 'Every agent host is busy or offline', environment_id: null, container_id: null });
+      expect(fake.env.started.filter((s: StepSpec) => s.cmd[0] === 'prepare')).toHaveLength(1);
+      run("UPDATE runs SET status = 'cancelled' WHERE id IN (?, ?)", id, queuedId);
+    });
+
+    it('queues a run while every host is busy and starts it first when a slot frees', async () => {
+      hang();
+      saveSettings({ mode: 'always' });
+      try {
+        const first = await create();
+        const [firstId] = runsOf(first);
+        const second = await create();
+        const [queuedId] = runsOf(second);
+        const queuedAt = getRun(queuedId)!.started_at;
+        expect(getRun(queuedId)!.status).toBe('queued');
+        await stopRun(firstId, 'Stopped from Workshop.', false);
+        const queue = allocate(getSettings(), Date.now());
+        expect(getRun(queuedId)).toMatchObject({ status: 'starting', environment_id: ids.env, queue_reason: null });
+        expect(getRun(queuedId)!.slot).not.toBeNull();
+        expect(getRun(queuedId)!.started_at).toBeGreaterThanOrEqual(queuedAt);
+        expect(all('SELECT id FROM runs WHERE ticket_id = 1')).toHaveLength(0);
+        expect(queue.find((c) => c.ticket.id === 1)!.blockedBy).toBe('Every agent host is busy or offline');
+        run("UPDATE runs SET status = 'cancelled' WHERE id = ?", queuedId);
+      } finally {
+        saveSettings({ mode: 'paused' });
+      }
+    });
+
+    it('counts a queued run as active, and cancelling it frees the task', async () => {
+      hang();
+      const first = await create();
+      const second = await create();
+      const [queuedId] = runsOf(second);
+      await expect(follow(second, 'task')).rejects.toThrow('An agent is already working on this task.');
+      await stopRun(queuedId, 'Stopped from Workshop.', true);
+      expect(getRun(queuedId)).toMatchObject({ status: 'cancelled', error: 'Stopped from Workshop.', queue_reason: null });
+      await stopRun(runsOf(first)[0], 'Stopped from Workshop.', false);
+      expect(runsOf(second)).toHaveLength(1);
+      await follow(second, 'task'); // the host is free again, so it starts
+      expect(runsOf(second)).toHaveLength(2);
+      run("UPDATE runs SET status = 'cancelled' WHERE task_id = ?", second);
+    });
+
+    it("can't pause a queued run", async () => {
+      hang();
+      await create();
+      const [queuedId] = runsOf(await create());
+      expect(() => requestPause(queuedId)).toThrow("This agent hasn't started yet. Cancel it instead.");
+      run("UPDATE runs SET status = 'cancelled' WHERE status IN ('queued', 'starting')");
+    });
+
+    it('cancels a queued run when its task is closed', async () => {
+      hang();
+      await create();
+      const second = await create();
+      const [queuedId] = runsOf(second);
+      setTaskClosed(second, true);
+      expect(getRun(queuedId)).toMatchObject({ status: 'cancelled', error: 'Cancelled: the task was closed before this agent started.' });
+      expect(taskView(second)!.closed).toBe(true);
+      run("UPDATE runs SET status = 'cancelled' WHERE status = 'starting'");
     });
 
     it('allows one agent at a time, and refuses to close a task while one works', async () => {
@@ -5668,9 +5727,16 @@ describe('tasks', () => {
       expect(all('SELECT id FROM tasks')).toHaveLength(0);
     });
 
-    it('refuses when the subscription is over its limits', async () => {
+    it('queues while the subscription is over its limits, and starts when it is back under', async () => {
+      hang();
       recordProbe(ids.model, { pct: 95, resetsAt: null }, { pct: 10, resetsAt: null });
-      await expect(create()).rejects.toThrow("Can't start the agent yet: 5-hour allowance at 95%.");
+      const taskId = await create();
+      const [id] = runsOf(taskId);
+      expect(getRun(id)).toMatchObject({ status: 'queued', queue_reason: '5-hour allowance at 95%' });
+      fresh();
+      allocate(getSettings(), Date.now());
+      expect(getRun(id)).toMatchObject({ status: 'starting', queue_reason: null });
+      run("UPDATE runs SET status = 'cancelled' WHERE id = ?", id);
     });
 
     it('refuses an unknown repository and agents that are not for tasks', async () => {
@@ -5783,8 +5849,10 @@ describe('tasks', () => {
       saveSettings({ mode: 'always' });
       run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('xl'), label.stage('implement')]));
       try {
-        await expect(create()).rejects.toThrow("Can't start the agent yet: Every agent host is busy or offline.");
-        expect(all('SELECT id FROM runs WHERE task_id IS NOT NULL AND id != ?', 'busy-standard')).toHaveLength(0);
+        // It waits for a slot rather than borrowing the large one the ticket could use.
+        const waiting = await create();
+        expect(getRun(runsOf(waiting)[0])).toMatchObject({ status: 'queued', queue_reason: 'Every agent host is busy or offline' });
+        run("UPDATE runs SET status = 'cancelled' WHERE task_id = ?", waiting);
         // The operation mode off: the scheduler won't start that ticket, so it holds nothing back.
         saveSettings({ mode: 'paused' });
         fake.env = new FakeEnv(pushed({ ahead: 0 }));
@@ -5803,12 +5871,12 @@ describe('tasks', () => {
       expect(r).toMatchObject({ size: 'large', slot: 'large', image: config.agentBrowserImage });
     });
 
-    it("is refused while the repository's GitHub rate limit is used up, and creates nothing", async () => {
+    it("queues while the repository's GitHub rate limit is used up", async () => {
       fake.vcs.rateLimitedUntil = () => Date.now() + 40 * 60_000;
       try {
-        await expect(create()).rejects.toThrow(/Can't start the agent yet: GitHub's rate limit is used up until /);
-        expect(all('SELECT id FROM tasks')).toHaveLength(0);
-        expect(all('SELECT id FROM runs')).toHaveLength(0);
+        const taskId = await create();
+        expect(getRun(runsOf(taskId)[0])).toMatchObject({ status: 'queued', queue_reason: expect.stringMatching(/^GitHub's rate limit is used up until /) });
+        run("UPDATE runs SET status = 'cancelled' WHERE task_id = ?", taskId);
       } finally {
         delete fake.vcs.rateLimitedUntil;
       }

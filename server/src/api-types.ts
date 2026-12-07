@@ -228,7 +228,7 @@ export interface DependencyGraph {
   edges: DependencyEdge[];
 }
 
-export type RunStatus = 'starting' | 'running' | 'publishing' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'lost';
+export type RunStatus = 'queued' | 'starting' | 'running' | 'publishing' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'lost';
 
 export interface RunView {
   id: string;
@@ -255,6 +255,8 @@ export interface RunView {
   model: string;
   billing: Billing;
   status: RunStatus;
+  /** Why a queued task run hasn't started yet, e.g. 'Every agent host is busy or offline'. Null otherwise. */
+  queueReason: string | null;
   step: string | null;
   summary: string | null;
   /** The latest thing a running agent did, e.g. "Bash: npm test". */
@@ -555,6 +557,8 @@ export interface Overview {
   allowance: AllowanceView[];
   /** Runs using an agent slot, plus paused ones. */
   running: RunView[];
+  /** Task runs waiting to start, oldest first. They start ahead of the ticket queue. */
+  queuedRuns: RunView[];
   /** Finished agents whose work Workshop publishes once GitHub answers again. */
   publishWaiting: RunView[];
   needsYou: TicketView[];
