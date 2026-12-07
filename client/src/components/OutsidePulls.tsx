@@ -70,7 +70,12 @@ function PullRow({ repo, pull }: { repo: RepoView; pull: OutsidePullView }) {
           <a href={pull.url} target="_blank" rel="noreferrer">
             #{pull.number} {pull.title}
           </a>
-          {pull.draft && <span className="tag">Draft</span>}
+          {pull.draft && (
+            <>
+              {' '}
+              <span className="tag">Draft</span>
+            </>
+          )}
         </span>
         <span className="small muted">
           by {pull.author} · {pull.headRepo ? `from ${pull.headRepo}` : `from branch ${pull.headRef}`} · <code>{pull.headSha.slice(0, 7)}</code>
