@@ -80,9 +80,16 @@ describe('authenticated API', () => {
     const bad = await request(app).put('/api/settings').set('cookie', cookie).send({ timezone: 'Mars/Olympus' });
     expect(bad.status).toBe(400);
     expect(bad.body.error).toMatch(/isn't a time zone/);
-    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ start: '25:00' })).status).toBe(400);
-    const ok = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'scheduled', start: '22:00', end: '07:00', authors: ['@Damiante'] });
-    expect(ok.body).toMatchObject({ mode: 'scheduled', start: '22:00', end: '07:00', authors: ['Damiante'] });
+    const scheduled = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'scheduled' });
+    expect(scheduled.status).toBe(400);
+    expect(scheduled.body.error).toBe('Unknown operation mode.');
+    const hours = await request(app).put('/api/settings').set('cookie', cookie).send({ start: '22:00' });
+    expect(hours.status).toBe(400);
+    expect(hours.body.error).toBe('Operating hours are set per agent host now: PUT /api/hosts/:id/schedule.');
+    const ok = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'always', authors: ['@Damiante'] });
+    expect(ok.body).toMatchObject({ mode: 'always', authors: ['Damiante'] });
+    const got = (await request(app).get('/api/settings').set('cookie', cookie)).body;
+    for (const key of ['days', 'start', 'end']) expect(got).not.toHaveProperty(key);
   });
 
   it('validates and saves the ticket order', async () => {
@@ -476,6 +483,34 @@ describe('usage limits per subscription', () => {
     expect(migrate({ mode: 'always', fiveHourMax: 55, weeklyMax: 65 })).toEqual({ conn: { five_hour_max: 55, weekly_max: 65 }, settings: { mode: 'always' } });
     expect(migrate(null)).toEqual({ conn: { five_hour_max: 70, weekly_max: 80 }, settings: null });
     expect(migrate({ mode: 'paused' })).toEqual({ conn: { five_hour_max: 70, weekly_max: 80 }, settings: { mode: 'paused' } });
+  });
+
+  it('migrates the global hours onto every agent host', () => {
+    const at = MIGRATIONS.findIndex((m) => m.includes("'$.mode', 'always'"));
+    const own = { days: [3], start: '08:00', end: '09:00', timezone: 'UTC' };
+    const migrate = (settings: object | null) => {
+      const db = new DatabaseSync(':memory:');
+      for (const m of MIGRATIONS.slice(0, at)) db.exec(m);
+      const add = db.prepare("INSERT INTO connections (kind, provider, name, config, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0)");
+      add.run('environment', 'docker', 'bare', '{}');
+      add.run('environment', 'docker', 'own', JSON.stringify({ schedule: own }));
+      add.run('model', 'anthropic', 'model', '{}');
+      if (settings) db.prepare("INSERT INTO settings (key, value) VALUES ('settings', ?)").run(JSON.stringify(settings));
+      db.exec(MIGRATIONS[at]);
+      const configs = Object.fromEntries((db.prepare('SELECT name, config FROM connections').all() as { name: string; config: string }[]).map((c) => [c.name, JSON.parse(c.config)]));
+      const stored = db.prepare("SELECT value FROM settings WHERE key = 'settings'").get() as { value: string } | undefined;
+      db.close();
+      return { configs, settings: stored ? JSON.parse(stored.value) : null };
+    };
+    const hours = { days: [1, 2], start: '22:00', end: '06:00' };
+    expect(migrate({ mode: 'scheduled', ...hours })).toEqual({
+      configs: { bare: { schedule: { ...hours, timezone: null } }, own: { schedule: own }, model: {} },
+      settings: { mode: 'always' },
+    });
+    expect(migrate({ mode: 'scheduled' }).configs.bare).toEqual({ schedule: { days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', timezone: null } });
+    expect(migrate({ mode: 'always', ...hours })).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: { mode: 'always' } });
+    expect(migrate({ mode: 'paused', ...hours })).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: { mode: 'paused' } });
+    expect(migrate(null)).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: null });
   });
 });
 

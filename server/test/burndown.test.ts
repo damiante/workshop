@@ -1,39 +1,41 @@
 import { describe, expect, it } from 'vitest';
-import type { Settings } from '../src/api-types.ts';
+import type { HostSchedule } from '../src/api-types.ts';
 import { allowedHours, burndownCeiling, heldHours, learnRates, nextMargin, PRIOR_OTHER_PER_HOUR, weeklyTarget, type Rates, type Reading } from '../src/burndown.ts';
-import { DEFAULT_SETTINGS } from '../src/settings.ts';
 
 const H = 3600_000;
-const s = (over: Partial<Settings> = {}): Settings => ({ ...DEFAULT_SETTINGS, mode: 'always', timezone: 'Australia/Melbourne', ...over });
+const TZ = 'Australia/Melbourne';
+const sched = (over: Partial<HostSchedule> = {}): HostSchedule => ({ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', timezone: null, ...over });
+const office = sched({ days: [1, 2, 3, 4, 5], start: '09:00', end: '17:00' });
+const nights = sched({ start: '22:00', end: '06:00' });
 // Tuesday 2026-10-13, 00:00 in Melbourne (UTC+11).
 const now = Date.parse('2026-10-13T00:00:00+11:00');
 const none: Rates = { otherPerHour: PRIOR_OTHER_PER_HOUR, workshopPerHour: null, fivePerHour: null, otherHours: 0, workshopHours: 0 };
-const line = (hoursLeft: number, rates: Rates = none, settings = s(), margin = 3) =>
-  burndownCeiling({ now, resetsAt: now + hoursLeft * H, margin, rates, fiveHourLimit: 70, settings });
+const line = (hoursLeft: number, rates: Rates = none, schedules: (HostSchedule | null)[] = [], margin = 3) =>
+  burndownCeiling({ now, resetsAt: now + hoursLeft * H, margin, rates, fiveHourLimit: 70, schedules, timeZone: TZ });
 
 describe('burndownCeiling', () => {
   it('rises from 0 at the start of the week to the target at the reset', () => {
     expect(line(168)).toMatchObject({ ceiling: 0, bound: 'linear', target: 97 });
     expect(line(84).ceiling).toBeCloseTo(48.5);
     expect(line(1 / 60).ceiling).toBeCloseTo(97, 1);
-    expect(line(84, none, s(), 5).target).toBe(95);
+    expect(line(84, none, [], 5).target).toBe(95);
   });
 
   it('rises monotonically for fixed rates', () => {
     const rates: Rates = { ...none, otherPerHour: 0.2, workshopPerHour: 1, fivePerHour: 10 };
     let last = -1;
     for (let h = 168; h >= 1; h -= 3) {
-      const c = line(h, rates, s({ mode: 'scheduled', days: [1, 2, 3, 4, 5], start: '09:00', end: '17:00' })).ceiling!;
+      const c = line(h, rates, [office]).ceiling!;
       expect(c).toBeGreaterThanOrEqual(last - 1e-9);
       last = c;
     }
   });
 
   it('starts a week whose reset has just passed near 0, not with no line', () => {
-    const b = burndownCeiling({ now, resetsAt: now - 5 * 60_000, margin: 3, rates: none, fiveHourLimit: 70, settings: s() });
+    const b = burndownCeiling({ now, resetsAt: now - 5 * 60_000, margin: 3, rates: none, fiveHourLimit: 70, schedules: [], timeZone: TZ });
     expect(b.ceiling).not.toBeNull();
     expect(b.ceiling!).toBeLessThan(0.1);
-    expect(burndownCeiling({ now, resetsAt: null, margin: 3, rates: none, fiveHourLimit: 70, settings: s() })).toMatchObject({ ceiling: null, bound: null });
+    expect(burndownCeiling({ now, resetsAt: null, margin: 3, rates: none, fiveHourLimit: 70, schedules: [], timeZone: TZ })).toMatchObject({ ceiling: null, bound: null });
   });
 
   it('raises the line to catch up when the hours left or the 5-hour limit would not let agents reach the target', () => {
@@ -41,9 +43,9 @@ describe('burndownCeiling', () => {
     // Running at all hours, the agents catch up easily: the even line stands.
     expect(line(84, rates)).toMatchObject({ bound: 'linear' });
     // Weekdays 9 to 5 only: far fewer hours to work in.
-    const office = line(84, rates, s({ mode: 'scheduled', days: [1, 2, 3, 4, 5], start: '09:00', end: '17:00' }));
-    expect(office.bound).toBe('catchUp');
-    expect(office.ceiling!).toBeGreaterThan(60);
+    const officeLine = line(84, rates, [office]);
+    expect(officeLine.bound).toBe('catchUp');
+    expect(officeLine.ceiling!).toBeGreaterThan(60);
     // A 5-hour limit that holds agents most of the time.
     const held = line(84, { ...rates, fivePerHour: 70 });
     expect(held.duty).toBeCloseTo(0.2);
@@ -52,7 +54,7 @@ describe('burndownCeiling', () => {
   });
 
   it('ignores catching up until the agents have been measured', () => {
-    expect(line(84, { ...none, otherPerHour: 0.05 }, s({ mode: 'scheduled', days: [] })).bound).toBe('linear');
+    expect(line(84, { ...none, otherPerHour: 0.05 }, [sched({ days: [] })]).bound).toBe('linear');
   });
 
   it('holds the line down for heavy own use', () => {
@@ -134,21 +136,31 @@ describe('learnRates', () => {
 });
 
 describe('allowedHours', () => {
-  it('counts every hour when always on or paused', () => {
-    expect(allowedHours(now, now + 10 * H, s())).toBe(10);
-    expect(allowedHours(now, now + 10 * H, s({ mode: 'paused' }))).toBe(10);
-    expect(allowedHours(now, now - H, s())).toBe(0);
+  it('counts every hour with no hosts or a host without a schedule', () => {
+    expect(allowedHours(now, now + 10 * H, [], TZ)).toBe(10);
+    expect(allowedHours(now, now + 10 * H, [null], TZ)).toBe(10);
+    expect(allowedHours(now, now + 10 * H, [office, null], TZ)).toBe(10);
+    expect(allowedHours(now, now - H, [], TZ)).toBe(0);
   });
 
-  it('counts operating hours in scheduled mode, including overnight spans', () => {
-    expect(allowedHours(now, now + 168 * H, s({ mode: 'scheduled', days: [1, 2, 3, 4, 5], start: '09:00', end: '17:00' }))).toBe(40);
-    expect(allowedHours(now, now + 24 * H, s({ mode: 'scheduled', start: '22:00', end: '06:00' }))).toBe(8);
+  it("counts a host's hours, including overnight spans", () => {
+    expect(allowedHours(now, now + 168 * H, [office], TZ)).toBe(40);
+    expect(allowedHours(now, now + 24 * H, [nights], TZ)).toBe(8);
+  });
+
+  it('counts the union of the hosts schedules', () => {
+    expect(allowedHours(now, now + 168 * H, [office, nights], TZ)).toBe(96);
+  });
+
+  it("lets a host's own time zone override the instance's", () => {
+    // The 24 hours from Monday 13:00 UTC hold 13:00-17:00 on Monday and 09:00-13:00 on Tuesday: 8 hours.
+    expect(allowedHours(now, now + 24 * H, [{ ...office, timezone: 'UTC' }], TZ)).toBe(8);
   });
 
   it('follows daylight saving through the time zone', () => {
     // Melbourne's clocks go forward on Sunday 2026-10-04: that Sunday has 23 hours.
     const sunday = Date.parse('2026-10-04T00:00:00+10:00');
-    expect(allowedHours(sunday, sunday + 30 * H, s({ mode: 'scheduled', days: [0] }))).toBe(23);
+    expect(allowedHours(sunday, sunday + 30 * H, [sched({ days: [0] })], TZ)).toBe(23);
   });
 });
 

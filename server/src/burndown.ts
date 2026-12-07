@@ -1,7 +1,7 @@
 // The weekly burndown (#142): a weekly limit that rises through the week so usage reaches about 100% at the
 // reset. Pure: no database, no clock. allowance.ts feeds it readings and settings.
-import type { Burndown, BurndownBound, Settings } from './api-types.ts';
-import { withinHours } from './scheduler/gates.ts';
+import type { Burndown, BurndownBound, HostSchedule } from './api-types.ts';
+import { hostInSchedule } from './scheduler/gates.ts';
 
 const HOUR = 3600_000;
 /** A weekly window, in hours. */
@@ -93,15 +93,13 @@ export function learnRates(readings: Reading[]): Rates {
   };
 }
 
-type HoursSettings = Pick<Settings, 'mode' | 'days' | 'start' | 'end' | 'timezone'>;
-
-/** Hours between `from` and `to` when Workshop may start agents, in 15-minute steps. Paused counts as always: a pause is temporary. */
-export function allowedHours(from: number, to: number, s: HoursSettings): number {
+/** Hours between `from` and `to` when some agent host's schedule lets agents start, in 15-minute steps. A host without a schedule, or having no hosts, counts every hour; so do paused mode and switched-off hosts, which are temporary. */
+export function allowedHours(from: number, to: number, schedules: (HostSchedule | null)[], timeZone: string): number {
   if (to <= from) return 0;
-  if (s.mode !== 'scheduled') return (to - from) / HOUR;
+  if (!schedules.length || schedules.some((h) => !h)) return (to - from) / HOUR;
   const step = 15 * 60_000;
   let n = 0;
-  for (let t = from; t < to; t += step) if (withinHours(s, new Date(t))) n++;
+  for (let t = from; t < to; t += step) if (schedules.some((h) => hostInSchedule(h, timeZone, new Date(t)))) n++;
   return (n * step) / HOUR;
 }
 
@@ -121,7 +119,8 @@ export function burndownCeiling(o: {
   margin: number;
   rates: Rates;
   fiveHourLimit: number;
-  settings: HoursSettings;
+  schedules: (HostSchedule | null)[];
+  timeZone: string;
 }): { ceiling: number | null; bound: BurndownBound | null; target: number; duty: number | null } {
   const target = 100 - o.margin;
   const duty = dutyCycle(o.rates.fivePerHour, o.fiveHourLimit);
@@ -132,7 +131,7 @@ export function burndownCeiling(o: {
   const U = o.rates.otherPerHour;
   const M = o.rates.workshopPerHour;
   const linear = target * (1 - r / WEEK_HOURS);
-  const catchUp = M !== null && duty !== null ? target - U * r - CATCH_UP_SHARE * M * duty * allowedHours(o.now, resetsAt, o.settings) : -Infinity;
+  const catchUp = M !== null && duty !== null ? target - U * r - CATCH_UP_SHARE * M * duty * allowedHours(o.now, resetsAt, o.schedules, o.timeZone) : -Infinity;
   const userCap = target - USER_SAFETY * U * r;
   const raised = Math.max(linear, catchUp);
   const raw = Math.min(raised, userCap);

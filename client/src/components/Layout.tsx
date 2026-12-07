@@ -8,11 +8,10 @@ import { Meter } from './ui.tsx';
 
 const MODES: { value: Mode; label: string }[] = [
   { value: 'paused', label: 'Paused' },
-  { value: 'scheduled', label: 'Scheduled' },
   { value: 'always', label: 'Always on' },
 ];
 
-function ModeSwitch({ mode, withinHours }: { mode: Mode; withinHours: boolean }) {
+function ModeSwitch({ mode }: { mode: Mode }) {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<Mode | null>(null);
   // Stay locked until the refreshed status reports the requested mode.
@@ -22,7 +21,7 @@ function ModeSwitch({ mode, withinHours }: { mode: Mode; withinHours: boolean })
     setPending(value);
     api('/settings', { method: 'PUT', body: { mode: value } }).then(() => setError(null), (e: Error) => { setError(e.message); setPending(null); });
   };
-  const hint = mode === 'paused' ? 'No new agents start' : mode === 'scheduled' && !withinHours ? 'Outside operating hours' : null;
+  const hint = mode === 'paused' ? 'No new agents start' : null;
   return (
     <div className="row">
       <div className={`segmented${pending === null ? '' : ' pending'}`} role="group" aria-label="Operation mode" aria-busy={pending !== null}>
@@ -119,7 +118,7 @@ export function Layout({ version }: { version: string }) {
       <div className="main">
         <header className="topbar">
           <Brand className="topbar-brand" />
-          {data && <ModeSwitch mode={data.mode} withinHours={data.withinHours} />}
+          {data && <ModeSwitch mode={data.mode} />}
           {data?.allowance.map((a) => (
             <div key={a.connectionId} className="row">
               {data.allowance.length > 1 && <span className="small muted">{a.connectionName}</span>}
