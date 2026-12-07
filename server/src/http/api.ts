@@ -16,7 +16,7 @@ import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
 import { lifetimeSpend, USAGE_RANGES, usageHistory } from '../spend.ts';
 import { getTask, setTaskClosed, taskTitle, taskView, taskViews } from '../tasks.ts';
-import { activeRunId, dependencyGraphs, editLabels, getRepo, getTicket, isAllowedAuthor, labelsOf, listTicketViews, needsYouViews, setBypassLimits, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
+import { activeRunId, dependencyGraphs, editLabels, getRepo, getTicket, isAllowedTicket, labelsOf, listTicketViews, needsYouViews, setBypassLimits, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
 import { CONTENT_TYPES, extType, validName } from '../workflow/media.ts';
 import { AGENT_NAMES, TASK_AGENTS } from '../workflow/prompts.ts';
@@ -376,7 +376,7 @@ apiRouter.put('/tasks/:id/closed', (req, res) => {
 function pushableTicket(id: string) {
   const t = getTicket(Number(id));
   const repo = t && getRepo(t.repo_id);
-  check(t && repo?.enabled && isAllowedAuthor(t.author, repo), 'Ticket not found.', 404);
+  check(t && repo?.enabled && isAllowedTicket(t, repo), 'Ticket not found.', 404);
   return { t: t!, repo: repo! };
 }
 
