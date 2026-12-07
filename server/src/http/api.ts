@@ -3,12 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router, type Request } from 'express';
 import { acceptDefault, agentViews, updateAgent } from '../agents.ts';
-import { allowanceOf, allowanceViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
+import { allowanceOf, allowanceViews, apiCapViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
 import type { AgentClassView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
-import { getConnection, hasSubscription, listConnections, modelsOf, setBurndown, setLimits } from '../providers/index.ts';
+import { getConnection, hasApiKey, hasSubscription, listConnections, modelsOf, setApiCaps, setBurndown, setLimits } from '../providers/index.ts';
 import { ACTIVE_STATUSES, getRun, logBus, readLog, runView, runViews, ticketRunViews } from '../runs.ts';
 import { pushRefusal, startOfDay, withinHours } from '../scheduler/gates.ts';
 import { hostViews, kick, launchNow, MAX_TASK_PROMPT, newTask, queueView, refreshNow, resumeNow, startTaskRun, syncProgress, syncSoon, TASK_AGENT_ERROR } from '../scheduler/loop.ts';
@@ -95,12 +95,11 @@ apiRouter.get('/usage/history', (req, res) => {
 });
 
 apiRouter.get('/usage', (_req, res) => {
-  const s = getSettings();
+  const dayStart = startOfDay(Date.now(), getSettings().timezone);
   const usage: Usage = {
     allowance: allowanceViews(),
-    apiSpendTodayUsd: apiSpendSince(startOfDay(Date.now(), s.timezone)),
-    apiRunCapUsd: s.apiRunCapUsd,
-    apiDailyCapUsd: s.apiDailyCapUsd,
+    apiSpendTodayUsd: apiSpendSince(dayStart),
+    apiCaps: apiCapViews(dayStart),
   };
   res.json(usage);
 });
@@ -120,6 +119,19 @@ apiRouter.put('/usage/limits/:connectionId', (req, res) => {
   // Launches and threshold-paused runs are reconsidered at once.
   kick();
   res.json(allowanceOf(c.id, c.name, limits));
+});
+
+/** An API key's own billing limits. */
+apiRouter.put('/usage/api-caps/:connectionId', (req, res) => {
+  const c = getConnection(Number(req.params.connectionId));
+  check(hasApiKey(c), "That isn't a Claude connection with an API key.", 404);
+  const b = req.body ?? {};
+  const caps = { ...c.apiCaps };
+  if (b.perRunUsd !== undefined) caps.perRunUsd = num(b.perRunUsd, 'Limit per run', 0, 1000);
+  if (b.dailyUsd !== undefined) caps.dailyUsd = num(b.dailyUsd, 'Limit per day', 0, 10000);
+  setApiCaps(c.id, caps);
+  kick();
+  res.json(apiCapViews(startOfDay(Date.now(), getSettings().timezone)).find((v) => v.connectionId === c.id));
 });
 
 apiRouter.get('/openapi.json', (_req, res) => {
@@ -160,8 +172,7 @@ apiRouter.put('/settings', (req, res) => {
     patch[key] = time(b[key]);
   }
   check(b.fiveHourMax === undefined && b.weeklyMax === undefined, 'Usage limits are set per subscription now: PUT /api/usage/limits/:connectionId.');
-  if (b.apiRunCapUsd !== undefined) patch.apiRunCapUsd = num(b.apiRunCapUsd, 'API cap per run', 0, 1000);
-  if (b.apiDailyCapUsd !== undefined) patch.apiDailyCapUsd = num(b.apiDailyCapUsd, 'API cap per day', 0, 10000);
+  check(b.apiRunCapUsd === undefined && b.apiDailyCapUsd === undefined, 'API billing limits are set per connection now: PUT /api/usage/api-caps/:connectionId.');
   if (b.pollMinutes !== undefined) patch.pollMinutes = int(b.pollMinutes, 'Polling interval', 1, 60);
   if (b.ticketOrder !== undefined) {
     check(TICKET_ORDERS.includes(b.ticketOrder), 'Unknown ticket order.');

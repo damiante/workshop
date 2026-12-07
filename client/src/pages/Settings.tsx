@@ -1,6 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { Link } from 'react-router';
-import type { ApiTokenView, Limits, NewApiToken, Settings, TicketOrder, Usage } from '../../../server/src/api-types.ts';
+import type { ApiTokenView, NewApiToken, Settings, TicketOrder } from '../../../server/src/api-types.ts';
 import { TOKEN_LIFETIMES } from '../access.ts';
 import { api, useApi, useNow } from '../api.ts';
 import { ErrorNote, Panel } from '../components/ui.tsx';
@@ -138,15 +137,9 @@ function ApiTokens() {
   );
 }
 
-/** A subscription's limits as you edit them, with whether its weekly limit follows the burndown. */
-type Draft = Limits & { burndown: boolean };
-
 export function SettingsPage() {
   const { data, error } = useApi<Settings>('/settings', ['settings']);
-  const usage = useApi<Usage>('/usage', ['allowance', 'connections']);
   const [draft, setDraft] = useState<Settings | null>(null);
-  // Limits you've edited, by connection; the rest show what's saved.
-  const [limits, setLimits] = useState<Record<number, Draft>>({});
   const [authors, setAuthors] = useState('');
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -162,10 +155,6 @@ export function SettingsPage() {
     setDraft({ ...draft, ...patch });
     setSaved(false);
   };
-  const setLimit = (connectionId: number, current: Draft, patch: Partial<Draft>) => {
-    setLimits({ ...limits, [connectionId]: { ...current, ...patch } });
-    setSaved(false);
-  };
   const toggleDay = (d: number) => set({ days: draft.days.includes(d) ? draft.days.filter((x) => x !== d) : [...draft.days, d].sort() });
 
   const save = async (e: FormEvent) => {
@@ -174,13 +163,6 @@ export function SettingsPage() {
     try {
       const { mode: _mode, ...rest } = draft; // the mode switch lives in the top bar
       await api('/settings', { method: 'PUT', body: { ...rest, authors: authors.split(/[\s,]+/).filter(Boolean) } });
-      for (const a of usage.data?.allowance ?? []) {
-        const edit = limits[a.connectionId];
-        if (edit && (edit.fiveHour !== a.limits.fiveHour || edit.weekly !== a.limits.weekly || edit.burndown !== a.burndown.enabled)) {
-          await api(`/usage/limits/${a.connectionId}`, { method: 'PUT', body: edit });
-        }
-      }
-      setLimits({});
       setSaved(true);
     } catch (err) {
       setSaveError((err as Error).message);
@@ -225,62 +207,6 @@ export function SettingsPage() {
             </label>
           </div>
         </div>
-      </Panel>
-      <Panel title="Claude subscription allowance">
-        <div className="panel-body stack">
-          <ErrorNote error={usage.error} />
-          {usage.data && usage.data.allowance.length === 0 && <p className="small muted">No Claude subscription connected yet. Add one on the Connections page.</p>}
-          {usage.data && usage.data.allowance.length > 0 && (
-            <p className="small muted">Each subscription has its own limits. Subscription agents use the first one in your order (Connections) that's under them.</p>
-          )}
-          {usage.data?.allowance.map((a) => {
-            const current = limits[a.connectionId] ?? { ...a.limits, burndown: a.burndown.enabled };
-            const { ceiling, target } = a.burndown;
-            return (
-              <div key={a.connectionId} className="stack">
-                <strong>{a.connectionName}</strong>
-                <div className="fields">
-                  <NumberField
-                    label="5-hour limit (%)"
-                    help="No new agents start on this subscription above this, and its running agents pause after their current step until usage drops back under it. Claude's own warning at 90% also holds them, so higher values have no effect."
-                    value={current.fiveHour}
-                    min={0}
-                    max={100}
-                    onChange={(n) => setLimit(a.connectionId, current, { fiveHour: n })}
-                  />
-                  <NumberField
-                    label="Weekly limit (%)"
-                    help="No new agents start on this subscription above this, and its running agents pause after their current step until usage drops back under it."
-                    value={current.weekly}
-                    min={0}
-                    max={100}
-                    onChange={(n) => setLimit(a.connectionId, current, { weekly: n })}
-                  />
-                </div>
-                <div className="stack" style={{ gap: 4 }}>
-                  <label className="row" style={{ gap: 6 }}>
-                    <input type="checkbox" checked={current.burndown} onChange={(e) => setLimit(a.connectionId, current, { burndown: e.target.checked })} />
-                    Follow the weekly burndown
-                  </label>
-                  <span className="small muted">
-                    Workshop raises this subscription's weekly limit through the week, so usage reaches about {target}% when it resets. Your weekly limit above still caps it: set it to 100% to let
-                    the burndown decide. {ceiling === null ? 'Needs a reading from this week.' : `Now ${Math.round(ceiling)}%.`}
-                    {current.burndown && current.weekly < target && ` Your weekly limit of ${current.weekly}% stops it first.`}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </Panel>
-      <Panel title="API billing">
-        <div className="panel-body fields">
-          <NumberField label="Limit per run (USD)" value={draft.apiRunCapUsd} min={0} max={1000} step={0.5} onChange={(n) => set({ apiRunCapUsd: n })} />
-          <NumberField label="Limit per day (USD)" help="Agents on API billing stop starting once today's runs reach this." value={draft.apiDailyCapUsd} min={0} max={10000} step={1} onChange={(n) => set({ apiDailyCapUsd: n })} />
-        </div>
-        <p className="panel-body small muted" style={{ paddingTop: 0 }}>
-          See usage and projections on the <Link to="/usage">Usage page</Link>.
-        </p>
       </Panel>
       <Panel title="Tickets">
         <div className="panel-body fields">

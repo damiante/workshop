@@ -23,7 +23,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 | `src/spend.ts` | Lifetime spend ledger: one row per claude invocation, kept past run cleanup. A session that ends without a result (killed at a limit, paused, out of memory) is recorded from the responses counted on the way: exact input, estimated output, cost at the model's average price (`estimateCost`). New dimensions are recorded in `recordSpend`, filled in `backfillSpend`, and grouped through `DIMENSIONS` |
 | `src/projection.ts` | Pure projections for the Usage page: when a subscription window reaches a limit, when API spend reaches the daily limit, month-end totals |
 | `src/backfill-spend.ts` | CLI: fill in spend ledger dimensions and missing rows, optionally from an old database copy |
-| `src/allowance.ts` | Usage readings and limit blocks per Claude connection, the burndown per connection (cached), and closed weeks (`closeWeeks`, `burndown_weeks`) |
+| `src/allowance.ts` | Usage readings and limit blocks per Claude connection, API billing caps and spend per connection, the burndown per connection (cached), and closed weeks (`closeWeeks`, `burndown_weeks`) |
 | `src/burndown.ts` | Pure weekly burndown (#142): learns rates from readings (`learnRates`), the ceiling (`burndownCeiling`), the weekly margin (`nextMargin`) and its constants |
 | `src/workflow/` | Pure logic: `labels.ts` (state machine `nextStep`), `transitions.ts` (`planTransition`, and the code review's routing `stageForRework` and formatters), `prompts.ts` (defaults, protocol, task prompt), `schemas.ts` (result schemas and validation) |
 | `src/scheduler/gates.ts` | Pure launch gates: hours and time zone, allowance, API cap, host choice, priority |

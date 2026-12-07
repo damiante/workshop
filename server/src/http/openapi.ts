@@ -31,8 +31,6 @@ const schemas: Record<string, Schema> = {
     days: array(int),
     start: str,
     end: str,
-    apiRunCapUsd: num,
-    apiDailyCapUsd: num,
     pollMinutes: int,
     authors: array(str),
     retentionDays: int,
@@ -70,11 +68,12 @@ const schemas: Record<string, Schema> = {
     limits: ref('Limits'),
     burndown: ref('Burndown'),
   }),
+  ApiCaps: object({ perRunUsd: num, dailyUsd: num }),
+  ApiCapView: object({ connectionId: int, connectionName: str, caps: ref('ApiCaps'), spentTodayUsd: num }),
   Usage: object({
     allowance: array(ref('AllowanceView')),
     apiSpendTodayUsd: num,
-    apiRunCapUsd: num,
-    apiDailyCapUsd: num,
+    apiCaps: array(ref('ApiCapView')),
   }),
   SpendTotals: object({ runs: int, inputTokens: int, outputTokens: int, costUsd: num }),
   LifetimeSpend: object({
@@ -428,13 +427,22 @@ function operation(method: string, op: Op) {
 const paths: Record<string, Record<string, Op>> = {
   '/overview': { get: { summary: 'Status: mode, running agents, the front of the queue, hosts, allowance and open alerts.', ok: ref('Overview') } },
   '/status': { get: { summary: 'Mode, operating hours, Claude allowance and the number of open alerts: what the top bar and sidebar show.', ok: ref('StatusSummary') } },
-  '/usage': { get: { summary: 'Claude allowance and limits per subscription, and today\'s API spend against the caps.', ok: ref('Usage') } },
+  '/usage': { get: { summary: 'Claude allowance and limits per subscription, and today\'s API spend against each API key\'s limits.', ok: ref('Usage') } },
   '/usage/limits/{connectionId}': {
     put: {
       summary: "Changes a Claude subscription's 5-hour and weekly limits (percentages, 0 to 100) and whether its weekly limit follows the burndown. Send only the ones to change.",
       params: ['connectionId'],
       body: { type: 'object', properties: { ...(schemas.Limits as { properties: Record<string, Schema> }).properties, burndown: bool } },
       ok: ref('AllowanceView'),
+      errors: [400, 403, 404],
+    },
+  },
+  '/usage/api-caps/{connectionId}': {
+    put: {
+      summary: "Changes the limits on an API key's runs: per run and per day, in US dollars. Send only the ones to change.",
+      params: ['connectionId'],
+      body: { type: 'object', properties: (schemas.ApiCaps as { properties: Record<string, Schema> }).properties },
+      ok: ref('ApiCapView'),
       errors: [400, 403, 404],
     },
   },
@@ -543,7 +551,7 @@ const paths: Record<string, Record<string, Op>> = {
   '/tickets/{id}/bypass-limits': {
     put: {
       summary:
-        'Lets this ticket\'s agents start, run and resume past your subscription usage limits for its whole lifecycle, or removes that. Send { "bypassLimits": true | false }. Limits Claude reports, the API daily cap, mode and hours still apply. Cleared when the ticket closes.',
+        'Lets this ticket\'s agents start, run and resume past your subscription usage limits for its whole lifecycle, or removes that. Send { "bypassLimits": true | false }. Limits Claude reports, the API key\'s daily limit, mode and hours still apply. Cleared when the ticket closes.',
       params: ['id'],
       body: object({ bypassLimits: bool }),
       ok: ref('TicketView'),

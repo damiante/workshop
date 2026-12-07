@@ -14,8 +14,6 @@ export interface Settings {
   /** 'HH:MM'. start === end means all day; start > end spans midnight. */
   start: string;
   end: string;
-  apiRunCapUsd: number;
-  apiDailyCapUsd: number;
   pollMinutes: number;
   /** GitHub logins whose tickets Workshop acts on. */
   authors: string[];
@@ -583,11 +581,24 @@ export interface StatusSummary {
   openAlerts: number;
 }
 
+/** What an API key's runs may spend. */
+export interface ApiCaps {
+  perRunUsd: number;
+  dailyUsd: number;
+}
+
+export interface ApiCapView {
+  connectionId: number;
+  connectionName: string;
+  caps: ApiCaps;
+  spentTodayUsd: number;
+}
+
 export interface Usage {
   allowance: AllowanceView[];
+  /** Today's API spend over every connection. */
   apiSpendTodayUsd: number;
-  apiRunCapUsd: number;
-  apiDailyCapUsd: number;
+  apiCaps: ApiCapView[];
 }
 
 export interface SpendTotals {

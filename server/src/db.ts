@@ -423,6 +423,15 @@ export const MIGRATIONS = [
   INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
     SELECT 'task', model, effort, billing, 200, 120 FROM agent_classes WHERE name = 'implement';
   `,
+  `
+  -- API billing caps per Claude connection (were global settings).
+  ALTER TABLE connections ADD COLUMN api_run_cap_usd REAL NOT NULL DEFAULT 5;
+  ALTER TABLE connections ADD COLUMN api_daily_cap_usd REAL NOT NULL DEFAULT 20;
+  UPDATE connections SET
+    api_run_cap_usd = COALESCE((SELECT json_extract(value, '$.apiRunCapUsd') FROM settings WHERE key = 'settings'), 5),
+    api_daily_cap_usd = COALESCE((SELECT json_extract(value, '$.apiDailyCapUsd') FROM settings WHERE key = 'settings'), 20);
+  UPDATE settings SET value = json_remove(value, '$.apiRunCapUsd', '$.apiDailyCapUsd') WHERE key = 'settings';
+  `,
 ];
 
 export let db: DatabaseSync;
