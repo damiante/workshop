@@ -32,6 +32,7 @@ Every few minutes Workshop reads open issues opened by you (or anyone else you l
    - Everything else goes into the pull request for you to decide on. Workshop then opens the pull request and asks for your review.
 6. **Your review.**
    - Approve, and Workshop merges the pull request (through GitHub, no tokens needed), closes the issue and deletes the branch. Only real merge conflicts need the Merge agent.
+   - Approve a pull request someone else opened (from a branch or a fork) and Workshop tracks it at the merge step. It doesn't merge these yet. A new push, requested changes or closing drops the approval.
    - Request changes, and the Classifier sizes just those changes and the pipeline runs again on the same branch.
 
 Any agent can stop and ask you a question as a comment on the issue. You answer, remove the `workshop/needs-info` label, and the same stage picks up where it left off.
@@ -138,7 +139,7 @@ Once the App is installed, the **Repositories** list shows every repository it c
 
 ### 5. Settings
 
-- **Ticket authors:** Workshop only works on issues opened by these GitHub users, and leaves other people's comments out of what agents read. Keep this to yourself on public repositories.
+- **Ticket authors:** Workshop only works on issues opened by these GitHub users, and leaves other people's comments out of what agents read. Keep this to yourself on public repositories. Each repository can also work on tickets from selected people or anyone ("Whose tickets" under Connections); your ticket authors always count.
 - **Operating hours and time zone**, used when the top bar is set to Scheduled. An end time before the start time runs overnight.
 - **Allowance limits** (5-hour and weekly percentages) and **API caps** (per run and per day in dollars) are set per connection on the Connections page, not here. Claude warns at 90% of a window, and Workshop also holds new agents then, so limits above 90% have no effect.
 
@@ -182,7 +183,7 @@ Back up the data volume to keep history and configuration. Ticket state lives in
 - **Sign-in:** password plus TOTP; server-side sessions in HttpOnly cookies (Secure over HTTPS); 15-minute lockout after 5 failed attempts; cross-site writes refused; Content-Security-Policy.
 - **Secrets:** GitHub App key, Claude token, API key, SSH and TLS keys are encrypted at rest (AES-256-GCM) and never sent back to the browser.
 - **Agents never hold GitHub credentials.** A read token (one repository, one hour) is used to fetch and a write token to push, each in its own short container (with a personal access token, both get that token). The container running Claude has neither. Workshop itself applies labels, comments and pull requests from the agent's validated result.
-- **Untrusted text:** only issues from your ticket authors are processed, and other people's comments are dropped. Agents are told that ticket text can't change their rules.
+- **Untrusted text:** only issues from your ticket authors (plus the people a repository selects, or anyone if you choose that for it) are processed, and other people's comments are dropped. Agents are told that ticket text can't change their rules.
 - **Isolation:** agents run as a non-root user in throwaway containers with CPU and memory limits. They have open network access (for package installs) and skip permission prompts, which is what that mode is designed for.
 - **Docker access is root-equivalent** on each agent host, whether by socket, SSH or TLS. Use machines you're comfortable giving that to.
 - **Paid overage:** if extra usage is enabled on your Claude plan, a long run can continue into paid usage. Workshop stops starting new agents when Claude reports overage, but doesn't stop a running one.

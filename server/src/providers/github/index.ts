@@ -9,6 +9,7 @@ import type {
   Mergeability,
   MergeRules,
   PullRequestState,
+  RemotePullRequest,
   RemoteTicket,
   RepoRef,
   ReviewFeedback,
@@ -232,6 +233,25 @@ export class GitHubApp implements VcsHost, TicketSource {
       }
     }
     return repos;
+  }
+
+  async contributors(repo: RepoRef) {
+    const kit = await this.kit(repo);
+    const { data } = await kit.request('GET /repos/{owner}/{repo}/contributors', { ...split(repo), per_page: 100 });
+    // An empty repository answers 204 with no body.
+    if (!Array.isArray(data)) return [];
+    return data.filter((c) => c.type === 'User' && c.login).map((c) => c.login as string);
+  }
+
+  async findUser(repo: RepoRef, login: string) {
+    const kit = await this.kit(repo);
+    try {
+      const { data } = await kit.request('GET /users/{username}', { username: login });
+      return data.login;
+    } catch (err) {
+      if (status(err) === 404) return null;
+      throw err;
+    }
   }
 
   async listChanged(repo: RepoRef, since: string | null): Promise<RemoteTicket[]> {
@@ -501,6 +521,35 @@ export class GitHubApp implements VcsHost, TicketSource {
   private asksForChanges(r: { state: string; user?: { login: string } | null }) {
     if (r.state === 'CHANGES_REQUESTED') return true;
     return Boolean(this.user) && r.state === 'COMMENTED' && r.user?.login.toLowerCase() === (this.cfg.slug ?? '').toLowerCase();
+  }
+
+  async listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]> {
+    const kit = await this.kit(repo);
+    const pulls = await kit.paginate('GET /repos/{owner}/{repo}/pulls', { ...split(repo), state: 'open', per_page: 100 });
+    return pulls.map((p) => ({
+      number: p.number,
+      nodeId: p.node_id,
+      title: p.title,
+      body: p.body ?? '',
+      author: p.user?.login ?? 'ghost',
+      url: p.html_url,
+      labels: p.labels.map((l) => l.name),
+      updatedAt: p.updated_at,
+      createdAt: p.created_at,
+      headRef: p.head.ref,
+      headRepo: p.head.repo ? (p.head.repo.full_name.toLowerCase() === repo.fullName.toLowerCase() ? null : p.head.repo.full_name) : undefined,
+      headSha: p.head.sha,
+      maintainerCanModify: Boolean((p as { maintainer_can_modify?: boolean }).maintainer_can_modify),
+    }));
+  }
+
+  async approvedBy(repo: RepoRef, number: number, headSha: string, reviewers: string[]): Promise<string | null> {
+    const kit = await this.kit(repo);
+    const reviews = await kit.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews', { ...split(repo), pull_number: number, per_page: 100 });
+    const allowed = new Set(reviewers.map((r) => r.toLowerCase()));
+    // A comment review never counts here, under either sign-in: on someone else's pull request you can request changes properly.
+    const latest = reviews.filter((r) => r.commit_id === headSha && allowed.has(r.user?.login.toLowerCase() ?? '') && (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED')).at(-1);
+    return latest?.state === 'APPROVED' ? latest.user!.login : null;
   }
 
   async reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]> {

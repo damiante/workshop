@@ -177,7 +177,8 @@ export function environmentOf(c: Connection) {
     new DockerEnvironment(cfg, c.secret as DockerSecret, (fingerprint) => {
       cfg.hostKey = fingerprint;
       // Persist without bumping updated_at, so this instance (now pinned) stays cached.
-      run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify(cfg), c.id);
+      // Only the key, so a newer `available` or schedule written meanwhile isn't overwritten by this cached copy.
+      run("UPDATE connections SET config = json_set(config, '$.hostKey', ?) WHERE id = ?", fingerprint, c.id);
     }),
   );
 }

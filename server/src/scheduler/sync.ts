@@ -47,6 +47,7 @@ export async function syncRepo(repo: RepoRow) {
     await closeFinishedSplits(repo);
     const complete = await syncBlockers(repo, changed);
     await syncReviews(repo);
+    await syncOutsidePulls(repo);
     if (complete) run('UPDATE repos SET synced_at = ? WHERE id = ?', started, repo.id);
   } finally {
     // A failed or rate-limited sync leaves the stored holds as they were, as before this set existed.
@@ -59,7 +60,7 @@ export async function syncRepo(repo: RepoRow) {
 /** Upserts the listed tickets, stopping runs on tickets that were closed or skipped, and tidies up closed ones. */
 async function storeChanged(repo: RepoRow, changed: RemoteTicket[], checking: number[]) {
   for (const t of changed) {
-    if (!isAllowedAuthor(t.author)) continue;
+    if (!isAllowedAuthor(t.author, repo)) continue;
     const existing = one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, t.number);
     // Removing workshop/failed is how you ask Workshop to try again.
     const retry = existing && labelsOf(existing).includes(label.failed) && !t.labels.includes(label.failed);
@@ -177,7 +178,7 @@ async function syncBlockers(repo: RepoRow, changed: RemoteTicket[]): Promise<boo
   const seen = new Set(holds.map((t) => t.id));
   const recounts = recount.filter((t) => !seen.has(t.id) && seen.add(t.id));
   const backfill = all<TicketRow>(
-    "SELECT * FROM tickets WHERE repo_id = ? AND links_checked_at IS NULL ORDER BY state = 'closed', number DESC LIMIT ?",
+    "SELECT * FROM tickets WHERE repo_id = ? AND kind = 'issue' AND links_checked_at IS NULL ORDER BY state = 'closed', number DESC LIMIT ?",
     repo.id,
     LINK_BACKFILL_PER_SYNC + seen.size,
   ).filter((t) => !seen.has(t.id)).slice(0, LINK_BACKFILL_PER_SYNC);
@@ -225,7 +226,7 @@ async function syncReviews(repo: RepoRow) {
   const vcs = vcsFor(repo);
   const ref = repoRef(repo);
   const authors = getSettings().authors;
-  const tickets = all<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND pr_number IS NOT NULL', repo.id);
+  const tickets = all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND pr_number IS NOT NULL AND kind = 'issue'", repo.id);
   let touched = false;
   for (const t of tickets) {
     try {
@@ -257,6 +258,96 @@ async function syncReviews(repo: RepoRow) {
       // One failing pull request mustn't stop the others from being checked.
       console.warn(`Couldn't check the pull request of ${repo.full_name}#${t.number}: ${(err as Error).message}`);
     }
+  }
+  if (touched) publish('tickets');
+}
+
+/** The `updated_at` last read for each open pull request from someone else, by `repo id#number`: reviews are re-read only when it changes. */
+export const seenPulls = new Map<string, string>();
+
+/**
+ * Pull requests from other people that you approved. A pull request is approved when the latest approving or
+ * changes-requested review of its current head commit, by one of your authors, is an approval. The row exists only
+ * while that holds: it's dropped when the head moves, changes are requested, or the pull request is closed. Workshop's
+ * own pull requests (branches under `workshop/`) are skipped by branch, not author: with a token they're yours.
+ */
+async function syncOutsidePulls(repo: RepoRow) {
+  const vcs = vcsFor(repo);
+  const ref = repoRef(repo);
+  const authors = getSettings().authors;
+  const pulls = await vcs.listPullRequests(ref);
+  const open = new Set(pulls.map((p) => p.number));
+  let touched = false;
+  /** Takes off Workshop's labels and drops the row, if there is one. */
+  const lose = async (number: number, labels: string[], row: TicketRow | undefined) => {
+    const ours = labels.filter((l) => l.startsWith('workshop/'));
+    if (ours.length) await sourceFor(repo).setLabels(ref, number, [], ours);
+    if (row) {
+      run('DELETE FROM tickets WHERE id = ?', row.id);
+      touched = true;
+    }
+  };
+  for (const pull of pulls) {
+    if (pull.headRef.startsWith('workshop/') || pull.headRepo === undefined) continue;
+    const key = `${repo.id}#${pull.number}`;
+    try {
+      const row = one<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND number = ? AND kind = 'pr'", repo.id, pull.number);
+      if (row && pull.headSha !== row.approved_sha) {
+        await lose(pull.number, pull.labels, row);
+        seenPulls.delete(key);
+        continue;
+      }
+      if (pull.updatedAt === (row?.updated_at ?? seenPulls.get(key))) {
+        if (row) await editLabels(row, [label.stage('merge')], []); // retries a label edit that failed last time
+        continue;
+      }
+      const approver = await vcs.approvedBy(ref, pull.number, pull.headSha, authors);
+      if (approver) {
+        run(
+          `INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at, created_at,
+                                kind, branch, pr_number, pr_url, head_repo, maintainer_can_modify, approved_sha, approved_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 'pr', ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (repo_id, number) DO UPDATE SET title = excluded.title, body = excluded.body, url = excluded.url,
+             labels = excluded.labels, updated_at = excluded.updated_at, branch = excluded.branch, head_repo = excluded.head_repo,
+             maintainer_can_modify = excluded.maintainer_can_modify, approved_sha = excluded.approved_sha, approved_by = excluded.approved_by`,
+          repo.id,
+          pull.number,
+          pull.nodeId ?? null,
+          pull.title,
+          pull.body,
+          pull.url,
+          pull.author,
+          JSON.stringify(pull.labels),
+          pull.updatedAt,
+          pull.createdAt ?? null,
+          pull.headRef,
+          pull.number,
+          pull.url,
+          pull.headRepo,
+          pull.maintainerCanModify ? 1 : 0,
+          pull.headSha,
+          approver,
+        );
+        touched = true;
+        await editLabels(one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, pull.number)!, [label.stage('merge')], []);
+      } else if (row) await lose(pull.number, pull.labels, row);
+      else await lose(pull.number, pull.labels, undefined); // a label someone added by hand, with no approval behind it
+      seenPulls.set(key, pull.updatedAt);
+    } catch (err) {
+      console.warn(`Couldn't check the pull request ${repo.full_name}#${pull.number}: ${(err as Error).message}`);
+    }
+  }
+  // Closed, or merged by someone else: nothing of Workshop's stays on it.
+  for (const row of all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND kind = 'pr'", repo.id)) {
+    if (open.has(row.number)) continue;
+    try {
+      await lose(row.number, labelsOf(row), row);
+    } catch (err) {
+      console.warn(`Couldn't clear the labels of ${repo.full_name}#${row.number}: ${(err as Error).message}`);
+      run('DELETE FROM tickets WHERE id = ?', row.id); // it's gone on GitHub: don't keep the row
+      touched = true;
+    }
+    seenPulls.delete(`${repo.id}#${row.number}`);
   }
   if (touched) publish('tickets');
 }

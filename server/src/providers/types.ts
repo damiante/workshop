@@ -15,6 +15,24 @@ export interface LabelDef {
   description: string;
 }
 
+/** An open pull request, as listed. */
+export interface RemotePullRequest {
+  number: number;
+  nodeId?: string;
+  title: string;
+  body: string;
+  author: string;
+  url: string;
+  labels: string[];
+  updatedAt: string;
+  createdAt?: string;
+  headRef: string;
+  /** The fork's full name; null for a branch in the same repository; undefined when the fork was deleted. */
+  headRepo: string | null | undefined;
+  headSha: string;
+  maintainerCanModify: boolean;
+}
+
 export interface RemoteTicket {
   number: number;
   nodeId?: string;
@@ -136,6 +154,10 @@ export interface VcsHost {
   listRepos(): Promise<RepoRef[]>;
   /** When the host's API rate limit, last reported as hit, resets; null when it isn't limited now. */
   rateLimitedUntil?(): number | null;
+  /** Logins of people (not bots) who have committed to the repository, most commits first, at most 100. */
+  contributors(repo: RepoRef): Promise<string[]>;
+  /** The user's login as the host spells it, or null when no such user exists. */
+  findUser(repo: RepoRef, login: string): Promise<string | null>;
   createBranch(repo: RepoRef, branch: string, ticket: { number: number; nodeId?: string }): Promise<void>;
   gitAccess(repo: RepoRef, write: boolean): Promise<GitAccess>;
   fileUrl(repo: RepoRef, branch: string, path: string): string;
@@ -149,6 +171,10 @@ export interface VcsHost {
   /** Missing branches are ignored. */
   deleteBranch(repo: RepoRef, branch: string): Promise<void>;
   pullRequestState(repo: RepoRef, number: number, reviewers: string[]): Promise<PullRequestState>;
+  /** Open pull requests, every page. */
+  listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]>;
+  /** Who approved `headSha`: the latest approving or changes-requested review of it by one of `reviewers`, when that's an approval. A comment review never counts. */
+  approvedBy(repo: RepoRef, number: number, headSha: string, reviewers: string[]): Promise<string | null>;
   reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]>;
   requestReview(repo: RepoRef, number: number, login: string): Promise<void>;
   /** Merge the base branch into the PR branch server-side (no conflicts). */

@@ -1,24 +1,25 @@
 import { ticketTotals } from '../ticket-totals.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { acceptDefault, agentViews, updateAgent } from '../agents.ts';
 import { allowanceOf, allowanceViews, apiCapViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
-import type { AgentClassView, AgentName, AlertView, LogEntry, ModelOption, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
+import type { AgentClassView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
 import { getConnection, hasApiKey, hasSubscription, listConnections, modelsOf, setApiCaps, setBurndown, setLimits } from '../providers/index.ts';
 import { ACTIVE_STATUSES, getRun, logBus, readLog, runView, runViews, ticketRunViews } from '../runs.ts';
 import { pushRefusal, startOfDay, withinHours } from '../scheduler/gates.ts';
-import { hostViews, kick, launchNow, queueView, refreshNow, resumeNow, syncProgress, syncSoon } from '../scheduler/loop.ts';
+import { hostViews, kick, launchNow, MAX_TASK_PROMPT, newTask, queueView, refreshNow, resumeNow, startTaskRun, syncProgress, syncSoon, TASK_AGENT_ERROR } from '../scheduler/loop.ts';
 import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
 import { lifetimeSpend, USAGE_RANGES, usageHistory } from '../spend.ts';
-import { activeRunId, dependencyGraphs, editLabels, getRepo, getTicket, isAllowedAuthor, labelsOf, listTicketViews, needsYouViews, setBypassLimits, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
+import { getTask, setTaskClosed, taskTitle, taskView, taskViews } from '../tasks.ts';
+import { activeRunId, dependencyGraphs, editLabels, getRepo, getTicket, isAllowedTicket, labelsOf, listTicketViews, needsYouViews, setBypassLimits, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
 import { CONTENT_TYPES, extType, validName } from '../workflow/media.ts';
-import { AGENT_NAMES } from '../workflow/prompts.ts';
+import { AGENT_NAMES, TASK_AGENTS } from '../workflow/prompts.ts';
 import { OPENAPI } from './openapi.ts';
 import { check, HttpError, int, num } from './util.ts';
 
@@ -141,6 +142,17 @@ apiRouter.get('/settings', (_req, res) => {
   res.json(getSettings());
 });
 
+/** Days of the week, 0 (Sunday) to 6, without repeats. */
+function days(value: unknown): number[] {
+  check(Array.isArray(value) && value.every((d: unknown) => Number.isInteger(d) && (d as number) >= 0 && (d as number) <= 6), 'Days must be numbers from 0 (Sunday) to 6.');
+  return [...new Set<number>(value as number[])].sort();
+}
+
+function time(value: unknown): string {
+  check(typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value), 'Times must be HH:MM, e.g. 22:00.');
+  return value as string;
+}
+
 apiRouter.put('/settings', (req, res) => {
   const b = req.body ?? {};
   const patch: Partial<Settings> = {};
@@ -153,13 +165,11 @@ apiRouter.put('/settings', (req, res) => {
     patch.timezone = b.timezone;
   }
   if (b.days !== undefined) {
-    check(Array.isArray(b.days) && b.days.every((d: unknown) => Number.isInteger(d) && (d as number) >= 0 && (d as number) <= 6), 'Days must be numbers from 0 (Sunday) to 6.');
-    patch.days = [...new Set<number>(b.days)].sort();
+    patch.days = days(b.days);
   }
   for (const key of ['start', 'end'] as const) {
     if (b[key] === undefined) continue;
-    check(/^([01]\d|2[0-3]):[0-5]\d$/.test(b[key]), 'Times must be HH:MM, e.g. 22:00.');
-    patch[key] = b[key];
+    patch[key] = time(b[key]);
   }
   check(b.fiveHourMax === undefined && b.weeklyMax === undefined, 'Usage limits are set per subscription now: PUT /api/usage/limits/:connectionId.');
   check(b.apiRunCapUsd === undefined && b.apiDailyCapUsd === undefined, 'API billing limits are set per connection now: PUT /api/usage/api-caps/:connectionId.');
@@ -260,14 +270,46 @@ apiRouter.get('/dependencies', (_req, res) => {
   res.json(dependencyGraphs());
 });
 
-apiRouter.put('/hosts/:id', (req, res) => {
+function hostId(req: Request): number {
   const id = int(req.params.id, 'Host id', 1, Number.MAX_SAFE_INTEGER);
-  const conn = getConnection(id);
-  check(conn?.kind === 'environment', 'Agent host not found.', 404);
+  check(getConnection(id)?.kind === 'environment', 'Agent host not found.', 404);
+  return id;
+}
+
+apiRouter.get('/hosts', (_req, res) => {
+  res.json(hostViews());
+});
+
+apiRouter.put('/hosts/:id', (req, res) => {
+  const id = hostId(req);
   const { available } = req.body ?? {};
   check(typeof available === 'boolean', 'available must be true or false.');
   // json_set leaves updated_at alone, so the cached client (and its pinned SSH host key) stays.
   run("UPDATE connections SET config = json_set(config, '$.available', json(?)) WHERE id = ?", JSON.stringify(available), id);
+  publish('connections');
+  kick();
+  res.json(hostViews().find((h) => h.id === id));
+});
+
+apiRouter.put('/hosts/:id/schedule', (req, res) => {
+  const id = hostId(req);
+  const b = req.body ?? {};
+  const chosen = days(b.days);
+  check(chosen.length > 0, 'Choose at least one day. To stop new agents on this host, switch it off instead.');
+  const schedule: HostSchedule = { days: chosen, start: time(b.start), end: time(b.end), timezone: null };
+  if (b.timezone !== undefined && b.timezone !== null) {
+    check(validTimeZone(b.timezone), `"${b.timezone}" isn't a time zone. Use a name like Australia/Melbourne.`);
+    schedule.timezone = b.timezone;
+  }
+  run("UPDATE connections SET config = json_set(config, '$.schedule', json(?)) WHERE id = ?", JSON.stringify(schedule), id);
+  publish('connections');
+  kick();
+  res.json(hostViews().find((h) => h.id === id));
+});
+
+apiRouter.delete('/hosts/:id/schedule', (req, res) => {
+  const id = hostId(req);
+  run("UPDATE connections SET config = json_remove(config, '$.schedule') WHERE id = ?", id);
   publish('connections');
   kick();
   res.json(hostViews().find((h) => h.id === id));
@@ -278,10 +320,74 @@ apiRouter.post('/tickets/:id/launch', (req, res) => {
   res.status(202).json(runView(id));
 });
 
+apiRouter.get('/tasks', (_req, res) => {
+  const repos = all<{ id: number; full_name: string }>('SELECT id, full_name FROM repos ORDER BY enabled DESC, full_name').map((r): TaskRepo => ({ id: r.id, fullName: r.full_name }));
+  const body: TasksView = { repos, agents: TASK_AGENTS, tasks: taskViews() };
+  res.json(body);
+});
+
+const MAX_TASK_TITLE = 200;
+
+function taskAgent(value: unknown, fallback: AgentName | null): AgentName {
+  if (value === undefined && fallback) return fallback;
+  check(TASK_AGENTS.includes(value as AgentName), TASK_AGENT_ERROR);
+  return value as AgentName;
+}
+
+const browserFlag = (value: unknown) => {
+  check(value === undefined || typeof value === 'boolean', 'Say whether the agent gets a browser: browser must be true or false.');
+  return value === true;
+};
+
+/** Creates a task, a virtual ticket outside the workflow, and starts its first agent now or not at all. */
+apiRouter.post('/tasks', async (req, res) => {
+  const b = req.body ?? {};
+  const repoId = int(b.repoId, 'Repository id', 1, Number.MAX_SAFE_INTEGER);
+  const body = typeof b.body === 'string' ? b.body.trim() : '';
+  check(body.length >= 1, 'Describe the task for the agent.');
+  check(body.length <= MAX_TASK_PROMPT, 'Describe the task in under 20,000 characters.');
+  check(b.title === undefined || b.title === null || typeof b.title === 'string', 'title must be text.');
+  const given = typeof b.title === 'string' ? b.title.trim() : '';
+  check(given.length <= MAX_TASK_TITLE, `Keep the title under ${MAX_TASK_TITLE} characters.`);
+  const id = await newTask({ repoId, title: given || taskTitle(body), body, agent: taskAgent(b.agent, 'task'), browser: browserFlag(b.browser) });
+  kick();
+  res.status(202).json(taskView(id));
+});
+
+function taskOf(id: string) {
+  const task = getTask(Number(id));
+  check(task, 'Task not found.', 404);
+  return task;
+}
+
+apiRouter.get('/tasks/:id', (req, res) => {
+  res.json(taskView(taskOf(req.params.id).id));
+});
+
+/** Starts another agent on a task, with optional instructions. */
+apiRouter.post('/tasks/:id/runs', async (req, res) => {
+  const task = taskOf(req.params.id);
+  const b = req.body ?? {};
+  const agent = taskAgent(b.agent, null);
+  check(b.prompt === undefined || b.prompt === null || typeof b.prompt === 'string', 'prompt must be text.');
+  const prompt = typeof b.prompt === 'string' ? b.prompt.trim() : '';
+  check(prompt.length <= MAX_TASK_PROMPT, 'Keep the instructions under 20,000 characters.');
+  const id = await startTaskRun({ task, agent, prompt: prompt || null, browser: browserFlag(b.browser) });
+  kick();
+  res.status(202).json(runView(id));
+});
+
+apiRouter.put('/tasks/:id/closed', (req, res) => {
+  const task = taskOf(req.params.id);
+  check(typeof req.body?.closed === 'boolean', 'Say whether the task is closed: closed must be true or false.');
+  setTaskClosed(task.id, req.body.closed);
+  res.json(taskView(task.id));
+});
+
 function pushableTicket(id: string) {
   const t = getTicket(Number(id));
   const repo = t && getRepo(t.repo_id);
-  check(t && repo?.enabled && isAllowedAuthor(t.author), 'Ticket not found.', 404);
+  check(t && repo?.enabled && isAllowedTicket(t, repo), 'Ticket not found.', 404);
   return { t: t!, repo: repo! };
 }
 

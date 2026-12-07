@@ -1,4 +1,6 @@
-import type { AgentName, Size } from '../api-types.ts';
+import type { AgentName, Finding, Size } from '../api-types.ts';
+
+export type { Finding };
 import { CAPABILITIES, SIZES, type Capability } from './labels.ts';
 
 /** One of the smaller tickets a large ticket is broken into. */
@@ -68,25 +70,8 @@ export interface WorkResult {
   media?: { path: string; caption: string }[];
 }
 
-export const SEVERITIES = ['severe', 'moderate', 'minor'] as const;
-export const CAUSES = ['design', 'implementation'] as const;
-
-/** One problem the Code reviewer found. */
-export interface Finding {
-  severity: (typeof SEVERITIES)[number];
-  cause: (typeof CAUSES)[number];
-  title: string;
-  detail: string;
-  /** How the reviewer checked it. */
-  evidence: string;
-  fix: string;
-  /** The specific input or situation and what goes wrong. Severe and moderate findings without one count as minor. Older stored findings have none. */
-  consequence?: string;
-  file?: string;
-  line?: number;
-  /** A finding an earlier review this round sent the ticket back for, and it still holds. */
-  repeat?: boolean;
-}
+export const SEVERITIES = ['severe', 'moderate', 'minor'] as const satisfies readonly Finding['severity'][];
+export const CAUSES = ['design', 'implementation'] as const satisfies readonly Finding['cause'][];
 
 export interface ReviewResult extends WorkResult {
   findings?: Finding[];
@@ -212,6 +197,28 @@ const REVIEW_SCHEMA = {
   },
   required: [...WORK_SCHEMA.required, 'findings'],
 };
+
+/** A task run's result: the work result without media (tasks have no media store), and with nothing about tickets. */
+const TASK_SCHEMA = {
+  ...WORK_SCHEMA,
+  properties: {
+    outcome: WORK_SCHEMA.properties.outcome,
+    summary: { type: 'string', description: 'Your report for the owner, in Markdown: what you did or found. When the task asks a question, the full answer.' },
+    questions: { ...questions, description: 'Specific questions for the owner, who answers them when starting the next agent (needs_info only).' },
+    tests: WORK_SCHEMA.properties.tests,
+  },
+};
+
+/** The Code reviewer's result on a task: its findings, with the task's wording for the rest. */
+const TASK_REVIEW_SCHEMA = {
+  ...TASK_SCHEMA,
+  properties: { ...TASK_SCHEMA.properties, findings: REVIEW_SCHEMA.properties.findings },
+  required: [...TASK_SCHEMA.required, 'findings'],
+};
+
+/** The result schema for an agent working on a task. */
+export const taskSchemaFor = (agent: AgentName) => (agent === 'code-review' ? TASK_REVIEW_SCHEMA : TASK_SCHEMA);
+
 
 const NOTICED_SCHEMA = {
   type: 'array',

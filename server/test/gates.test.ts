@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { AllowanceView, Limits, Settings } from '../src/api-types.ts';
+import type { AllowanceView, HostSchedule, Limits, Settings } from '../src/api-types.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
-import { allowanceBlock, apiCapBlock, clockTopics, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
+import { allowanceBlock, apiCapBlock, clockTopics, hostInSchedule, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
 
 const s = (over: Partial<Settings> = {}): Settings => ({ ...DEFAULT_SETTINGS, timezone: 'Australia/Melbourne', ...over });
 // 2026-10-13 is a Tuesday. Melbourne is UTC+11 (daylight time) on that date.
@@ -131,15 +131,49 @@ describe('allowance gate', () => {
   });
 });
 
+describe('host schedules', () => {
+  const sched = (over: Partial<HostSchedule> = {}): HostSchedule => ({ days: [1, 2, 3, 4, 5], start: '09:00', end: '17:00', timezone: null, ...over });
+  const MEL = 'Australia/Melbourne';
+  it('is always in window with no schedule', () => {
+    expect(hostInSchedule(null, MEL, melb('03:00'))).toBe(true);
+    expect(hostInSchedule(undefined, MEL, melb('03:00'))).toBe(true);
+  });
+  it('follows the window on the chosen days', () => {
+    expect(hostInSchedule(sched(), MEL, melb('08:59'))).toBe(false);
+    expect(hostInSchedule(sched(), MEL, melb('09:00'))).toBe(true);
+    expect(hostInSchedule(sched(), MEL, melb('17:00'))).toBe(false);
+    expect(hostInSchedule(sched(), MEL, melb('12:00', 17))).toBe(false); // a Saturday
+  });
+  it('treats start === end as all day on the chosen days only', () => {
+    const all = sched({ start: '00:00', end: '00:00', days: [2] });
+    expect(hostInSchedule(all, MEL, melb('03:00'))).toBe(true);
+    expect(hostInSchedule(all, MEL, melb('03:00', 14))).toBe(false);
+  });
+  it('lets a window over midnight belong to the day it starts on', () => {
+    const night = sched({ start: '22:00', end: '06:00', days: [2] });
+    expect(hostInSchedule(night, MEL, melb('23:00'))).toBe(true);
+    expect(hostInSchedule(night, MEL, melb('03:00', 14))).toBe(true);
+    expect(hostInSchedule(night, MEL, melb('03:00'))).toBe(false);
+  });
+  it("uses the instance's time zone unless the schedule sets one", () => {
+    const at = melb('12:00');
+    expect(hostInSchedule(sched(), MEL, at)).toBe(true);
+    expect(hostInSchedule(sched(), 'UTC', at)).toBe(false); // 01:00 UTC
+    expect(hostInSchedule(sched({ timezone: MEL }), 'UTC', at)).toBe(true);
+  });
+});
+
 describe('scheduling helpers', () => {
   it('picks the healthy host with the most free slots', () => {
-    const host = (id: number, slots: number, busy: number, more: Partial<HostLoad> = {}): HostLoad => ({ id, healthy: true, available: true, pools: { standard: { slots, busy, borrowed: 0 } }, ...more });
+    const host = (id: number, slots: number, busy: number, more: Partial<HostLoad> = {}): HostLoad => ({ id, healthy: true, available: true, inSchedule: true, pools: { standard: { slots, busy, borrowed: 0 } }, ...more });
     expect(place([])).toBeNull();
     expect(place([host(1, 1, 1)])).toBeNull();
     expect(place([host(1, 4, 0, { healthy: false }), host(2, 2, 1)])?.hostId).toBe(2);
     expect(place([host(1, 2, 1), host(2, 3, 0)])?.hostId).toBe(2);
     expect(place([host(1, 4, 0, { available: false })])).toBeNull();
     expect(place([host(1, 4, 0, { available: false }), host(2, 1, 0)])?.hostId).toBe(2);
+    expect(place([host(1, 4, 0, { inSchedule: false })])).toBeNull();
+    expect(place([host(1, 4, 0, { inSchedule: false }), host(2, 1, 0)])?.hostId).toBe(2);
   });
 
   const pool = (slots: number, busy: number) => ({ slots, busy, borrowed: 0 });
@@ -147,13 +181,14 @@ describe('scheduling helpers', () => {
     id,
     healthy: true,
     available: true,
+    inSchedule: true,
     pools: { small: pool(...small), standard: pool(...standard), ...(large && { large: pool(...large) }) },
   });
 
   it('lists the pools a size may use on a host, its own first and never a smaller one', () => {
     const full = sizedHost(1, [1, 0], [1, 0], [1, 0]);
     const noLarge = sizedHost(2, [1, 0], [1, 0]);
-    const plain: HostLoad = { id: 3, healthy: true, available: true, pools: { standard: pool(1, 0) } };
+    const plain: HostLoad = { id: 3, healthy: true, available: true, inSchedule: true, pools: { standard: pool(1, 0) } };
     expect(slotsFor(full, 'small')).toEqual(['small', 'standard', 'large']);
     expect(slotsFor(full, 'standard')).toEqual(['standard', 'large']);
     expect(slotsFor(full, 'large')).toEqual(['large']);
@@ -170,7 +205,7 @@ describe('scheduling helpers', () => {
 
   it('lets a size borrow a free larger slot when its own pool is full', () => {
     const sized = sizedHost(1, [3, 1], [2, 2], [1, 1]);
-    const plain: HostLoad = { id: 2, healthy: true, available: true, pools: { standard: pool(1, 0) } };
+    const plain: HostLoad = { id: 2, healthy: true, available: true, inSchedule: true, pools: { standard: pool(1, 0) } };
     expect(place([sized], 'small')).toEqual({ hostId: 1, slot: 'small' });
     expect(place([sized], 'standard')).toBeNull();
     expect(place([sized], 'large')).toBeNull();
@@ -295,7 +330,7 @@ describe('nominated tickets', () => {
 });
 
 describe('clock topics', () => {
-  const base = { withinHours: true, blocks: '[]', queue: '[]' };
+  const base = { withinHours: true, blocks: '[]', queue: '[]', hosts: '[]' };
   it('announces nothing on the first tick or when nothing changed', () => {
     expect(clockTopics(null, base)).toEqual([]);
     expect(clockTopics(base, { ...base })).toEqual([]);
@@ -305,7 +340,8 @@ describe('clock topics', () => {
     expect(clockTopics(base, { ...base, withinHours: false })).toEqual(['settings']);
     expect(clockTopics(base, { ...base, blocks: '[[1,null]]' })).toEqual(['allowance']);
     expect(clockTopics(base, { ...base, queue: '[[1,"x"]]' })).toEqual(['tickets']);
-    expect(clockTopics(base, { withinHours: false, blocks: 'a', queue: 'b' })).toEqual(['settings', 'allowance', 'tickets']);
+    expect(clockTopics(base, { ...base, hosts: '[[1,false]]' })).toEqual(['connections']);
+    expect(clockTopics(base, { withinHours: false, blocks: 'a', queue: 'b', hosts: 'c' })).toEqual(['settings', 'allowance', 'tickets', 'connections']);
   });
 });
 

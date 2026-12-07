@@ -11,7 +11,7 @@ import { backfillSpend, lifetimeSpend, usageHistory } from '../src/spend.ts';
 
 const spendOf = (id: string) => one<{ repo: string | null; agent: string | null; ticket: number | null }>('SELECT repo, agent, ticket FROM spend WHERE run_id = ?', id)!;
 const addRun = (id: string, ticket: number, usage: number | null) =>
-  run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, input_tokens, started_at) VALUES (?, ?, 'design', 1, 'm', 'subscription', 'succeeded', ?, 5)", id, ticket, usage);
+  run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, input_tokens, started_at) VALUES (?, ?, (SELECT repo_id FROM tickets WHERE id = ?2), 'design', 1, 'm', 'subscription', 'succeeded', ?, 5)", id, ticket, usage);
 
 let ticket: number;
 
@@ -40,12 +40,21 @@ describe('backfillSpend', () => {
     expect(backfillSpend('main')).toEqual({ filled: 0, added: 0 });
   });
 
+  it("adds a task's missing row with its repository and no ticket", () => {
+    const repo = one<{ id: number }>('SELECT id FROM repos')!.id;
+    const task = run("INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (?, 'Do it', 'Do it', 'workshop/task-1-do-it', 0, 0)", repo).lastInsertRowid;
+    run("INSERT INTO runs (id, task_id, repo_id, agent, attempt, model, billing, status, input_tokens, started_at) VALUES ('task', ?, ?, 'task', 1, 'm', 'api', 'succeeded', 3, 5)", task, repo);
+    expect(backfillSpend('main')).toEqual({ filled: 0, added: 1 });
+    expect(spendOf('task')).toEqual({ repo: 'me/app', agent: 'task', ticket: null });
+  });
+
   it('recovers deleted runs from an attached older database', () => {
     const file = path.join(process.env.DATA_DIR!, 'old.db');
     fs.rmSync(file, { force: true });
     const old = new DatabaseSync(file);
     old.exec('PRAGMA foreign_keys = ON');
-    for (const m of MIGRATIONS.slice(0, -1)) old.exec(m);
+    const tasks = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE runs_new'));
+    for (const m of MIGRATIONS.slice(0, tasks)) old.exec(m);
     old.exec("INSERT INTO connections (kind, provider, name, config, created_at, updated_at) VALUES ('vcs', 'github', 'g', '{}', 0, 0)");
     old.exec("INSERT INTO repos (id, vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (1, 1, 1, 'me/gone', 'main', 'u', 1)");
     old.exec("INSERT INTO tickets (id, repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 1, 3, 't', '', 'u', 'me', 'open', '[]', 'x')");

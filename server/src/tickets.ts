@@ -1,4 +1,4 @@
-import type { DependencyGraph, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
+import type { DependencyGraph, RepoAuthors, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
 import { getConnection, ticketsOf, vcsOf } from './providers/index.ts';
@@ -26,6 +26,8 @@ export interface RepoRow {
   raise_tickets: number;
   push_to_default: number;
   rework_on: ReworkOn;
+  authors: RepoAuthors;
+  selected_authors: string;
   merge_warning: string | null;
 }
 
@@ -65,6 +67,16 @@ export interface TicketRow {
   bypass_limits: number;
   updated_at: string;
   created_at: string | null;
+  /** 'issue', or 'pr' for a pull request from someone else that you approved (#188). */
+  kind: 'issue' | 'pr';
+  /** For a 'pr' row: the fork's full name; null for a branch in the same repository. */
+  head_repo: string | null;
+  /** For a 'pr' row: whether the author lets maintainers push to the branch (0 or 1). */
+  maintainer_can_modify: number | null;
+  /** For a 'pr' row: the head commit the approval was for. Null means no approval. */
+  approved_sha: string | null;
+  /** For a 'pr' row: the allowed reviewer who approved it. */
+  approved_by: string | null;
 }
 
 export const MAX_ATTEMPTS = 2;
@@ -117,7 +129,8 @@ export const openTicketsSql = `SELECT t.* FROM tickets t JOIN repos r ON r.id = 
 export const getRepo = (id: number) => one<RepoRow>('SELECT * FROM repos WHERE id = ?', id);
 export const getTicket = (id: number) => one<TicketRow>('SELECT * FROM tickets WHERE id = ?', id);
 export const labelsOf = (t: TicketRow): string[] => JSON.parse(t.labels);
-export const ticketInScope = (t: TicketRow, repo: RepoRow) => inScope(repo.selection, labelsOf(t));
+/** Whether a ticket is one of Workshop's to work on: an approval counts as nominating a pull request from someone else. */
+export const ticketInScope = (t: TicketRow, repo: RepoRow) => (t.kind === 'pr' && t.approved_sha !== null) || inScope(repo.selection, labelsOf(t));
 /** Open tickets this one waits for, as display refs such as "#2" or "other/repo#5". */
 export const blockersOf = (t: TicketRow): string[] => JSON.parse(t.blocked_by);
 /** A blocker ref as a graph key: `#n` becomes `owner/repo#n`, all lower case. */
@@ -286,6 +299,8 @@ export function repoView(r: RepoRow): RepoView {
     raiseTickets: Boolean(r.raise_tickets),
     pushToDefault: Boolean(r.push_to_default),
     reworkOn: r.rework_on,
+    authors: r.authors,
+    selectedAuthors: JSON.parse(r.selected_authors) as string[],
   };
 }
 
@@ -301,12 +316,19 @@ export function sourceFor(repo: RepoRow) {
   return ticketsOf(conn);
 }
 
-/** Whether Workshop works on tickets by `login`: the authors you allow, plus Workshop's own GitHub App, which opens tickets like Set up agent image. */
-export function isAllowedAuthor(login: string) {
+/** Whether Workshop works on tickets by `login` in `repo`: the authors you allow, anyone when the repository says so, the people it selects, and Workshop's own GitHub App, which opens tickets like Set up agent image. */
+export function isAllowedAuthor(login: string, repo: Pick<RepoRow, 'authors' | 'selected_authors'>) {
   const l = login.toLowerCase();
   if (getSettings().authors.some((a) => a.toLowerCase() === l)) return true;
+  if (repo.authors === 'any') return true;
+  if (repo.authors === 'selected' && (JSON.parse(repo.selected_authors) as string[]).some((a) => a.toLowerCase() === l)) return true;
   const apps = all<{ config: string }>("SELECT config FROM connections WHERE kind = 'vcs' AND provider = 'github'");
   return apps.some((c) => `${(JSON.parse(c.config) as { slug?: string }).slug}[bot]`.toLowerCase() === l);
+}
+
+/** Like `isAllowedAuthor`, for a stored ticket: a pull request from someone else is allowed by who approved it, not who wrote it. */
+export function isAllowedTicket(t: TicketRow, repo: Pick<RepoRow, 'authors' | 'selected_authors'>) {
+  return t.kind === 'pr' ? t.approved_sha !== null && isAllowedAuthor(t.approved_by ?? '', repo) : isAllowedAuthor(t.author, repo);
 }
 
 export function activeRunId(ticketId: number) {
@@ -315,7 +337,7 @@ export function activeRunId(ticketId: number) {
 
 /** Every ticket's active run id in one query, for code that would otherwise call `activeRunId` per ticket. */
 export function activeRunIds(): Map<number, string> {
-  const rows = all<{ ticket_id: number; id: string }>("SELECT ticket_id, id FROM runs WHERE status IN ('starting', 'running', 'publishing', 'paused')");
+  const rows = all<{ ticket_id: number; id: string }>("SELECT ticket_id, id FROM runs WHERE ticket_id IS NOT NULL AND status IN ('starting', 'running', 'publishing', 'paused')");
   return new Map(rows.map((r) => [r.ticket_id, r.id]));
 }
 
@@ -394,7 +416,8 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
   const labels = labelsOf(t);
   const state = parseLabels(labels);
   const step = nextStep(state, t.state === 'open');
-  const next = step && !inScope(repo.selection, labels)
+  const inScoped = ticketInScope(t, repo);
+  const next = step && !inScoped
     ? 'Not nominated'
     : state.stage === 'pr-review' && !state.needsInfo ? 'Waiting for your review' : (step && dependencyBlock(blockersOf(t))) || describeStep(step, state.stage);
   const attention = attentionOf({ ...state, skipped: state.skip, prStatus: t.pr_status, activeRunId: activeRun });
@@ -405,6 +428,9 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     title: t.title,
     url: t.url,
     author: t.author,
+    kind: t.kind,
+    headRepo: t.head_repo,
+    approvedSha: t.approved_sha,
     state: t.state,
     labels,
     size: state.size,
@@ -412,7 +438,7 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     needsInfo: state.needsInfo,
     skipped: state.skip,
     failed: state.failed,
-    nominated: repo.selection === 'nominated' ? labels.includes(label.nominated) : null,
+    nominated: repo.selection === 'nominated' ? inScoped : null,
     next,
     branch: t.branch,
     prNumber: t.pr_number,
