@@ -1054,6 +1054,7 @@ describe('tasks', () => {
     [{ repoId: 1, body: 'Do it', title: 'x'.repeat(201) }, 'Keep the title under 200 characters.'],
     [{ repoId: 1, body: 'Do it', title: 3 }, 'title must be text.'],
     [{ repoId: 1, body: 'Do it', browser: 'yes' }, 'Say whether the agent gets a browser: browser must be true or false.'],
+    [{ repoId: 1, body: 'Do it', openPullRequest: 'yes' }, 'Say whether to open a pull request: openPullRequest must be true or false.'],
     [{ repoId: 1, body: 'Do it', agent: 'nobody' }, 'Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.'],
     [{ repoId: 1, body: 'Do it', agent: 'classifier' }, 'Choose one of these agents'],
   ])('refuses to create %j', async (body, message) => {
@@ -1104,12 +1105,30 @@ describe('tasks', () => {
     expect(again.body.closed).toBe(true);
   });
 
+  it('turns a task\'s pull request on and off', async () => {
+    const put = (id: number, body: object) => request(app).put(`/api/tasks/${id}/open-pull-request`).set('cookie', cookie).send(body);
+    const bad = await put(closedTask, { openPullRequest: 'yes' });
+    expect([bad.status, bad.body.error]).toEqual([400, 'Say whether to open a pull request: openPullRequest must be true or false.']);
+    expect((await put(99_999, { openPullRequest: true })).status).toBe(404);
+    const on = await put(closedTask, { openPullRequest: true });
+    expect([on.status, on.body.openPullRequest, on.body.pullRequestUrl]).toEqual([200, true, null]);
+    expect(one<{ open_pr: number }>('SELECT open_pr FROM tasks WHERE id = ?', closedTask)!.open_pr).toBe(1);
+    expect((await put(closedTask, { openPullRequest: false })).body.openPullRequest).toBe(false);
+  });
+
+  it('accepts openPullRequest on create (the flag is stored in the pipeline tests)', async () => {
+    // The gate refuses (no model), so the body got past validation.
+    const res = await post({ repoId: repo, body: 'Do it', openPullRequest: true });
+    expect(res.status).toBe(409);
+  });
+
   it('keeps a read-only token to reading', async () => {
     const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'tasks', scope: 'read' })).body.token;
     const auth = { authorization: `Bearer ${token}` };
     expect((await request(app).post('/api/tasks').set(auth).send({ repoId: repo, body: 'Do it' })).status).toBe(403);
     expect((await request(app).post(`/api/tasks/${task}/runs`).set(auth).send({ agent: 'task' })).status).toBe(403);
     expect((await request(app).put(`/api/tasks/${task}/closed`).set(auth).send({ closed: true })).status).toBe(403);
+    expect((await request(app).put(`/api/tasks/${task}/open-pull-request`).set(auth).send({ openPullRequest: true })).status).toBe(403);
     expect((await request(app).get('/api/tasks').set(auth)).status).toBe(200);
     expect((await request(app).get(`/api/tasks/${task}`).set(auth)).status).toBe(200);
   });

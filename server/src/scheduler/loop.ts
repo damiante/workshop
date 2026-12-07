@@ -802,12 +802,12 @@ export const TASK_AGENT_ERROR = `Choose one of these agents: ${TASK_AGENTS.map((
  * Creates a task on a repository and starts its first agent. The gate is checked before anything is stored,
  * so a refusal leaves no task behind. Returns the task id.
  */
-export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean }): Promise<number> {
+export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean; openPullRequest: boolean }): Promise<number> {
   const repo = getRepo(p.repoId);
   check(repo, 'Repository not found.', 404);
   check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
   await openTaskGate(p.agent, repo, p.browser);
-  const task = createTask({ repoId: repo.id, title: p.title, body: p.body });
+  const task = createTask({ repoId: repo.id, title: p.title, body: p.body, openPr: p.openPullRequest });
   try {
     await startTaskRun({ task, agent: p.agent, prompt: null, browser: p.browser });
   } catch (err) {
