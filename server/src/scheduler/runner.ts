@@ -276,7 +276,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     SESSION_ID: r.id,
     EFFORT: agent.effort ?? '',
     MAX_TURNS: String(r.max_turns ?? agent.max_turns),
-    MAX_BUDGET_USD: r.billing === 'api' ? String(getSettings().apiRunCapUsd) : '',
+    MAX_BUDGET_USD: r.billing === 'api' ? String(model.apiCaps.perRunUsd) : '',
     RESUME: r.resumes > 0 ? '1' : '',
   };
   // A task run has no ticket to raise from, and its own result schema.
@@ -377,12 +377,12 @@ async function publishSpec(ctx: Ctx) {
   };
 }
 
-function describeError(res: NonNullable<ClaudeRun['result']>, maxTurns: number): string {
+function describeError(res: NonNullable<ClaudeRun['result']>, maxTurns: number, runCapUsd: number | undefined): string {
   switch (res.subtype) {
     case 'error_max_turns':
       return `Reached the ${maxTurns}-turn limit.`;
     case 'error_max_budget_usd':
-      return `Reached the $${getSettings().apiRunCapUsd} per-run API budget.`;
+      return runCapUsd === undefined ? 'Reached the per-run API budget.' : `Reached the $${runCapUsd} per-run API budget.`;
     case 'error_max_structured_output_retries':
       return "Couldn't produce a valid structured result.";
     default:
@@ -619,7 +619,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     }
     throw new Error(`Claude Code exited (code ${state.exitCode}) without a result. See the run log.`);
   }
-  if (res.isError) throw new (res.subtype === 'error_max_turns' ? LimitReached : Error)(describeError(res, maxTurns));
+  if (res.isError) throw new (res.subtype === 'error_max_turns' ? LimitReached : Error)(describeError(res, maxTurns, getConnection(r.model_connection_id)?.apiCaps.perRunUsd));
   const parsed = parseResult(r.agent, res.structured, r.agent === 'classifier' ? splitRule(ctx.ticket!, r.mode) : undefined);
   if (typeof parsed === 'string') throw new Error(`The agent's result was invalid: ${parsed}`);
   await copyBackMedia(ctx, parsed);

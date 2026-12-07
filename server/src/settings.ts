@@ -7,8 +7,6 @@ export const DEFAULT_SETTINGS: Settings = {
   // Nothing launches until you've configured Workshop and switched it on.
   mode: 'paused',
   timezone: process.env.TZ || Intl.DateTimeFormat().resolvedOptions().timeZone,
-  apiRunCapUsd: 5,
-  apiDailyCapUsd: 20,
   pollMinutes: 3,
   authors: [],
   ticketOrder: 'updated-asc',

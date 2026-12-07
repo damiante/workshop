@@ -49,7 +49,7 @@ Each run is three containers sharing one volume:
 
 1. `prepare`: fetches the repository with a read-only token scoped to that one repository and valid for an hour. The token is never written to the volume. On a branch that already exists, it merges the base branch in, so fixes pushed to the base since the ticket started reach its later runs. The Code reviewer and Design adversary are left out, so they see the change as it was made. A conflicting merge is dropped and left for the Merge agent at merge time.
 2. `run`: Claude Code, as a non-root user, with permission prompts skipped. It has **no git credentials**.
-3. `publish`: commits anything left uncommitted, then pushes with a write token scoped to that one repository.
+3. `publish`: copies the agent's commits into a fresh repository, commits anything left uncommitted there and pushes with a write token scoped to that one repository. Nothing the agent left in `.git` (hooks, filters, config) runs while the token is present.
 
 The agent returns a result validated against a JSON schema (`--json-schema`). Workshop then applies every label, comment, branch, pull request and merge itself, through the provider interfaces. This keeps the state machine deterministic: no LLM can forget a label. It also limits what a prompt injection in issue text can do: the agent can't push anywhere or leak a GitHub token. And it keeps prompts provider-agnostic.
 

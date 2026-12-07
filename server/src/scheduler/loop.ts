@@ -457,12 +457,19 @@ function subscriptions(s: Settings, now: number, ignoreLimits = false) {
 const offering = (pool: ReturnType<typeof subscriptions>, model: string, agent?: AgentName) =>
   pool.filter((c) => (c.pair ? Boolean(agent && c.roles?.includes(agent)) && !c.full : c.models.includes(model)));
 
-/** The first connection in your order with an API key that offers the model, paused or not: pausing only manages subscriptions. */
-const apiConnectionFor = (model: string) =>
-  listConnections('model').find((c) => {
-    const p = modelsOf(c);
-    return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
-  }) ?? null;
+/**
+ * The first connection in your order with an API key that offers the model and is under its own daily limit, paused
+ * or not: pausing only manages subscriptions. When every one is over, the first one's reason.
+ */
+const apiConnectionFor = (model: string, spentToday: (id: number) => number) =>
+  pickSubscription(
+    listConnections('model')
+      .filter((c) => {
+        const p = modelsOf(c);
+        return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
+      })
+      .map((c) => ({ id: c.id, block: apiCapBlock(spentToday(c.id), c.apiCaps.dailyUsd, c.name), failing: false })),
+  );
 
 /**
  * Where a subscription run on a paused connection can carry on: the subscription the queue would pick for
@@ -675,7 +682,7 @@ interface Gate {
  * order that can run it, the API cap or a subscription's allowance. Hosts aren't part of it: they're placed after
  * every candidate is known. Returns the first reason the agent waits, if any.
  */
-function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spentToday: number, s: Settings): Gate {
+function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spentToday: (connectionId: number) => number): Gate {
   const cls = getAgent(agent);
   const name = AGENT_INFO[agent].label;
   const billing = cls.billing;
@@ -685,8 +692,9 @@ function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spe
   let model: string | null = cls.model;
   let blockedBy: string | null = null;
   if (billing === 'api') {
-    useConnection = apiConnectionFor(cls.model);
-    blockedBy = useConnection ? apiCapBlock(spentToday, s) : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
+    const pick = apiConnectionFor(cls.model, spentToday);
+    useConnection = pick ? { id: pick.id } : null;
+    blockedBy = pick ? pick.block : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
   } else {
     // Your subscriptions in your order, whoever provides them: the first that can take this run does, on its
     // own model of the same class as the agent's.
@@ -712,7 +720,7 @@ function taskGate(agent: AgentName, repo: RepoRow, browser: boolean): Gate & { h
   const now = Date.now();
   // On a task the browser flag alone picks the browser image (and so a large slot), whatever the agent.
   const size = agentSize('task', parseLabels([]), browser);
-  const gate = agentGate(agent, subscriptions(s, now), apiSpendSince(startOfDay(now, s.timezone)), s);
+  const gate = agentGate(agent, subscriptions(s, now), (id) => apiSpendSince(startOfDay(now, s.timezone), id));
   let { blockedBy } = gate;
   if (!blockedBy) {
     const until = vcsConn(repo)?.rateLimitedUntil?.() ?? null;
@@ -814,7 +822,9 @@ type Ranked = Candidate & { priority: number; repoPriority: number; boosted: boo
 /** Every ticket Workshop could work on next, with the reason it's waiting (if any) but no host yet, in no order. */
 function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean }): Ranked[] {
   const modeReason = opts.ignoreMode ? null : modeBlock(s);
-  const spentToday = apiSpendSince(startOfDay(now, s.timezone));
+  const dayStart = startOfDay(now, s.timezone);
+  const spent = new Map<number, number>();
+  const spentToday = (id: number) => spent.get(id) ?? spent.set(id, apiSpendSince(dayStart, id)).get(id)!;
   const repos = new Map(all<RepoRow>('SELECT * FROM repos').map((r) => [r.id, r]));
   const rows = all<TicketRow>(`${openTicketsSql} ORDER BY ${ORDER_SQL[s.ticketOrder] ?? ORDER_SQL['updated-asc']}, t.id`);
   const pool = subscriptions(s, now);
@@ -848,7 +858,7 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
-    const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday, s);
+    const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
     out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
   }
