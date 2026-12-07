@@ -89,6 +89,7 @@ export function Tasks() {
   const [body, setBody] = useState('');
   const [agent, setAgent] = useState<AgentName>('task');
   const [browser, setBrowser] = useState(false);
+  const [skills, setSkills] = useState<string[]>([]);
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   if (!data) return <ErrorNote error={error} />;
@@ -100,7 +101,7 @@ export function Tasks() {
     setStarting(true);
     setProblem(null);
     localStorage.setItem(REPO_KEY, repoId);
-    api<TaskView>('/tasks', { body: { repoId: Number(repoId), title: title.trim() || undefined, body, agent, browser } })
+    api<TaskView>('/tasks', { body: { repoId: Number(repoId), title: title.trim() || undefined, body, agent, browser, skills: skills.filter((s) => data.skills.some((k) => k.name === s)) } })
       .then((task) => navigate(`/tasks/${task.id}`), (err: Error) => setProblem(err.message))
       .finally(() => setStarting(false));
   };
@@ -134,6 +135,20 @@ export function Tasks() {
             </label>
             <AgentSelect agents={data.agents} value={agent} onChange={setAgent} />
             <BrowserBox checked={browser} onChange={setBrowser} />
+            {data.skills.length > 0 && (
+              <fieldset className="stack" style={{ gap: 6, border: 0, padding: 0, margin: 0 }}>
+                <legend>Skills</legend>
+                {data.skills.map((s) => (
+                  <label key={s.name} className="row" style={{ gap: 6, flexWrap: 'nowrap', alignItems: 'baseline' }}>
+                    <input type="checkbox" checked={skills.includes(s.name)} onChange={(e) => setSkills(e.target.checked ? [...skills, s.name] : skills.filter((k) => k !== s.name))} />
+                    <span>
+                      {s.name}
+                      <span className="small muted"> {s.description}</span>
+                    </span>
+                  </label>
+                ))}
+              </fieldset>
+            )}
             <ErrorNote error={problem} />
             <div className="row">
               <button type="submit" className="primary" disabled={starting || !body.trim()}>

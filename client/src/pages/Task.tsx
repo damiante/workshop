@@ -143,6 +143,7 @@ export function Task() {
               Task {t.id} in {t.repo}
             </span>
             <span className="muted mono">{t.branch}</span>
+            {t.skills.length > 0 && <span className="muted">Skills: {t.skills.join(', ')}</span>}
             <Status tone={state.tone}>{state.label}</Status>
           </div>
         </div>

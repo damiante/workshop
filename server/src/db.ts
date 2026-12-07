@@ -423,6 +423,9 @@ export const MIGRATIONS = [
   INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
     SELECT 'task', model, effort, billing, 200, 120 FROM agent_classes WHERE name = 'implement';
   `,
+  `
+  ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'; -- JSON names of the shipped skills every run on the task loads
+  `,
 ];
 
 export let db: DatabaseSync;

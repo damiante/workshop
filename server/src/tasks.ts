@@ -16,10 +16,14 @@ export interface TaskRow {
   branch: string;
   /** A run pushed the branch with commits ahead of the base (0 or 1). */
   pushed: number;
+  /** JSON list of the names of the skills the task loads. */
+  skills: string;
   closed_at: number | null;
   created_at: number;
   updated_at: number;
 }
+
+export const taskSkills = (t: Pick<TaskRow, 'skills'>): string[] => JSON.parse(t.skills);
 
 export const getTask = (id: number) => one<TaskRow>('SELECT * FROM tasks WHERE id = ?', id);
 
@@ -47,9 +51,9 @@ export function touchTask(id: number | null) {
   publish('tasks');
 }
 
-export function createTask(p: { repoId: number; title: string; body: string }): TaskRow {
+export function createTask(p: { repoId: number; title: string; body: string; skills: string[] }): TaskRow {
   const now = Date.now();
-  const { lastInsertRowid } = run('INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', p.repoId, p.title, p.body, '', now, now);
+  const { lastInsertRowid } = run('INSERT INTO tasks (repo_id, title, body, branch, skills, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', p.repoId, p.title, p.body, '', JSON.stringify(p.skills), now, now);
   const id = Number(lastInsertRowid);
   run('UPDATE tasks SET branch = ? WHERE id = ?', taskBranch(id, p.title), id);
   publish('tasks');
@@ -82,6 +86,7 @@ function summary(t: TaskListRow, latest: ViewRow | undefined): Omit<TaskSummary,
     title: t.title,
     closed: t.closed_at !== null,
     branch: t.branch,
+    skills: taskSkills(t),
     branchUrl: t.pushed ? `${t.repo_url}/tree/${t.branch}` : null,
     createdAt: t.created_at,
     updatedAt: t.updated_at,

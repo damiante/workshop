@@ -53,7 +53,7 @@ describe('backfillSpend', () => {
     fs.rmSync(file, { force: true });
     const old = new DatabaseSync(file);
     old.exec('PRAGMA foreign_keys = ON');
-    for (const m of MIGRATIONS.slice(0, -1)) old.exec(m);
+    for (const m of MIGRATIONS.slice(0, MIGRATIONS.findIndex((x) => x.includes('CREATE TABLE runs_new')))) old.exec(m);
     old.exec("INSERT INTO connections (kind, provider, name, config, created_at, updated_at) VALUES ('vcs', 'github', 'g', '{}', 0, 0)");
     old.exec("INSERT INTO repos (id, vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (1, 1, 1, 'me/gone', 'main', 'u', 1)");
     old.exec("INSERT INTO tickets (id, repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 1, 3, 't', '', 'u', 'me', 'open', '[]', 'x')");
