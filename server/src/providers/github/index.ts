@@ -115,6 +115,38 @@ const split = (repo: RepoRef) => {
   return { owner, repo: name };
 };
 
+interface PullLike {
+  number: number;
+  node_id: string;
+  title: string;
+  body?: string | null;
+  user?: { login: string } | null;
+  html_url: string;
+  labels: { name: string }[];
+  updated_at: string;
+  created_at: string;
+  draft?: boolean;
+  head: { ref: string; sha: string; repo: { full_name: string } | null };
+}
+
+/** A pull request as the pulls API returns it, listed or fetched. */
+const pullOf = (p: PullLike, repo: RepoRef): RemotePullRequest => ({
+  number: p.number,
+  nodeId: p.node_id,
+  title: p.title,
+  body: p.body ?? '',
+  author: p.user?.login ?? 'ghost',
+  url: p.html_url,
+  labels: p.labels.map((l) => l.name),
+  updatedAt: p.updated_at,
+  createdAt: p.created_at,
+  headRef: p.head.ref,
+  headRepo: p.head.repo ? (p.head.repo.full_name.toLowerCase() === repo.fullName.toLowerCase() ? null : p.head.repo.full_name) : undefined,
+  headSha: p.head.sha,
+  maintainerCanModify: Boolean((p as { maintainer_can_modify?: boolean }).maintainer_can_modify),
+  draft: Boolean(p.draft),
+});
+
 const status = (err: unknown) => (err as { status?: number }).status;
 
 interface IssueLike {
@@ -526,21 +558,18 @@ export class GitHubApp implements VcsHost, TicketSource {
   async listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]> {
     const kit = await this.kit(repo);
     const pulls = await kit.paginate('GET /repos/{owner}/{repo}/pulls', { ...split(repo), state: 'open', per_page: 100 });
-    return pulls.map((p) => ({
-      number: p.number,
-      nodeId: p.node_id,
-      title: p.title,
-      body: p.body ?? '',
-      author: p.user?.login ?? 'ghost',
-      url: p.html_url,
-      labels: p.labels.map((l) => l.name),
-      updatedAt: p.updated_at,
-      createdAt: p.created_at,
-      headRef: p.head.ref,
-      headRepo: p.head.repo ? (p.head.repo.full_name.toLowerCase() === repo.fullName.toLowerCase() ? null : p.head.repo.full_name) : undefined,
-      headSha: p.head.sha,
-      maintainerCanModify: Boolean((p as { maintainer_can_modify?: boolean }).maintainer_can_modify),
-    }));
+    return pulls.map((p) => pullOf(p, repo));
+  }
+
+  async pullRequest(repo: RepoRef, number: number) {
+    const kit = await this.kit(repo);
+    try {
+      const { data: p } = await kit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...split(repo), pull_number: number });
+      return { ...pullOf(p, repo), state: p.merged ? ('merged' as const) : p.state === 'closed' ? ('closed' as const) : ('open' as const) };
+    } catch (err) {
+      if ((err as { status?: number }).status === 404) return null;
+      throw err;
+    }
   }
 
   async approvedBy(repo: RepoRef, number: number, headSha: string, reviewers: string[]): Promise<string | null> {

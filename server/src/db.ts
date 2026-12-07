@@ -445,6 +445,10 @@ export const MIGRATIONS = [
   UPDATE settings SET value = json_set(value, '$.mode', 'always') WHERE key = 'settings' AND value ->> '$.mode' = 'scheduled';
   UPDATE settings SET value = json_remove(value, '$.days', '$.start', '$.end') WHERE key = 'settings';
   `,
+  // Pull requests from other people you approved in Workshop rather than with a GitHub review (#190).
+  `
+  ALTER TABLE tickets ADD COLUMN approved_here INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export let db: DatabaseSync;

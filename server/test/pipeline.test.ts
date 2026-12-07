@@ -6093,6 +6093,7 @@ describe('outside pull requests', () => {
     headRepo: 'friend/app' as string | null,
     headSha: 'aaa',
     maintainerCanModify: true,
+    draft: false,
     ...over,
   });
   const listing = (...pulls: object[]) => {
@@ -6148,6 +6149,33 @@ describe('outside pull requests', () => {
     await syncRepo(repo());
     listing(pull({ labels: [MERGE], updatedAt: '2026-10-13T02:00:00Z' }));
     approve(null);
+    await syncRepo(repo());
+    expect(row()).toBeUndefined();
+    expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+  });
+
+  it('keeps a pull request approved in Workshop when it is updated, without reading reviews', async () => {
+    run(
+      `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, head_repo, approved_sha, approved_here)
+       VALUES (1, 40, 'Fix a typo', '', 'u', 'friend', 'open', ?, '2026-10-13T00:00:00Z', 'pr', 'fix-typo', 40, 'friend/app', 'aaa', 1)`,
+      JSON.stringify([MERGE]),
+    );
+    listing(pull({ labels: [MERGE], updatedAt: '2026-10-13T02:00:00Z', title: 'Fix two typos' }));
+    approve(null);
+    await syncRepo(repo());
+    expect(row()).toMatchObject({ approved_sha: 'aaa', approved_here: 1, approved_by: null, title: 'Fix two typos' });
+    expect(fake.vcs.approvedBy).not.toHaveBeenCalled();
+    expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it('drops a pull request approved in Workshop when the head moves', async () => {
+    run(
+      `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, head_repo, approved_sha, approved_here)
+       VALUES (1, 40, 'Fix a typo', '', 'u', 'friend', 'open', ?, '2026-10-13T00:00:00Z', 'pr', 'fix-typo', 40, 'friend/app', 'aaa', 1)`,
+      JSON.stringify([MERGE]),
+    );
+    listing(pull({ headSha: 'bbb', labels: [MERGE], updatedAt: '2026-10-13T02:00:00Z' }));
+    approve('me');
     await syncRepo(repo());
     expect(row()).toBeUndefined();
     expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
