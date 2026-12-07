@@ -312,6 +312,46 @@ describe('GitHub createTicket', () => {
   });
 });
 
+describe('GitHub outside pull requests', () => {
+  const pulls = [
+    { number: 1, node_id: 'n1', title: 'Fork', body: null, user: { login: 'friend' }, html_url: 'u1', labels: [{ name: 'bug' }], updated_at: 't', created_at: 'c', head: { ref: 'fix', sha: 'aaa', repo: { full_name: 'friend/app' } }, maintainer_can_modify: true },
+    { number: 2, title: 'Same repo', body: 'b', user: { login: 'mate' }, html_url: 'u2', labels: [], updated_at: 't', head: { ref: 'topic', sha: 'bbb', repo: { full_name: 'Me/App' } }, maintainer_can_modify: false },
+    { number: 3, title: 'Gone', body: '', user: null, html_url: 'u3', labels: [], updated_at: 't', head: { ref: 'old', sha: 'ccc', repo: null } },
+  ];
+  const gh = (reviews: object[], auth: 'app' | 'token' = 'app') => {
+    const app =
+      auth === 'token'
+        ? new GitHubApp({ auth: 'token', appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] }, { token: 'ghp_secret' })
+        : new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    const paginate = vi.fn(async (route: string) => (route.includes('/reviews') ? reviews : pulls));
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(), paginate });
+    return { app, paginate };
+  };
+  const review = (state: string, login = 'me', commit_id = 'aaa') => ({ state, user: { login }, commit_id });
+
+  it('lists open pull requests with where the branch lives', async () => {
+    const { app, paginate } = gh([]);
+    const list = await app.listPullRequests(repo);
+    expect(paginate).toHaveBeenCalledWith('GET /repos/{owner}/{repo}/pulls', expect.objectContaining({ state: 'open', per_page: 100 }));
+    expect(list.map((p) => p.headRepo)).toEqual(['friend/app', null, undefined]);
+    expect(list[0]).toMatchObject({ number: 1, headRef: 'fix', headSha: 'aaa', author: 'friend', labels: ['bug'], maintainerCanModify: true, body: '' });
+    expect(list[2].author).toBe('ghost');
+  });
+
+  it('names the approver of the current commit only', async () => {
+    expect(await gh([review('APPROVED')]).app.approvedBy(repo, 1, 'aaa', ['me'])).toBe('me');
+    expect(await gh([review('APPROVED', 'me', 'older')]).app.approvedBy(repo, 1, 'aaa', ['me'])).toBeNull();
+    expect(await gh([review('APPROVED', 'stranger')]).app.approvedBy(repo, 1, 'aaa', ['me'])).toBeNull();
+    expect(await gh([review('APPROVED'), review('CHANGES_REQUESTED')]).app.approvedBy(repo, 1, 'aaa', ['me'])).toBeNull();
+    expect(await gh([review('CHANGES_REQUESTED'), review('APPROVED')]).app.approvedBy(repo, 1, 'aaa', ['me'])).toBe('me');
+  });
+
+  it("ignores a comment review from you under a token", async () => {
+    expect(await gh([review('APPROVED'), review('COMMENTED')], 'token').app.approvedBy(repo, 1, 'aaa', ['me'])).toBe('me');
+    expect(await gh([review('COMMENTED')], 'token').app.approvedBy(repo, 1, 'aaa', ['me'])).toBeNull();
+  });
+});
+
 describe('GitHub contributors and users', () => {
   function gh(request: (route: string) => Promise<unknown>) {
     const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });

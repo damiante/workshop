@@ -67,6 +67,16 @@ export interface TicketRow {
   bypass_limits: number;
   updated_at: string;
   created_at: string | null;
+  /** 'issue', or 'pr' for a pull request from someone else that you approved (#188). */
+  kind: 'issue' | 'pr';
+  /** For a 'pr' row: the fork's full name; null for a branch in the same repository. */
+  head_repo: string | null;
+  /** For a 'pr' row: whether the author lets maintainers push to the branch (0 or 1). */
+  maintainer_can_modify: number | null;
+  /** For a 'pr' row: the head commit the approval was for. Null means no approval. */
+  approved_sha: string | null;
+  /** For a 'pr' row: the allowed reviewer who approved it. */
+  approved_by: string | null;
 }
 
 export const MAX_ATTEMPTS = 2;
@@ -119,7 +129,8 @@ export const openTicketsSql = `SELECT t.* FROM tickets t JOIN repos r ON r.id = 
 export const getRepo = (id: number) => one<RepoRow>('SELECT * FROM repos WHERE id = ?', id);
 export const getTicket = (id: number) => one<TicketRow>('SELECT * FROM tickets WHERE id = ?', id);
 export const labelsOf = (t: TicketRow): string[] => JSON.parse(t.labels);
-export const ticketInScope = (t: TicketRow, repo: RepoRow) => inScope(repo.selection, labelsOf(t));
+/** Whether a ticket is one of Workshop's to work on: an approval counts as nominating a pull request from someone else. */
+export const ticketInScope = (t: TicketRow, repo: RepoRow) => (t.kind === 'pr' && t.approved_sha !== null) || inScope(repo.selection, labelsOf(t));
 /** Open tickets this one waits for, as display refs such as "#2" or "other/repo#5". */
 export const blockersOf = (t: TicketRow): string[] => JSON.parse(t.blocked_by);
 /** A blocker ref as a graph key: `#n` becomes `owner/repo#n`, all lower case. */
@@ -315,6 +326,11 @@ export function isAllowedAuthor(login: string, repo: Pick<RepoRow, 'authors' | '
   return apps.some((c) => `${(JSON.parse(c.config) as { slug?: string }).slug}[bot]`.toLowerCase() === l);
 }
 
+/** Like `isAllowedAuthor`, for a stored ticket: a pull request from someone else is allowed by who approved it, not who wrote it. */
+export function isAllowedTicket(t: TicketRow, repo: Pick<RepoRow, 'authors' | 'selected_authors'>) {
+  return t.kind === 'pr' ? t.approved_sha !== null && isAllowedAuthor(t.approved_by ?? '', repo) : isAllowedAuthor(t.author, repo);
+}
+
 export function activeRunId(ticketId: number) {
   return one<{ id: string }>("SELECT id FROM runs WHERE ticket_id = ? AND status IN ('starting', 'running', 'publishing', 'paused')", ticketId)?.id ?? null;
 }
@@ -400,7 +416,8 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
   const labels = labelsOf(t);
   const state = parseLabels(labels);
   const step = nextStep(state, t.state === 'open');
-  const next = step && !inScope(repo.selection, labels)
+  const inScoped = ticketInScope(t, repo);
+  const next = step && !inScoped
     ? 'Not nominated'
     : state.stage === 'pr-review' && !state.needsInfo ? 'Waiting for your review' : (step && dependencyBlock(blockersOf(t))) || describeStep(step, state.stage);
   const attention = attentionOf({ ...state, skipped: state.skip, prStatus: t.pr_status, activeRunId: activeRun });
@@ -411,6 +428,9 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     title: t.title,
     url: t.url,
     author: t.author,
+    kind: t.kind,
+    headRepo: t.head_repo,
+    approvedSha: t.approved_sha,
     state: t.state,
     labels,
     size: state.size,
@@ -418,7 +438,7 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     needsInfo: state.needsInfo,
     skipped: state.skip,
     failed: state.failed,
-    nominated: repo.selection === 'nominated' ? labels.includes(label.nominated) : null,
+    nominated: repo.selection === 'nominated' ? inScoped : null,
     next,
     branch: t.branch,
     prNumber: t.pr_number,

@@ -32,7 +32,7 @@ const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
-const { checkingBlockers, closeFinishedSplits, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
+const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
 const { pushMessage } = await import('../src/scheduler/merge.ts');
 const { getSettings, saveSettings } = await import('../src/settings.ts');
 const { label } = await import('../src/workflow/labels.ts');
@@ -140,6 +140,8 @@ beforeEach(() => {
     }),
     fileUrl: (repo: { fullName: string }, branch: string, path: string) => `https://github.com/${repo.fullName}/blob/${branch}/${path}`,
     reviewFeedback: async () => [],
+    listPullRequests: async () => [],
+    approvedBy: vi.fn(async () => null),
     readFolder: vi.fn(async () => null),
     findPullRequest: vi.fn(async () => null),
     openPullRequest: vi.fn(async () => ({ number: 7, url: 'https://github.com/me/app/pull/7' })),
@@ -6015,5 +6017,152 @@ describe('a side lane (Codex on a ChatGPT plan)', () => {
     expect(JSON.parse(spec.env.CODEX_PRICES)['gpt-6.2-sol']).toEqual([2, 0.2, 10]);
     expect(spec.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
     expect(spec.files!['.workshop/prompt.md']).toBeTruthy();
+  });
+});
+
+describe('outside pull requests', () => {
+  const repo = () => one<any>('SELECT * FROM repos WHERE id = 1');
+  const MERGE = label.stage('merge');
+  const pull = (over: object = {}) => ({
+    number: 40,
+    title: 'Fix a typo',
+    body: 'Typo.',
+    author: 'friend',
+    url: 'https://github.com/me/app/pull/40',
+    labels: [] as string[],
+    updatedAt: '2026-10-13T01:00:00Z',
+    headRef: 'fix-typo',
+    headRepo: 'friend/app' as string | null,
+    headSha: 'aaa',
+    maintainerCanModify: true,
+    ...over,
+  });
+  const listing = (...pulls: object[]) => {
+    fake.vcs.listPullRequests = async () => pulls;
+  };
+  const row = () => one<any>('SELECT * FROM tickets WHERE repo_id = 1 AND number = 40');
+  const approve = (by: string | null = 'me') => {
+    fake.vcs.approvedBy = vi.fn(async () => by);
+  };
+
+  beforeEach(() => {
+    fake.tickets.listChanged = async () => [];
+    fake.vcs.pullRequestState = async () => ({ number: 7, url: 'u', state: 'open', headSha: 'abc', mergeable: 'clean', decision: null });
+    seenPulls.clear();
+    run("DELETE FROM tickets WHERE kind = 'pr'");
+    run("UPDATE repos SET selection = 'all'");
+  });
+  afterEach(() => run("UPDATE repos SET selection = 'all'"));
+
+  it('imports a pull request an allowed reviewer approved, with the merge label', async () => {
+    listing(pull());
+    approve('me');
+    await syncRepo(repo());
+    expect(row()).toMatchObject({ kind: 'pr', approved_sha: 'aaa', approved_by: 'me', head_repo: 'friend/app', branch: 'fix-typo', pr_number: 40, maintainer_can_modify: 1, author: 'friend', state: 'open' });
+    expect(fake.tickets.setLabels).toHaveBeenCalledWith(expect.anything(), 40, [MERGE], []);
+    expect(JSON.parse(row().labels)).toEqual([MERGE]);
+  });
+
+  it('does nothing without an approval of the current commit by an allowed reviewer', async () => {
+    listing(pull());
+    approve(null);
+    await syncRepo(repo());
+    expect(fake.vcs.approvedBy).toHaveBeenCalledWith(expect.anything(), 40, 'aaa', getSettings().authors);
+    expect(row()).toBeUndefined();
+    expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it('clears the approval when the head moves, without reading reviews', async () => {
+    listing(pull());
+    approve('me');
+    await syncRepo(repo());
+    listing(pull({ headSha: 'bbb', labels: [MERGE], updatedAt: '2026-10-13T02:00:00Z' }));
+    approve('me');
+    await syncRepo(repo());
+    expect(row()).toBeUndefined();
+    expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+    expect(fake.vcs.approvedBy).not.toHaveBeenCalled();
+  });
+
+  it('clears the approval when changes are requested', async () => {
+    listing(pull());
+    approve('me');
+    await syncRepo(repo());
+    listing(pull({ labels: [MERGE], updatedAt: '2026-10-13T02:00:00Z' }));
+    approve(null);
+    await syncRepo(repo());
+    expect(row()).toBeUndefined();
+    expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+  });
+
+  it('drops the row when the pull request closes', async () => {
+    listing(pull());
+    approve('me');
+    await syncRepo(repo());
+    listing();
+    await syncRepo(repo());
+    expect(row()).toBeUndefined();
+  });
+
+  it('removes a merge label added by hand when nobody approved', async () => {
+    listing(pull({ labels: [MERGE, 'bug'] }));
+    approve(null);
+    await syncRepo(repo());
+    expect(row()).toBeUndefined();
+    expect(fake.tickets.setLabels).toHaveBeenCalledWith(expect.anything(), 40, [], [MERGE]);
+  });
+
+  it.each([['me', 'a token'], ['bot[bot]', 'an App']])("never imports Workshop's own pull requests (%s, %s)", async (author) => {
+    listing(pull({ headRef: 'workshop/3-add-dark-mode', headRepo: null, author }));
+    approve('me');
+    await syncRepo(repo());
+    expect(row()).toBeUndefined();
+    expect(fake.vcs.approvedBy).not.toHaveBeenCalled();
+  });
+
+  it("reads reviews again only when the pull request changed", async () => {
+    listing(pull());
+    approve('me');
+    await syncRepo(repo());
+    await syncRepo(repo());
+    expect(fake.vcs.approvedBy).toHaveBeenCalledTimes(1);
+    expect(row()).toMatchObject({ approved_sha: 'aaa' });
+  });
+
+  it("doesn't touch an issue's own pull request checks", async () => {
+    listing(pull());
+    approve('me');
+    await syncRepo(repo());
+    expect(one<any>('SELECT pr_status FROM tickets WHERE id = 1').pr_status).toBeNull();
+  });
+
+  describe('guard until outside pull requests are merged through the API', () => {
+    const insert = (prStatus: string | null) =>
+      run(
+        `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, pr_status, head_repo, approved_sha, approved_by)
+         VALUES (1, 40, 'Fix a typo', '', 'u', 'friend', 'open', ?, '2026-10-13T00:00:00Z', 'pr', 'fix-typo', 40, ?, 'friend/app', 'aaa', 'me')`,
+        JSON.stringify([MERGE]),
+        prStatus,
+      );
+    const blocked = "Workshop doesn't merge pull requests from other people yet";
+
+    it.each([[null], ['conflict'], ['approved']])('neither merges nor starts an agent (pr_status %s)', async (status) => {
+      for (const selection of ['all', 'nominated']) {
+        run('UPDATE repos SET selection = ?', selection);
+        insert(status);
+        const id = one<any>('SELECT id FROM tickets WHERE number = 40').id;
+        fake.vcs.merge = vi.fn(async () => ({ merged: true }));
+        fake.vcs.updateBranch = vi.fn(async () => {});
+        await mergeApproved(false);
+        expect(fake.vcs.merge).not.toHaveBeenCalled();
+        expect(fake.vcs.updateBranch).not.toHaveBeenCalled();
+        expect(buildQueue().find((c) => c.ticket.id === id)).toMatchObject({ blockedBy: blocked });
+        expect(() => launchNow(id)).toThrow(`Can't start an agent yet: ${blocked}.`);
+        allocate(getSettings(), Date.now());
+        expect(all('SELECT * FROM runs WHERE ticket_id = ?', id)).toEqual([]);
+        expect(ticketView(getTicket(id)!, getRepo(1)!)).toMatchObject({ kind: 'pr', headRepo: 'friend/app', approvedSha: 'aaa', next: expect.not.stringContaining('Not nominated') });
+        run('DELETE FROM tickets WHERE id = ?', id);
+      }
+    });
   });
 });

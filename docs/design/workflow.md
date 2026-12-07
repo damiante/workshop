@@ -105,6 +105,15 @@ Each sync checks every pull request waiting on you. Only a formal review counts 
 - **Issue closed by you:** Workshop stops any run, clears its labels, closes its open pull request and deletes the branch it created.
 - **Merged (by Workshop, the Merge agent or you):** the ticket is closed, its stage cleared, and its branch and any rescue branch are deleted. A branch that can't be deleted is logged and ignored.
 
+### Pull requests from other people
+
+You can also approve a pull request someone else opened on a tracked repository, from a branch in the same repository or from a fork. Each sync lists the open ones and reads the reviews of those that changed since the last sync. Workshop's own pull requests (branches starting `workshop/`) are skipped by branch, not by author, because with a personal access token they're authored by you.
+
+- **Approved:** the latest approving or changes-requested review **of the current head commit** by one of your authors is an approval. Workshop adds a ticket (`kind = 'pr'`, with the head branch, the fork's name and the approved commit) and puts `workshop/stage:merge` on the pull request. The allowlist is checked against the approver, not the pull request's author, and in a repository that only works on nominated tickets the approval counts as nominating it. Only `Approve` and `Request changes` count: a plain comment review never does, under either sign-in.
+- **The approval is lost** when the head moves to another commit, when a newer review requests changes, or when the pull request is closed or merged by someone else. Workshop then removes its `workshop/*` labels from the pull request and drops the ticket. To withdraw an approval, request changes: taking the merge label off by hand only has it added again while the approval holds.
+- **A merge label added by hand** with no approval behind it is removed.
+- **Not merged yet:** these tickets show in the queue as waiting ("Workshop doesn't merge pull requests from other people yet"). No agent runs on them and nothing merges them until "Merge outside pull requests through the API" is done.
+
 ## Merging
 
 For a ticket in `stage:merge`, Workshop reads the pull request's mergeability:
