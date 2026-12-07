@@ -809,3 +809,17 @@ export interface SyncProgress {
   /** The sync failures of the last pass, if any. */
   lastError: string | null;
 }
+
+/** A ticket in a batch to load. A dep is another ticket's `id`, or "#123" for an issue already on GitHub. */
+export interface BatchTicket {
+  id: string;
+  title: string;
+  body: string;
+  deps: string[];
+  labels?: string[];
+}
+
+/** The result of validating a batch: the load order (least dependent first), or readable errors. */
+export type BatchPlan =
+  | { ok: true; order: BatchTicket[]; waves: number; writes: number }
+  | { ok: false; errors: string[] };
