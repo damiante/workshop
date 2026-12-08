@@ -112,6 +112,16 @@ case "${1:-}" in
       if [ "${#parents[@]}" != 3 ] || [ "${parents[1]}" != "$APPROVED_SHA" ] || ! g merge-base --is-ancestor "${parents[2]}" "origin/$BASE_BRANCH"; then
         printf '{"refused":"shape"}\n'; exit 4
       fi
+      if [ -n "${CARRY_BRANCH:-}" ]; then
+        # Workshop can't push to the head: the merge commit goes to Workshop's own branch in the base repository,
+        # but only while the pull request's head is still the approved commit. The branch is rebuilt every run.
+        if [ "$(g ls-remote "$PUSH_URL" "$HEAD_REF" | cut -f1)" != "$APPROVED_SHA" ]; then
+          printf '{"refused":"moved"}\n'; exit 4
+        fi
+        g push --force "$PUSH_URL" "HEAD:refs/heads/$CARRY_BRANCH"
+        printf '{"before":"%s","after":"%s","ahead":%s,"carried":"%s"}\n' "$APPROVED_SHA" "$(g rev-parse HEAD)" "$(g rev-list --count "origin/$BASE_BRANCH..HEAD")" "$CARRY_BRANCH"
+        exit 0
+      fi
       if ! g push --force-with-lease="refs/heads/$BRANCH:$APPROVED_SHA" "$PUSH_URL" "HEAD:refs/heads/$BRANCH"; then
         if [ "$(g ls-remote "$PUSH_URL" "refs/heads/$BRANCH" | cut -f1)" != "$APPROVED_SHA" ]; then
           printf '{"refused":"moved"}\n'; exit 4

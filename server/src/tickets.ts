@@ -83,7 +83,20 @@ export interface TicketRow {
   reviewed_sha: string | null;
   /** For a 'pr' row: approved_sha when Workshop asked the contributor to update their branch, so it asks once. */
   update_requested_sha: string | null;
+  /** For a 'pr' row Workshop can't push to: JSON `Carry`, the branch and pull request it merges instead (#192). */
+  carry: string | null;
 }
+
+/** Workshop's own branch and pull request that carry an outside pull request with its conflicts resolved. */
+export interface Carry {
+  branch: string;
+  /** The head Workshop pushed to the branch. Only this commit, or GitHub's own update of it, is merged. */
+  sha: string;
+  pr: number;
+  url: string;
+  merged?: { sha?: string; url: string };
+}
+export const carryOf = (t: TicketRow): Carry | null => (t.carry ? JSON.parse(t.carry) : null);
 
 export const MAX_ATTEMPTS = 2;
 
@@ -555,11 +568,30 @@ export function storeOutsidePull(repo: RepoRow, pull: RemotePullRequest, approva
   return one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, pull.number)!;
 }
 
+/** Closes Workshop's carry pull request for an outside pull request that is no longer approved, and deletes the carry branch. Only warns on failure. */
+export async function dropCarry(repo: RepoRow, t: TicketRow) {
+  const carry = carryOf(t);
+  if (!carry) return;
+  const vcs = vcsFor(repo);
+  const ref = repoRef(repo);
+  try {
+    const state = await vcs.pullRequestState(ref, carry.pr, []);
+    if (state.state === 'open') {
+      await vcs.commentOnPullRequest(ref, carry.pr, 'The pull request it carries is no longer approved, so Workshop closed this.');
+      await vcs.closePullRequest(ref, carry.pr);
+    }
+  } catch (err) {
+    console.warn(`Couldn't close the carry pull request #${carry.pr}: ${(err as Error).message}`);
+  }
+  await vcs.deleteBranch(ref, carry.branch).catch((err) => console.warn(`Couldn't delete ${carry.branch}: ${(err as Error).message}`));
+}
+
 /** Takes Workshop's labels off a pull request from someone else and deletes its row, if there is one. Returns whether a row was deleted; the caller publishes. */
 export async function dropOutsidePull(repo: RepoRow, number: number, labels: string[], row?: TicketRow): Promise<boolean> {
   const ours = labels.filter((l) => l.startsWith('workshop/'));
   if (ours.length) await sourceFor(repo).setLabels(repoRef(repo), number, [], ours);
   if (!row) return false;
+  if (row.carry) await dropCarry(repo, row);
   run('DELETE FROM tickets WHERE id = ?', row.id);
   return true;
 }

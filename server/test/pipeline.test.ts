@@ -6677,25 +6677,121 @@ describe('outside pull requests', () => {
       expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
     });
 
-    it.each([
-      ['a fork without maintainer edits', { head_repo: 'friend/app', maintainer_can_modify: 0 }, null],
-      ['a fork the provider can\'t push to (an App connection)', { head_repo: 'friend/app', maintainer_can_modify: 1 }, "the Workshop GitHub App can't push to forks outside its installation"],
-    ])('waits on a conflict and starts no agent: %s', async (_name, over, why) => {
-      const block = why ?? "the fork doesn't allow edits from maintainers";
-      fake.vcs.pullRequestPushBlock = () => block;
-      insert(null, over);
-      state({ mergeable: 'conflict' });
-      await mergeApproved(false);
-      await mergeApproved(false);
-      expect(row()).toMatchObject({ pr_status: 'conflict' });
-      expect(fake.vcs.merge).not.toHaveBeenCalled();
-      const reason = `Workshop can't resolve this conflict: ${block}. Ask the contributor to merge \`main\` into their branch`;
-      expect(buildQueue().find((c) => c.ticket.id === id())).toMatchObject({ blockedBy: reason });
-      expect(() => launchNow(id())).toThrow(`Can't start an agent yet: ${reason}.`);
-      allocate(getSettings(), Date.now());
-      expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
-      expect(all("SELECT * FROM alerts WHERE kind = 'merge-conflict-outside'")).toHaveLength(1);
-      run("DELETE FROM alerts WHERE kind = 'merge-conflict-outside'");
+    describe('carrying a conflict Workshop can\'t push to', () => {
+      const carryCases = [
+        ['an App-auth fork', { head_repo: 'friend/app', maintainer_can_modify: 1 }, "the Workshop GitHub App can't push to forks outside its installation"],
+        ['a token fork without maintainer edits', { head_repo: 'friend/app', maintainer_can_modify: 0 }, "the fork doesn't allow edits from maintainers"],
+      ] as const;
+      /** The original and its carry pull request (7) each answer for themselves. */
+      const states = (original: object = {}, carry: object = {}) => {
+        fake.vcs.pullRequestState = vi.fn(async (_r: unknown, n: number) =>
+          n === 7
+            ? { number: 7, url: 'https://github.com/me/app/pull/7', state: 'open', headSha: 'mmm', mergeable: 'clean', decision: null, ...carry }
+            : { number: 40, url: 'u', state: 'open', headSha: 'aaa', mergeable: 'conflict', decision: null, ...original },
+        );
+      };
+      const carryRun = async (publish = [line({ before: 'aaa', after: 'mmm', ahead: 1, carried: 'workshop/pr-40' })]) => {
+        const env = merging(publish);
+        const r = await settle(launchOutside());
+        return { env, r };
+      };
+      const setup = (over: object, why: string) => {
+        fake.vcs.pullRequestPushBlock = () => why;
+        fake.vcs.openPullRequest = vi.fn(async () => ({ number: 7, url: 'https://github.com/me/app/pull/7' }));
+        insert('conflict', over);
+        states();
+      };
+
+      it.each(carryCases)('merges a carry pull request with a merge commit and finishes the original: %s', async (_name, over, why) => {
+        setup(over, why);
+        expect(await advanceMerge(getTicket(id())!)).toBe('agent');
+        expect(buildQueue().find((c) => c.ticket.id === id())!.blockedBy).not.toMatch(/conflict/);
+        const { env, r } = await carryRun();
+        expect(r).toMatchObject({ status: 'succeeded', error: null });
+        expect(env.spec('publish')!.env).toMatchObject({ PUSH_URL: 'https://x-access-token:WRITE@github.com/me/app.git', CARRY_BRANCH: 'workshop/pr-40', HEAD_REF: 'refs/pull/40/head', APPROVED_SHA: 'aaa' });
+        expect(fake.vcs.openPullRequest).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ branch: 'workshop/pr-40', body: expect.stringContaining('Carries #40 by @friend') }));
+        // The carry pull request was clean, so it merged right after the publish; the original isn't marked merged yet.
+        expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 7, 'mmm', 'merge');
+        expect(fake.vcs.merge).not.toHaveBeenCalledWith(expect.anything(), 40, expect.anything(), expect.anything());
+        expect(row()).toMatchObject({ approved_sha: 'aaa', state: 'open' });
+        expect(JSON.parse(row().carry)).toMatchObject({ branch: 'workshop/pr-40', sha: 'mmm', pr: 7 });
+        states({ state: 'merged' });
+        expect(await advanceMerge(getTicket(id())!)).toBe('merged');
+        expect(row()).toMatchObject({ state: 'closed', pr_status: 'merged' });
+        expect(fake.vcs.deleteBranch).toHaveBeenCalledTimes(1);
+        expect(fake.vcs.deleteBranch).toHaveBeenCalledWith(expect.anything(), 'workshop/pr-40');
+        expect(fake.vcs.closePullRequest).not.toHaveBeenCalled();
+      });
+
+      it("comments on the original with the merge and closes it when GitHub didn't mark it merged", async () => {
+        setup(carryCases[0][1], carryCases[0][2]);
+        fake.vcs.merge = vi.fn(async () => ({ merged: true, sha: 'ccc', url: 'https://github.com/me/app/commit/ccc' }));
+        await carryRun();
+        expect(row()).toMatchObject({ state: 'open' });
+        fake.vcs.closePullRequest = vi.fn(async () => {});
+        expect(await advanceMerge(getTicket(id())!)).toBe('merged');
+        expect(fake.vcs.commentOnPullRequest).toHaveBeenCalledWith(expect.anything(), 40, expect.stringContaining('https://github.com/me/app/commit/ccc'));
+        expect(fake.vcs.closePullRequest).toHaveBeenCalledWith(expect.anything(), 40);
+        expect(row()).toMatchObject({ state: 'closed', pr_status: 'merged' });
+        expect(fake.vcs.deleteBranch).toHaveBeenCalledTimes(1);
+        expect(fake.vcs.deleteBranch).toHaveBeenCalledWith(expect.anything(), 'workshop/pr-40');
+      });
+
+      it("starts nothing when the head moved since approval", async () => {
+        setup(carryCases[0][1], carryCases[0][2]);
+        states({ headSha: 'xxx' });
+        const ticketId = id();
+        expect(await advanceMerge(getTicket(ticketId)!)).toBe('waiting');
+        expect(row()).toBeUndefined();
+        allocate(getSettings(), Date.now());
+        expect(all('SELECT * FROM runs WHERE ticket_id = ?', ticketId)).toEqual([]);
+        expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+        expect(fake.vcs.merge).not.toHaveBeenCalled();
+      });
+
+      it('fails the run when the head moved during the run, and stores no carry', async () => {
+        setup(carryCases[0][1], carryCases[0][2]);
+        merging([line({ refused: 'moved' })], 4);
+        const r = await settle(launchOutside());
+        expect(r).toMatchObject({ status: 'failed', error: expect.stringContaining("Workshop didn't push") });
+        expect(row().carry).toBeNull();
+        expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+        expect(fake.vcs.merge).not.toHaveBeenCalled();
+      });
+
+      it('runs the agent again when the carry pull request conflicts, and stores the new carry head', async () => {
+        setup(carryCases[0][1], carryCases[0][2]);
+        states({}, { mergeable: 'conflict' });
+        await carryRun();
+        expect(fake.vcs.merge).not.toHaveBeenCalled();
+        expect(await advanceMerge(getTicket(id())!)).toBe('agent');
+        expect(row()).toMatchObject({ pr_status: 'conflict' });
+        states({}, { headSha: 'nnn', mergeable: 'conflict' });
+        await carryRun([line({ before: 'aaa', after: 'nnn', ahead: 1, carried: 'workshop/pr-40' })]);
+        expect(JSON.parse(row().carry)).toMatchObject({ sha: 'nnn', pr: 7 });
+      });
+
+      it("doesn't merge a foreign push on the carry branch", async () => {
+        setup(carryCases[0][1], carryCases[0][2]);
+        states({}, { mergeable: 'conflict' });
+        await carryRun();
+        states({}, { headSha: 'evil', mergeable: 'clean' });
+        expect(await advanceMerge(getTicket(id())!)).toBe('agent');
+        expect(fake.vcs.merge).not.toHaveBeenCalled();
+      });
+
+      it('closes the carry pull request and deletes its branch when the approval is dropped by sync', async () => {
+        setup(carryCases[0][1], carryCases[0][2]);
+        states({}, { mergeable: 'conflict' });
+        await carryRun();
+        fake.vcs.closePullRequest = vi.fn(async () => {});
+        listing(pull({ headSha: 'xxx', labels: [MERGE] }));
+        await syncRepo(repo());
+        expect(row()).toBeUndefined();
+        expect(fake.vcs.closePullRequest).toHaveBeenCalledWith(expect.anything(), 7);
+        expect(fake.vcs.deleteBranch).toHaveBeenCalledTimes(1);
+        expect(fake.vcs.deleteBranch).toHaveBeenCalledWith(expect.anything(), 'workshop/pr-40');
+      });
     });
 
     it.each([
