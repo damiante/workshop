@@ -8,6 +8,7 @@ import { all, run } from '../db.ts';
 import { publish } from '../events.ts';
 import { hitUsageLimit, readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { limitsFor, type DockerConfig } from '../providers/docker/index.ts';
+import { listSkills, skillFiles } from '../skills.ts';
 import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
 import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
@@ -16,7 +17,7 @@ import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, taskR
 import { getSettings } from '../settings.ts';
 import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
-import { getTask, taskDocPath, touchTask, type TaskRow } from '../tasks.ts';
+import { getTask, taskDocPath, taskPrBody, taskSkills, touchTask, type TaskRow } from '../tasks.ts';
 import {
   addLinks,
   branchOf,
@@ -301,6 +302,12 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       history: earlier.map((h) => ({ agent: h.agent, prompt: h.prompt, status: h.status, error: h.error, result: taskResultOf(h), endedAt: h.ended_at })),
       prompt: r.prompt,
     });
+    // The skills the task loads, written where Claude Code looks for them. A resumed run's volume has them already.
+    const shipped = new Set(listSkills().map((s) => s.name));
+    for (const name of taskSkills(task)) {
+      if (shipped.has(name)) Object.assign(files, skillFiles(name));
+      else warn(r.id, `Workshop no longer ships the skill "${name}", so this run doesn't have it.`);
+    }
   } else if (r.resumes === 0 && ctx.ticket) {
     const t = ctx.ticket;
     const repo = repoRef(ctx.repo);
@@ -508,7 +515,11 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     (text, replayed) => {
       const before = claude.activity;
       const hadResult = !!claude.result;
+      const hadSkills = !!claude.skills;
       readClaudeLine(claude, text);
+      if (!hadSkills && claude.skills && ctx.task) {
+        for (const name of taskSkills(ctx.task)) if (!claude.skills.includes(name)) warn(r.id, `Claude Code didn't load the skill "${name}".`);
+      }
       if (switched && claude.boundary) {
         switched = false;
         setRun(r.id, { switched_from: null });
@@ -1039,14 +1050,14 @@ async function publishRun(ctx: Ctx) {
 }
 
 /**
- * A task run's publish: pushes the task's branch if it has commits, with no pull request and no ticket updates
- * (the Code reviewer pushes nothing). The agent's outcome decides the status: `failed` pushes too, then ends the run failed.
+ * A task run's publish: pushes the task's branch if it has commits, then opens or updates its pull request when the task asks
+ * for one, with no ticket updates (the Code reviewer pushes nothing). The agent's outcome decides the status: `failed` pushes too, then ends the run failed.
  */
 async function publishTask(ctx: Ctx) {
   const r = ctx.run;
   const branch = branchFor(ctx);
   const result = JSON.parse(r.result!) as WorkResult;
-  const saved = r.publish_state ? (JSON.parse(r.publish_state) as { pushed?: Pushed }) : {};
+  const saved = r.publish_state ? (JSON.parse(r.publish_state) as { pushed?: Pushed; pr?: boolean }) : {};
   let pushed: Pushed = saved.pushed ?? {};
   if (!saved.pushed && publishes(r.agent)) {
     const container = await runContainer(
@@ -1080,10 +1091,34 @@ async function publishTask(ctx: Ctx) {
     }
     setRun(r.id, { publish_state: JSON.stringify({ pushed }) });
   }
+  if (!saved.pr && ctx.task!.open_pr && pushed.ahead && pushed.after && pushed.after !== pushed.before) {
+    try {
+      await openTaskPullRequest(ctx, result);
+      setRun(r.id, { publish_state: JSON.stringify({ pushed, pr: true }) });
+    } catch (err) {
+      if (isTransient(err)) throw err;
+      warn(r.id, `Workshop couldn't open the pull request for ${branch}: ${(err as Error).message}`);
+    }
+  }
   const failed = result.outcome === 'failed';
   setRun(r.id, { status: failed ? 'failed' : 'succeeded', step: null, container_id: null, ended_at: Date.now(), error: failed ? result.summary : null, publish_retry_at: null });
   touchTask(r.task_id);
   if (r.volume) await ctx.env.removeVolume(r.volume).then(() => setRun(r.id, { volume: null }), () => {});
+}
+
+/** Opens the task's pull request, or updates the body of the one it opened. A closed or merged one is replaced. */
+async function openTaskPullRequest(ctx: Ctx, result: WorkResult) {
+  const task = getTask(ctx.task!.id)!;
+  const vcs = vcsFor(ctx.repo);
+  const ref = repoRef(ctx.repo);
+  const body = taskPrBody(task, result, config.publicUrl);
+  if (task.pr_number && (await vcs.pullRequestState(ref, task.pr_number, [])).state === 'open') {
+    await vcs.updatePullRequest(ref, task.pr_number, body);
+  } else {
+    const pr = await vcs.openPullRequest(ref, { branch: task.branch, title: task.title, body });
+    run('UPDATE tasks SET pr_number = ?, pr_url = ? WHERE id = ?', pr.number, pr.url, task.id);
+  }
+  touchTask(task.id);
 }
 
 export async function drive(runId: string) {
@@ -1092,7 +1127,7 @@ export async function drive(runId: string) {
   let lost = false;
   try {
     const r = getRun(runId);
-    if (!r || !ACTIVE_STATUSES.includes(r.status) || r.status === 'paused') return;
+    if (!r || !ACTIVE_STATUSES.includes(r.status) || r.status === 'paused' || r.status === 'queued') return;
     clearAlert('run-detached', `run:${runId}`);
     const ctx = context(r);
     if (r.status === 'starting') {
@@ -1221,11 +1256,77 @@ export function launch(p: {
     if (String(err).includes('UNIQUE')) return null; // another agent already has this ticket or task
     throw err;
   }
-  publish('runs');
-  if (p.ticketId !== null) publish('tickets');
-  touchTask(p.taskId ?? null);
-  void drive(id);
+  started(id, p.ticketId, p.taskId ?? null);
   return id;
+}
+
+/** What follows a run row that is ready to drive: tell browsers, touch the task, drive it. */
+function started(id: string, ticketId: number | null, taskId: number | null) {
+  publish('runs');
+  if (ticketId !== null) publish('tickets');
+  touchTask(taskId);
+  void drive(id);
+}
+
+/**
+ * Stores a task run that can't start yet (no free host slot, or a limit that resets). It holds no host, and the
+ * allocation pass starts it with startQueued. Null when the task already has an active or queued run.
+ */
+export function queueRun(p: {
+  taskId: number;
+  repoId: number;
+  prompt: string | null;
+  browser: boolean;
+  agent: AgentName;
+  size: AgentSize;
+  model: string;
+  billing: Billing;
+  reason: string;
+}): string | null {
+  const id = crypto.randomUUID();
+  try {
+    run(
+      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, size, model, billing, status, queue_reason, started_at)
+       VALUES (?, NULL, ?, ?, ?, ?, ?, 'normal', 1, ?, ?, ?, 'queued', ?, ?)`,
+      id,
+      p.taskId,
+      p.repoId,
+      p.prompt,
+      Number(p.browser),
+      p.agent,
+      p.size,
+      p.model,
+      p.billing,
+      p.reason,
+      Date.now(),
+    );
+  } catch (err) {
+    if (String(err).includes('UNIQUE')) return null;
+    throw err;
+  }
+  publish('runs');
+  touchTask(p.taskId);
+  return id;
+}
+
+/** Starts a queued run on the host and connection chosen now. False when it was cancelled meanwhile. */
+export function startQueued(runId: string, p: { environmentId: number; size: AgentSize; slot: AgentSize; modelConnectionId: number; model: string; billing: Billing }): boolean {
+  const { changes } = run(
+    "UPDATE runs SET status = 'starting', environment_id = ?, size = ?, slot = ?, model_connection_id = ?, model = ?, billing = ?, volume = ?, queue_reason = NULL, started_at = ? WHERE id = ? AND status = 'queued'",
+    p.environmentId,
+    p.size,
+    p.slot,
+    p.modelConnectionId,
+    p.model,
+    p.billing,
+    `workshop-run-${runId}`,
+    Date.now(),
+    runId,
+  );
+  if (!changes) return false;
+  appendLog(runId, { step: 'workshop', stream: 'stdout', text: 'Started after waiting in the queue.' });
+  started(runId, null, getRun(runId)!.task_id);
+  return true;
 }
 
 /**
@@ -1246,6 +1347,7 @@ export function resume(runId: string, slot?: AgentSize) {
 export function requestPause(runId: string) {
   const r = getRun(runId);
   check(r, 'Run not found.', 404);
+  check(r.status !== 'queued', "This agent hasn't started yet. Cancel it instead.", 409);
   check(r.status !== 'publishing', "The agent has finished and is publishing its work, so it can't be paused.", 409);
   check(ACTIVE_STATUSES.includes(r.status), 'This run has already ended.', 409);
   if (r.status === 'paused') {
@@ -1355,7 +1457,7 @@ export async function fail(runId: string, message: string, limitReached = false)
 export async function stopRun(runId: string, reason: string, hold: boolean) {
   const r = getRun(runId);
   if (!r || !ACTIVE_STATUSES.includes(r.status)) return;
-  setRun(runId, { status: 'cancelled', error: reason, ended_at: Date.now() });
+  setRun(runId, { status: 'cancelled', error: reason, queue_reason: null, ended_at: Date.now() });
   activity.delete(runId);
   touchTask(r.task_id);
   const conn = getConnection(r.environment_id);

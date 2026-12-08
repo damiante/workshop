@@ -23,7 +23,7 @@ const schemas: Record<string, Schema> = {
   Stage: enumOf('design', 'design-review', 'implement', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'),
   Size: enumOf('xs', 's', 'm', 'l', 'xl'),
   AgentName: enumOf('classifier', 'design', 'design-review', 'implement', 'code-review', 'merge', 'task'),
-  RunStatus: enumOf('starting', 'running', 'publishing', 'paused', 'succeeded', 'failed', 'cancelled', 'lost'),
+  RunStatus: enumOf('queued', 'starting', 'running', 'publishing', 'paused', 'succeeded', 'failed', 'cancelled', 'lost'),
   Settings: object({
     mode: ref('Mode'),
     ticketOrder: ref('TicketOrder'),
@@ -181,6 +181,7 @@ const schemas: Record<string, Schema> = {
     model: str,
     billing: ref('Billing'),
     status: ref('RunStatus'),
+    queueReason: nullable(str),
     step: nullable(str),
     summary: nullable(str),
     activity: nullable(str),
@@ -231,6 +232,9 @@ const schemas: Record<string, Schema> = {
     closed: bool,
     branch: { ...str, description: 'The branch every agent on the task shares, workshop/task-<id>-<title>.' },
     branchUrl: { ...nullable(str), description: 'Set once Workshop pushed the branch with commits on it.' },
+    skills: { ...array(str), description: 'The names of the shipped skills every run on the task loads.' },
+    openPullRequest: { ...bool, description: 'Workshop opens or updates a pull request when a run pushes commits.' },
+    pullRequestUrl: { ...nullable(str), description: 'The pull request Workshop opened for the branch, if any.' },
     createdAt: int,
     updatedAt: int,
     runs: { ...int, description: 'How many agents have run on the task.' },
@@ -243,6 +247,9 @@ const schemas: Record<string, Schema> = {
     closed: bool,
     branch: str,
     branchUrl: nullable(str),
+    skills: array(str),
+    openPullRequest: bool,
+    pullRequestUrl: nullable(str),
     createdAt: int,
     updatedAt: int,
     latest: nullable(ref('RunView')),
@@ -252,7 +259,8 @@ const schemas: Record<string, Schema> = {
   }),
   TaskAgent: enumOf('task', 'design', 'design-review', 'implement', 'code-review'),
   TaskRepo: object({ id: int, fullName: str }),
-  TasksView: object({ repos: array(ref('TaskRepo')), agents: array(ref('TaskAgent')), tasks: array(ref('TaskSummary')) }),
+  SkillInfo: object({ name: str, description: str }),
+  TasksView: object({ repos: array(ref('TaskRepo')), agents: array(ref('TaskAgent')), tasks: array(ref('TaskSummary')), skills: { ...array(ref('SkillInfo')), description: 'The skills Workshop ships, which a new task can load.' } }),
   OutsidePullView: object({
     number: int,
     title: str,
@@ -357,6 +365,7 @@ const schemas: Record<string, Schema> = {
     mode: ref('Mode'),
     allowance: array(ref('AllowanceView')),
     running: array(ref('RunView')),
+    queuedRuns: array(ref('RunView')),
     publishWaiting: array(ref('RunView')),
     needsYou: array(ref('TicketView')),
     dismissed: array(ref('TicketView')),
@@ -622,8 +631,8 @@ const paths: Record<string, Record<string, Op>> = {
     get: { summary: 'Every repository a task can use, the agents you can start on one, and every task: open ones first, then the most recently changed.', ok: ref('TasksView') },
     post: {
       summary:
-        "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; no pull request is opened. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) rather than queuing it, with nothing stored. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
-      body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool }, ['repoId', 'body']),
+        "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; it opens a pull request only when openPullRequest is set. Takes optional skills, which every run on the task loads; an unknown skill name is refused (400) with the available names. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) with nothing stored, unless it only waits for a free host slot or a limit that resets (an allowance, your limits, an API key's daily cap, GitHub's rate limit): then the task is stored with its first run queued (latest.status 'queued', with queueReason) and starts ahead of ticket work when it can. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
+      body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool, openPullRequest: bool, skills: { ...array(str), description: 'Names of shipped skills (see GET /tasks) that every run on the task loads. An unknown name is refused (400).' } }, ['repoId', 'body']),
       status: '202',
       ok: ref('TaskView'),
       errors: [400, 403, 404, 409],
@@ -633,7 +642,7 @@ const paths: Record<string, Record<string, Op>> = {
   '/tasks/{id}/runs': {
     post: {
       summary:
-        "Starts another agent on a task now, with optional instructions (answers to the last agent's questions, or what to do next). The agent sees the task and every earlier run's instructions and report. One agent at a time per task; a closed task or a closed gate refuses it (409).",
+        "Starts another agent on a task now, with optional instructions (answers to the last agent's questions, or what to do next). The agent sees the task and every earlier run's instructions and report. One agent at a time per task, counting a queued one. If it only waits for a free host slot or a limit that resets, the 202 run has status 'queued' and a queueReason, and starts ahead of ticket work, oldest first; cancel it with POST /runs/{id}/stop. A closed task, a missing model or connection, no hosts, or an agent already active or queued refuses it (409).",
       params: ['id'],
       body: object({ agent: ref('TaskAgent'), prompt: nullable(str), browser: bool }, ['agent']),
       status: '202',
@@ -643,11 +652,20 @@ const paths: Record<string, Record<string, Op>> = {
   },
   '/tasks/{id}/closed': {
     put: {
-      summary: "Closes or reopens a task. A closed task can't start agents. Closing is refused (409) while an agent is working on it; the branch is kept.",
+      summary: "Closes or reopens a task. A closed task can't start agents. Closing cancels a queued run, and is refused (409) while an agent is working on it; the branch is kept.",
       params: ['id'],
       body: object({ closed: bool }),
       ok: ref('TaskView'),
       errors: [400, 403, 404, 409],
+    },
+  },
+  '/tasks/{id}/open-pull-request': {
+    put: {
+      summary: "Turns the task's pull request on or off. When it's on, a run that pushes new commits opens a pull request for the branch, or updates the one Workshop opened. Turning it on doesn't open one for commits already pushed.",
+      params: ['id'],
+      body: object({ openPullRequest: bool }),
+      ok: ref('TaskView'),
+      errors: [400, 403, 404],
     },
   },
   '/ticket-totals': { get: { summary: 'One line per ticket agents have worked on, finished ones included: what its runs added up to and its final diff. Newest work first.', ok: array(ref('TicketTotals')) } },

@@ -79,6 +79,10 @@ export interface TicketRow {
   approved_by: string | null;
   /** For a 'pr' row: 1 when you approved it in Workshop rather than with a GitHub review (#190). */
   approved_here: number;
+  /** For a 'pr' row: the commit the owner reviewed. Never moves, unlike approved_sha, which follows Workshop's own branch updates. */
+  reviewed_sha: string | null;
+  /** For a 'pr' row: approved_sha when Workshop asked the contributor to update their branch, so it asks once. */
+  update_requested_sha: string | null;
 }
 
 export const MAX_ATTEMPTS = 2;
@@ -517,11 +521,11 @@ export async function markRunning(t: TicketRow, on: boolean) {
 export const isOutsidePull = (p: Pick<RemotePullRequest, 'headRef' | 'headRepo'>) => !p.headRef.startsWith('workshop/') && p.headRepo !== undefined;
 
 /** Stores an approved pull request from someone else as a ticket row (or refreshes it) and returns the row. `by` is the GitHub reviewer; `here` means you approved it in Workshop. */
-export function storeOutsidePull(repo: RepoRow, pull: RemotePullRequest, approval: { by: string | null; here: boolean }): TicketRow {
+export function storeOutsidePull(repo: RepoRow, pull: RemotePullRequest, approval: { by: string | null; here: boolean; repin?: boolean }): TicketRow {
   run(
     `INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at, created_at,
-                          kind, branch, pr_number, pr_url, head_repo, maintainer_can_modify, approved_sha, approved_by, approved_here)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 'pr', ?, ?, ?, ?, ?, ?, ?, ?)
+                          kind, branch, pr_number, pr_url, head_repo, maintainer_can_modify, approved_sha, approved_by, approved_here, reviewed_sha)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 'pr', ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (repo_id, number) DO UPDATE SET title = excluded.title, body = excluded.body, url = excluded.url,
        labels = excluded.labels, updated_at = excluded.updated_at, branch = excluded.branch, head_repo = excluded.head_repo,
        maintainer_can_modify = excluded.maintainer_can_modify, approved_sha = excluded.approved_sha, approved_by = excluded.approved_by,
@@ -544,7 +548,10 @@ export function storeOutsidePull(repo: RepoRow, pull: RemotePullRequest, approva
     pull.headSha,
     approval.by,
     approval.here ? 1 : 0,
+    pull.headSha,
   );
+  // reviewed_sha stays on the commit the owner read when Workshop's own update moves approved_sha; a new approval pins it again.
+  if (approval.repin) run('UPDATE tickets SET reviewed_sha = ?, update_requested_sha = NULL WHERE repo_id = ? AND number = ?', pull.headSha, repo.id, pull.number);
   return one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, pull.number)!;
 }
 

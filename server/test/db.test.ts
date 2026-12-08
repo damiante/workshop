@@ -38,7 +38,7 @@ describe('the tasks migration', () => {
     db.exec("INSERT INTO run_stats (run_id, turns, files, additions, deletions) VALUES ('old', 12, 3, 40, 5), ('active', 1, NULL, NULL, NULL)");
     const old = db.prepare("SELECT * FROM runs WHERE id = 'old'").get();
     apply(db);
-    expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0 });
+    expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0, queue_reason: null });
     expect(db.prepare("SELECT repo_id FROM runs WHERE id = 'active'").get()).toEqual({ repo_id: 5 });
     // Dropping the old runs table cascades into run_stats; the migration puts the rows back.
     expect(db.prepare('SELECT run_id, turns, files FROM run_stats ORDER BY run_id').all()).toEqual([
@@ -97,5 +97,17 @@ describe('the tasks migration', () => {
     apply(db);
     expect(db.prepare('SELECT COUNT(*) AS n FROM runs').get()).toEqual({ n: 0 });
     expect(db.prepare('SELECT COUNT(*) AS n FROM run_stats').get()).toEqual({ n: 0 });
+  });
+});
+
+describe('the task skills migration', () => {
+  it('gives an existing task no skills', () => {
+    const db = before();
+    db.exec('BEGIN');
+    for (const m of MIGRATIONS.slice(TASKS, -1)) db.exec(m);
+    db.exec('COMMIT');
+    db.exec("INSERT INTO tasks (id, repo_id, title, body, branch, created_at, updated_at) VALUES (1, 5, 't', 'b', 'workshop/task-1-t', 1, 1)");
+    db.exec(MIGRATIONS.at(-1)!);
+    expect(db.prepare('SELECT skills FROM tasks WHERE id = 1').get()).toEqual({ skills: '[]' });
   });
 });

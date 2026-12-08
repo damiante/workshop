@@ -2,7 +2,7 @@ import type { TaskSummary, TaskView } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
 import { check } from './http/util.ts';
-import { toView, VIEW_SQL, type ViewRow } from './runs.ts';
+import { getRun, toView, VIEW_SQL, type ViewRow } from './runs.ts';
 import { slugify } from './workflow/labels.ts';
 import { TASK_AGENTS } from './workflow/prompts.ts';
 
@@ -16,10 +16,18 @@ export interface TaskRow {
   branch: string;
   /** A run pushed the branch with commits ahead of the base (0 or 1). */
   pushed: number;
+  /** JSON list of the names of the skills the task loads. */
+  skills: string;
+  /** Open or update a pull request for the branch when a run pushes commits (0 or 1). */
+  open_pr: number;
+  pr_number: number | null;
+  pr_url: string | null;
   closed_at: number | null;
   created_at: number;
   updated_at: number;
 }
+
+export const taskSkills = (t: Pick<TaskRow, 'skills'>): string[] => JSON.parse(t.skills);
 
 export const getTask = (id: number) => one<TaskRow>('SELECT * FROM tasks WHERE id = ?', id);
 
@@ -38,7 +46,7 @@ export const taskDocPath = (task: Pick<TaskRow, 'branch'>) => `docs/workshop/${t
 
 /** The task's active run, if an agent is working on it. */
 export const activeTaskRunId = (taskId: number) =>
-  one<{ id: string }>("SELECT id FROM runs WHERE task_id = ? AND status IN ('starting', 'running', 'publishing', 'paused')", taskId)?.id ?? null;
+  one<{ id: string }>("SELECT id FROM runs WHERE task_id = ? AND status IN ('queued', 'starting', 'running', 'publishing', 'paused')", taskId)?.id ?? null;
 
 /** Marks the task changed, for the Tasks page's order, and tells browsers. */
 export function touchTask(id: number | null) {
@@ -47,9 +55,9 @@ export function touchTask(id: number | null) {
   publish('tasks');
 }
 
-export function createTask(p: { repoId: number; title: string; body: string }): TaskRow {
+export function createTask(p: { repoId: number; title: string; body: string; openPr: boolean; skills: string[] }): TaskRow {
   const now = Date.now();
-  const { lastInsertRowid } = run('INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)', p.repoId, p.title, p.body, '', now, now);
+  const { lastInsertRowid } = run('INSERT INTO tasks (repo_id, title, body, branch, open_pr, skills, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', p.repoId, p.title, p.body, '', p.openPr ? 1 : 0, JSON.stringify(p.skills), now, now);
   const id = Number(lastInsertRowid);
   run('UPDATE tasks SET branch = ? WHERE id = ?', taskBranch(id, p.title), id);
   publish('tasks');
@@ -65,10 +73,29 @@ export function setTaskClosed(id: number, closed: boolean) {
   const task = getTask(id);
   check(task, 'Task not found.', 404);
   if (closed === (task.closed_at !== null)) return;
-  check(!closed || !activeTaskRunId(id), 'Stop the running agent before closing this task.', 409);
+  const active = activeTaskRunId(id);
+  const queued = active !== null && getRun(active)?.status === 'queued';
+  check(!closed || !active || queued, 'Stop the running agent before closing this task.', 409);
   const now = Date.now();
   run('UPDATE tasks SET closed_at = ?, updated_at = ? WHERE id = ?', closed ? now : null, now, id);
+  if (closed && queued) {
+    run("UPDATE runs SET status = 'cancelled', error = ?, queue_reason = NULL, ended_at = ? WHERE id = ? AND status = 'queued'", 'Cancelled: the task was closed before this agent started.', now, active);
+    publish('runs');
+  }
   publish('tasks');
+}
+
+export function setTaskOpenPr(id: number, on: boolean) {
+  check(getTask(id), 'Task not found.', 404);
+  run('UPDATE tasks SET open_pr = ?, updated_at = ? WHERE id = ?', on ? 1 : 0, Date.now(), id);
+  publish('tasks');
+}
+
+/** The pull request's body: the run's summary and tests, and a link back to the task when Workshop's public URL is known. */
+export function taskPrBody(task: Pick<TaskRow, 'id'>, result: { summary: string; tests?: string }, publicUrl: string | null): string {
+  const label = `task ${task.id}`;
+  const link = publicUrl ? `[${label}](${publicUrl.replace(/\/+$/, '')}/tasks/${task.id})` : label;
+  return `${result.summary}${result.tests ? `\n\n**Tests:** ${result.tests}` : ''}\n\n---\n_Opened by Workshop for ${link}. Workshop doesn't review or merge it._`;
 }
 
 type TaskListRow = TaskRow & { full_name: string; repo_url: string };
@@ -82,7 +109,10 @@ function summary(t: TaskListRow, latest: ViewRow | undefined): Omit<TaskSummary,
     title: t.title,
     closed: t.closed_at !== null,
     branch: t.branch,
+    skills: taskSkills(t),
     branchUrl: t.pushed ? `${t.repo_url}/tree/${t.branch}` : null,
+    openPullRequest: Boolean(t.open_pr),
+    pullRequestUrl: t.pr_url,
     createdAt: t.created_at,
     updatedAt: t.updated_at,
     latest: latest ? toView(latest) : null,

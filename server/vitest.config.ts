@@ -9,6 +9,7 @@ export default defineConfig({
       WORKSHOP_PASSWORD: 'correct horse battery',
       WORKSHOP_SECRET_KEY: 'test-secret-key',
       // Run logs are written here during tests.
+      WORKSHOP_SKILLS_DIR: path.join(import.meta.dirname, 'test/fixtures/skills'),
       DATA_DIR: fs.mkdtempSync(path.join(os.tmpdir(), 'workshop-test-')),
     },
   },

@@ -1194,6 +1194,20 @@ describe('tasks', () => {
     expect(Object.keys(res.body.tasks[0]).sort()).toEqual(Object.keys((OPENAPI.components.schemas.TaskSummary as { properties: object }).properties).sort());
   });
 
+  it('lists the skills Workshop ships, and lets a task choose them', async () => {
+    const list = await request(app).get('/api/tasks').set('cookie', cookie);
+    expect(list.body.skills).toEqual([{ name: 'example', description: 'An example skill for tests.' }]);
+    expect(list.body.tasks[0].skills).toEqual([]);
+    const before = Number(one<{ n: number }>('SELECT COUNT(*) AS n FROM tasks')!.n);
+    const nope = await post({ repoId: repo, body: 'Do it', skills: ['example', 'nope'] });
+    expect([nope.status, nope.body.error]).toEqual([400, 'Workshop has no skill called "nope". Available skills: example.']);
+    for (const skills of ['example', [1], Array(21).fill('example')]) {
+      const bad = await post({ repoId: repo, body: 'Do it', skills });
+      expect([bad.status, bad.body.error]).toEqual([400, 'skills must be a list of skill names.']);
+    }
+    expect(Number(one<{ n: number }>('SELECT COUNT(*) AS n FROM tasks')!.n)).toBe(before);
+  });
+
   it('shows one task with its runs oldest first, each with its outcome and no ticket fields', async () => {
     const res = await request(app).get(`/api/tasks/${task}`).set('cookie', cookie);
     expect(res.status).toBe(200);
@@ -1227,6 +1241,7 @@ describe('tasks', () => {
     [{ repoId: 1, body: 'Do it', title: 'x'.repeat(201) }, 'Keep the title under 200 characters.'],
     [{ repoId: 1, body: 'Do it', title: 3 }, 'title must be text.'],
     [{ repoId: 1, body: 'Do it', browser: 'yes' }, 'Say whether the agent gets a browser: browser must be true or false.'],
+    [{ repoId: 1, body: 'Do it', openPullRequest: 'yes' }, 'Say whether to open a pull request: openPullRequest must be true or false.'],
     [{ repoId: 1, body: 'Do it', agent: 'nobody' }, 'Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.'],
     [{ repoId: 1, body: 'Do it', agent: 'classifier' }, 'Choose one of these agents'],
   ])('refuses to create %j', async (body, message) => {
@@ -1277,12 +1292,70 @@ describe('tasks', () => {
     expect(again.body.closed).toBe(true);
   });
 
+  it('queues a run when no host is free and answers 202 with it', async () => {
+    const key = createConnection('model', 'anthropic', 'Tasks key', {}, { apiKey: 'sk-ant-api-tasks' });
+    const savedAgent = one<{ model: string | null; billing: string }>("SELECT model, billing FROM agent_classes WHERE name = 'task'")!;
+    run("UPDATE agent_classes SET model = 'claude-opus-5-5', billing = 'api' WHERE name = 'task'");
+    const hosts = all<{ id: number; status: string }>("SELECT id, status FROM connections WHERE kind = 'environment'");
+    run("UPDATE connections SET status = 'error' WHERE kind = 'environment'");
+    const host = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Offline box', '{}', '', 'error', 0, 0)").lastInsertRowid);
+    const fresh = Number(run("INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (?, 'Wait for a host', 'Later.', 'workshop/task-z-wait', 1, 1)", repo).lastInsertRowid);
+    try {
+      // With no host connected at all, nothing could ever start it, so it's refused.
+      run('DELETE FROM connections WHERE id = ?', host);
+      const none = all<{ id: number }>("SELECT id FROM connections WHERE kind = 'environment'").length === 0;
+      if (none) {
+        const refused = await follow(fresh, { agent: 'task' });
+        expect([refused.status, refused.body.error]).toEqual([409, "Can't start the agent yet: No agent hosts connected."]);
+      }
+      run("INSERT INTO connections (id, kind, provider, name, config, secret, status, created_at, updated_at) VALUES (?, 'environment', 'docker', 'Offline box', '{}', '', 'error', 0, 0)", host);
+      const res = await follow(fresh, { agent: 'task', prompt: 'Go.' });
+      expect(res.status).toBe(202);
+      expect(res.body).toMatchObject({ status: 'queued', queueReason: 'Every agent host is busy or offline', environment: null, prompt: 'Go.' });
+      expect(Object.keys(res.body).sort()).toEqual(Object.keys((OPENAPI.components.schemas.RunView as { properties: object }).properties).sort());
+      const overview = await request(app).get('/api/overview').set('cookie', cookie);
+      expect(overview.body.queuedRuns.map((r: { id: string }) => r.id)).toEqual([res.body.id]);
+      expect(Object.keys(overview.body).sort()).toEqual(Object.keys((OPENAPI.components.schemas.Overview as { properties: object }).properties).sort());
+      const again = await follow(fresh, { agent: 'task' });
+      expect([again.status, again.body.error]).toEqual([409, 'An agent is already working on this task.']);
+      const paused = await request(app).post(`/api/runs/${res.body.id}/pause`).set('cookie', cookie).send({});
+      expect([paused.status, paused.body.error]).toEqual([409, "This agent hasn't started yet. Cancel it instead."]);
+      // Closing the task cancels the queued run.
+      expect((await close(fresh, { closed: true })).status).toBe(200);
+      expect(one<{ status: string }>('SELECT status FROM runs WHERE id = ?', res.body.id)!.status).toBe('cancelled');
+    } finally {
+      for (const h of hosts) run('UPDATE connections SET status = ? WHERE id = ?', h.status, h.id);
+      run('UPDATE agent_classes SET model = ?, billing = ? WHERE name = ?', savedAgent.model, savedAgent.billing, 'task');
+      run('DELETE FROM runs WHERE task_id = ?', fresh);
+      run('DELETE FROM tasks WHERE id = ?', fresh);
+      run('DELETE FROM connections WHERE id IN (?, ?)', key, host);
+    }
+  });
+
+  it('turns a task\'s pull request on and off', async () => {
+    const put = (id: number, body: object) => request(app).put(`/api/tasks/${id}/open-pull-request`).set('cookie', cookie).send(body);
+    const bad = await put(closedTask, { openPullRequest: 'yes' });
+    expect([bad.status, bad.body.error]).toEqual([400, 'Say whether to open a pull request: openPullRequest must be true or false.']);
+    expect((await put(99_999, { openPullRequest: true })).status).toBe(404);
+    const on = await put(closedTask, { openPullRequest: true });
+    expect([on.status, on.body.openPullRequest, on.body.pullRequestUrl]).toEqual([200, true, null]);
+    expect(one<{ open_pr: number }>('SELECT open_pr FROM tasks WHERE id = ?', closedTask)!.open_pr).toBe(1);
+    expect((await put(closedTask, { openPullRequest: false })).body.openPullRequest).toBe(false);
+  });
+
+  it('accepts openPullRequest on create (the flag is stored in the pipeline tests)', async () => {
+    // The gate refuses (no model), so the body got past validation.
+    const res = await post({ repoId: repo, body: 'Do it', openPullRequest: true });
+    expect(res.status).toBe(409);
+  });
+
   it('keeps a read-only token to reading', async () => {
     const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'tasks', scope: 'read' })).body.token;
     const auth = { authorization: `Bearer ${token}` };
     expect((await request(app).post('/api/tasks').set(auth).send({ repoId: repo, body: 'Do it' })).status).toBe(403);
     expect((await request(app).post(`/api/tasks/${task}/runs`).set(auth).send({ agent: 'task' })).status).toBe(403);
     expect((await request(app).put(`/api/tasks/${task}/closed`).set(auth).send({ closed: true })).status).toBe(403);
+    expect((await request(app).put(`/api/tasks/${task}/open-pull-request`).set(auth).send({ openPullRequest: true })).status).toBe(403);
     expect((await request(app).get('/api/tasks').set(auth)).status).toBe(200);
     expect((await request(app).get(`/api/tasks/${task}`).set(auth)).status).toBe(200);
   });

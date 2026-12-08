@@ -232,7 +232,7 @@ export interface DependencyGraph {
   edges: DependencyEdge[];
 }
 
-export type RunStatus = 'starting' | 'running' | 'publishing' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'lost';
+export type RunStatus = 'queued' | 'starting' | 'running' | 'publishing' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'lost';
 
 export interface RunView {
   id: string;
@@ -259,6 +259,8 @@ export interface RunView {
   model: string;
   billing: Billing;
   status: RunStatus;
+  /** Why a queued task run hasn't started yet, e.g. 'Every agent host is busy or offline'. Null otherwise. */
+  queueReason: string | null;
   step: string | null;
   summary: string | null;
   /** The latest thing a running agent did, e.g. "Bash: npm test". */
@@ -369,6 +371,12 @@ export interface TaskSummary {
   branch: string;
   /** Set once Workshop pushed the branch with commits on it. */
   branchUrl: string | null;
+  /** The names of the shipped skills every run on the task loads. */
+  skills: string[];
+  /** Workshop opens or updates a pull request when a run pushes commits. */
+  openPullRequest: boolean;
+  /** The pull request Workshop opened for the branch, if any. */
+  pullRequestUrl: string | null;
   createdAt: number;
   updatedAt: number;
   /** How many agents have run on the task. */
@@ -391,6 +399,12 @@ export interface TaskRepo {
   fullName: string;
 }
 
+/** A skill Workshop ships, from its SKILL.md. */
+export interface SkillInfo {
+  name: string;
+  description: string;
+}
+
 export interface TasksView {
   /** Every repository Workshop can see, enabled ones first. */
   repos: TaskRepo[];
@@ -398,6 +412,8 @@ export interface TasksView {
   agents: AgentName[];
   /** Open tasks first, then by when they last changed, newest first. */
   tasks: TaskSummary[];
+  /** The skills Workshop ships, which a new task can load. */
+  skills: SkillInfo[];
 }
 
 export type PauseReason = 'limit' | 'threshold' | 'manual' | 'connection';
@@ -559,6 +575,8 @@ export interface Overview {
   allowance: AllowanceView[];
   /** Runs using an agent slot, plus paused ones. */
   running: RunView[];
+  /** Task runs waiting to start, oldest first. They start ahead of the ticket queue. */
+  queuedRuns: RunView[];
   /** Finished agents whose work Workshop publishes once GitHub answers again. */
   publishWaiting: RunView[];
   needsYou: TicketView[];
@@ -828,3 +846,17 @@ export interface OutsidePullView {
   /** The GitHub reviewer, when approved on GitHub. */
   approvedBy: string | null;
 }
+
+/** A ticket in a batch to load. A dep is another ticket's `id`, or "#123" for an issue already on GitHub. */
+export interface BatchTicket {
+  id: string;
+  title: string;
+  body: string;
+  deps: string[];
+  labels?: string[];
+}
+
+/** The result of validating a batch: the load order (least dependent first), or readable errors. */
+export type BatchPlan =
+  | { ok: true; order: BatchTicket[]; waves: number; writes: number }
+  | { ok: false; errors: string[] };

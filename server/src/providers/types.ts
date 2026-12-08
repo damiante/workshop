@@ -176,13 +176,16 @@ export interface VcsHost {
   listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]>;
   /** One pull request in any state; null when there's no such pull request. */
   pullRequest(repo: RepoRef, number: number): Promise<(RemotePullRequest & { state: 'open' | 'closed' | 'merged' }) | null>;
-  /** Who approved `headSha`: the latest approving or changes-requested review of it by one of `reviewers`, when that's an approval. A comment review never counts. */
-  approvedBy(repo: RepoRef, number: number, headSha: string, reviewers: string[]): Promise<string | null>;
+  /** Who approved: the latest approving or changes-requested review of any of `commits` by one of `reviewers`, when that's an approval. A comment review never counts. */
+  approvedBy(repo: RepoRef, number: number, commits: string[], reviewers: string[]): Promise<string | null>;
   reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]>;
   requestReview(repo: RepoRef, number: number, login: string): Promise<void>;
-  /** Merge the base branch into the PR branch server-side (no conflicts). */
-  updateBranch(repo: RepoRef, number: number): Promise<void>;
-  merge(repo: RepoRef, number: number): Promise<{ merged: boolean; message?: string }>;
+  /** Merge the base branch into the PR branch server-side (no conflicts). With `expectedHeadSha`, refused when the head has moved. */
+  updateBranch(repo: RepoRef, number: number, expectedHeadSha?: string): Promise<void>;
+  /** Squash-merge. With `sha`, refused (merged: false) when the head isn't that commit. */
+  merge(repo: RepoRef, number: number, sha?: string): Promise<{ merged: boolean; message?: string }>;
+  /** Whether `sha` is GitHub's update of a pull request from `from`, made by Workshop: a merge with `from` as first parent, signed by GitHub, authored by Workshop's account. */
+  isOwnUpdate(repo: RepoRef, sha: string, from: string): Promise<boolean>;
   /** How `branch` stands against the default branch, with the first line of each of its own commits, oldest first. */
   branchState(repo: RepoRef, branch: string): Promise<BranchState>;
   /** Files and lines changed on `head` since it left `base`. Optional: not every host can say. */
