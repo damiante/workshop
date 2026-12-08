@@ -236,6 +236,34 @@ describe('GitHub with a personal access token', () => {
     });
   });
 
+  it("pushes to a pull request's fork with a classic token, to the fork's own URL", async () => {
+    const { app } = gh({ 'GET /user': { login: 'me', id: 42 } });
+    const fork = { headRepo: 'friend/app', maintainerCanModify: true };
+    expect(app.pullRequestPushBlock(fork)).toBeNull();
+    await expect(app.gitAccessForPullRequest(repo, fork)).resolves.toEqual({
+      url: 'https://x-access-token:ghp_secret@github.com/friend/app.git',
+      cleanUrl: 'https://github.com/friend/app.git',
+      name: 'me',
+      email: '42+me@users.noreply.github.com',
+    });
+    await expect(app.gitAccessForPullRequest(repo, { headRepo: null, maintainerCanModify: false })).resolves.toMatchObject({ url: 'https://x-access-token:ghp_secret@github.com/me/app.git' });
+  });
+
+  it('reports why it cannot push to a fork', async () => {
+    const { app } = gh({});
+    expect(app.pullRequestPushBlock({ headRepo: null, maintainerCanModify: false })).toBeNull();
+    expect(app.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: false })).toMatch(/doesn't allow edits/);
+    const fine = new GitHubApp({ auth: 'token', appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] }, { token: 'github_pat_x' });
+    expect(fine.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: true })).toMatch(/fine-grained/);
+    await expect(fine.gitAccessForPullRequest(repo, { headRepo: 'friend/app', maintainerCanModify: true })).rejects.toThrow(/can't push/);
+  });
+
+  it('cannot push to a fork as an App', () => {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    expect(app.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: true })).toMatch(/GitHub App can't push to forks/);
+    expect(app.pullRequestPushBlock({ headRepo: null, maintainerCanModify: false })).toBeNull();
+  });
+
   it('takes your comment review on the latest commit as requesting changes', async () => {
     expect(await decision([review('COMMENTED')])).toBe('changes_requested');
     expect(await decision([review('COMMENTED', 'me', 'older')])).toBeNull();
@@ -314,7 +342,7 @@ describe('GitHub createTicket', () => {
 
 describe('GitHub outside pull requests', () => {
   const pulls = [
-    { number: 1, node_id: 'n1', title: 'Fork', body: null, user: { login: 'friend' }, html_url: 'u1', labels: [{ name: 'bug' }], updated_at: 't', created_at: 'c', head: { ref: 'fix', sha: 'aaa', repo: { full_name: 'friend/app' } }, maintainer_can_modify: true },
+    { number: 1, node_id: 'n1', title: 'Fork', body: null, user: { login: 'friend' }, html_url: 'u1', labels: [{ name: 'bug' }], updated_at: 't', created_at: 'c', head: { ref: 'fix', sha: 'aaa', repo: { full_name: 'friend/app' } }, maintainer_can_modify: true, draft: true },
     { number: 2, title: 'Same repo', body: 'b', user: { login: 'mate' }, html_url: 'u2', labels: [], updated_at: 't', head: { ref: 'topic', sha: 'bbb', repo: { full_name: 'Me/App' } }, maintainer_can_modify: false },
     { number: 3, title: 'Gone', body: '', user: null, html_url: 'u3', labels: [], updated_at: 't', head: { ref: 'old', sha: 'ccc', repo: null } },
   ];
@@ -334,8 +362,24 @@ describe('GitHub outside pull requests', () => {
     const list = await app.listPullRequests(repo);
     expect(paginate).toHaveBeenCalledWith('GET /repos/{owner}/{repo}/pulls', expect.objectContaining({ state: 'open', per_page: 100 }));
     expect(list.map((p) => p.headRepo)).toEqual(['friend/app', null, undefined]);
-    expect(list[0]).toMatchObject({ number: 1, headRef: 'fix', headSha: 'aaa', author: 'friend', labels: ['bug'], maintainerCanModify: true, body: '' });
+    expect(list[0]).toMatchObject({ number: 1, headRef: 'fix', headSha: 'aaa', author: 'friend', labels: ['bug'], maintainerCanModify: true, body: '', draft: true });
+    expect(list[1].draft).toBe(false);
     expect(list[2].author).toBe('ghost');
+  });
+
+  it('reads one pull request in any state, and null when there is none', async () => {
+    const one = (data: object) => {
+      const { app } = gh([]);
+      vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(async () => ({ data })), paginate: vi.fn() });
+      return app;
+    };
+    const open = await one({ ...pulls[0], state: 'open', merged: false }).pullRequest(repo, 1);
+    expect(open).toMatchObject({ number: 1, state: 'open', draft: true, headRepo: 'friend/app', headSha: 'aaa' });
+    expect((await one({ ...pulls[1], state: 'closed', merged: true }).pullRequest(repo, 2))?.state).toBe('merged');
+    expect((await one({ ...pulls[1], state: 'closed', merged: false }).pullRequest(repo, 2))?.state).toBe('closed');
+    const app = gh([]).app;
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(async () => Promise.reject(Object.assign(new Error('Not Found'), { status: 404 }))), paginate: vi.fn() });
+    await expect(app.pullRequest(repo, 9)).resolves.toBeNull();
   });
 
   it('names the approver of the current commit only', async () => {

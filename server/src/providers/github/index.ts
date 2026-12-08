@@ -2,6 +2,7 @@ import { App, Octokit } from 'octokit';
 import type { Installation, ProviderInfo } from '../../api-types.ts';
 import { imageKey, isGitHubImageUrl } from '../../workflow/media.ts';
 import type {
+  OutsidePull,
   BranchState,
   GitAccess,
   ImageRef,
@@ -114,6 +115,38 @@ const split = (repo: RepoRef) => {
   const [owner, name] = repo.fullName.split('/');
   return { owner, repo: name };
 };
+
+interface PullLike {
+  number: number;
+  node_id: string;
+  title: string;
+  body?: string | null;
+  user?: { login: string } | null;
+  html_url: string;
+  labels: { name: string }[];
+  updated_at: string;
+  created_at: string;
+  draft?: boolean;
+  head: { ref: string; sha: string; repo: { full_name: string } | null };
+}
+
+/** A pull request as the pulls API returns it, listed or fetched. */
+const pullOf = (p: PullLike, repo: RepoRef): RemotePullRequest => ({
+  number: p.number,
+  nodeId: p.node_id,
+  title: p.title,
+  body: p.body ?? '',
+  author: p.user?.login ?? 'ghost',
+  url: p.html_url,
+  labels: p.labels.map((l) => l.name),
+  updatedAt: p.updated_at,
+  createdAt: p.created_at,
+  headRef: p.head.ref,
+  headRepo: p.head.repo ? (p.head.repo.full_name.toLowerCase() === repo.fullName.toLowerCase() ? null : p.head.repo.full_name) : undefined,
+  headSha: p.head.sha,
+  maintainerCanModify: Boolean((p as { maintainer_can_modify?: boolean }).maintainer_can_modify),
+  draft: Boolean(p.draft),
+});
 
 const status = (err: unknown) => (err as { status?: number }).status;
 
@@ -416,6 +449,21 @@ export class GitHubApp implements VcsHost, TicketSource {
     };
   }
 
+  pullRequestPushBlock(pr: OutsidePull): string | null {
+    if (pr.headRepo === null) return null;
+    if (!pr.maintainerCanModify) return "the fork doesn't allow edits from maintainers";
+    if (!this.user) return "the Workshop GitHub App can't push to forks outside its installation";
+    if (this.token?.startsWith('github_pat_')) return "fine-grained personal access tokens can't push to other people's forks; a classic token can";
+    return null;
+  }
+
+  async gitAccessForPullRequest(repo: RepoRef, pr: OutsidePull): Promise<GitAccess> {
+    const block = this.pullRequestPushBlock(pr);
+    if (block) throw new Error(`Workshop can't push to this pull request's fork: ${block}.`);
+    if (pr.headRepo === null) return this.gitAccess(repo, true);
+    return { url: `https://x-access-token:${this.token}@github.com/${pr.headRepo}.git`, cleanUrl: `https://github.com/${pr.headRepo}.git`, ...(await this.commitIdentity(repo)) };
+  }
+
   private async commitIdentity(repo: RepoRef) {
     if (!this.identity && this.user) {
       const { data } = await this.user.request('GET /user');
@@ -526,21 +574,18 @@ export class GitHubApp implements VcsHost, TicketSource {
   async listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]> {
     const kit = await this.kit(repo);
     const pulls = await kit.paginate('GET /repos/{owner}/{repo}/pulls', { ...split(repo), state: 'open', per_page: 100 });
-    return pulls.map((p) => ({
-      number: p.number,
-      nodeId: p.node_id,
-      title: p.title,
-      body: p.body ?? '',
-      author: p.user?.login ?? 'ghost',
-      url: p.html_url,
-      labels: p.labels.map((l) => l.name),
-      updatedAt: p.updated_at,
-      createdAt: p.created_at,
-      headRef: p.head.ref,
-      headRepo: p.head.repo ? (p.head.repo.full_name.toLowerCase() === repo.fullName.toLowerCase() ? null : p.head.repo.full_name) : undefined,
-      headSha: p.head.sha,
-      maintainerCanModify: Boolean((p as { maintainer_can_modify?: boolean }).maintainer_can_modify),
-    }));
+    return pulls.map((p) => pullOf(p, repo));
+  }
+
+  async pullRequest(repo: RepoRef, number: number) {
+    const kit = await this.kit(repo);
+    try {
+      const { data: p } = await kit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...split(repo), pull_number: number });
+      return { ...pullOf(p, repo), state: p.merged ? ('merged' as const) : p.state === 'closed' ? ('closed' as const) : ('open' as const) };
+    } catch (err) {
+      if ((err as { status?: number }).status === 404) return null;
+      throw err;
+    }
   }
 
   async approvedBy(repo: RepoRef, number: number, commits: string[], reviewers: string[]): Promise<string | null> {

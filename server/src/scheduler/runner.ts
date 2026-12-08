@@ -261,6 +261,7 @@ async function prepareSpec(ctx: Ctx) {
       BRANCH: branchFor(ctx),
       BASE_BRANCH: ctx.repo.default_branch,
       // Reviewers judge the change as it was made, not a merge of the base into it.
+      ...(ctx.ticket?.kind === 'pr' ? { HEAD_REF: `refs/pull/${ctx.ticket.pr_number}/head`, APPROVED_SHA: ctx.ticket.approved_sha ?? '' } : {}),
       MERGE_BASE: ctx.run.agent === 'code-review' || ctx.run.agent === 'design-review' ? '' : '1',
       GIT_NAME: access.name,
       GIT_EMAIL: access.email,
@@ -365,6 +366,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       raiseBlockers: blockers && r.agent === 'classifier',
       ui: Boolean(t.ui),
       media: stored.map((m) => ({ name: m.name, source: m.source, runId: m.run_id, caption: m.caption })),
+      outside: t.kind === 'pr',
       rescue: r.agent === 'merge' && parseLabels(labels).stage === 'reconcile' && rescue ? { branch: rescue.branch, agent: rescue.agent, summary: rescue.result.summary } : undefined,
       rework: reworkOf(t) ?? undefined,
       reworkOn: ctx.repo.rework_on,
@@ -378,10 +380,23 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
 }
 
 async function publishSpec(ctx: Ctx) {
-  const access = await vcsFor(ctx.repo).gitAccess(repoRef(ctx.repo), true);
+  // Someone else's pull request: push where its head lives, and only on top of the commit the owner approved.
+  // Read fresh, because approved_sha may have moved since the run started.
+  const outside = ctx.ticket?.kind === 'pr' ? getTicket(ctx.ticket.id) : null;
+  const vcs = vcsFor(ctx.repo);
+  const access = outside
+    ? await vcs.gitAccessForPullRequest(repoRef(ctx.repo), { headRepo: outside.head_repo, maintainerCanModify: outside.maintainer_can_modify === 1 })
+    : await vcs.gitAccess(repoRef(ctx.repo), true);
   return {
     cmd: ['publish'],
-    env: { PUSH_URL: access.url, BRANCH: branchFor(ctx), BASE_BRANCH: ctx.repo.default_branch, GIT_NAME: access.name, GIT_EMAIL: access.email },
+    env: {
+      PUSH_URL: access.url,
+      BRANCH: branchFor(ctx),
+      BASE_BRANCH: ctx.repo.default_branch,
+      ...(outside ? { APPROVED_SHA: outside.approved_sha ?? '' } : {}),
+      GIT_NAME: access.name,
+      GIT_EMAIL: access.email,
+    },
   };
 }
 
@@ -661,6 +676,8 @@ interface Pushed {
   ahead?: number;
   /** Set when the branch moved and the agent's commits conflict: the branch they were saved on. */
   rescued?: string;
+  /** An outside pull request: publish pushed nothing, because the branch moved or the work isn't one merge commit on the approved head. */
+  refused?: 'moved' | 'shape';
 }
 
 /**
@@ -914,6 +931,8 @@ async function publishRun(ctx: Ctx) {
         }
       });
       exitCode = container.exitCode;
+      if (pushed.refused === 'moved') throw new Error(`\`${branch}\` changed on GitHub while the Merge agent was working. Workshop didn't push, because the new commits aren't approved.`);
+      if (pushed.refused === 'shape') throw new Error("The Merge agent's work isn't a single merge commit on the approved head, so Workshop didn't push it to someone else's pull request.");
       if (exitCode === 0 || pushed.rescued) {
         state.pushed = pushed;
         setRun(r.id, { publish_state: JSON.stringify(state) });
@@ -962,6 +981,8 @@ async function publishRun(ctx: Ctx) {
       throw new Error(`Couldn't push ${branch}: it changed on GitHub and the agent's commits conflict with it. The work is saved on ${pushed.rescued}.`);
     }
     if (exitCode !== 0) throw new Error(`Pushing ${branch} failed (exit ${exitCode}). See the run log.`);
+    // Workshop's own merge commit on top of the approved commit is approved too; a contributor's push never moves it.
+    if (t.kind === 'pr' && pushed.before && pushed.after) run('UPDATE tickets SET approved_sha = ? WHERE id = ? AND approved_sha = ?', pushed.after, t.id, pushed.before);
   }
   if (plan.handOff) {
     await step('handoff', async () => {
@@ -1143,7 +1164,7 @@ export async function drive(runId: string) {
   let lost = false;
   try {
     const r = getRun(runId);
-    if (!r || !ACTIVE_STATUSES.includes(r.status) || r.status === 'paused') return;
+    if (!r || !ACTIVE_STATUSES.includes(r.status) || r.status === 'paused' || r.status === 'queued') return;
     clearAlert('run-detached', `run:${runId}`);
     const ctx = context(r);
     if (r.status === 'starting') {
@@ -1272,11 +1293,77 @@ export function launch(p: {
     if (String(err).includes('UNIQUE')) return null; // another agent already has this ticket or task
     throw err;
   }
-  publish('runs');
-  if (p.ticketId !== null) publish('tickets');
-  touchTask(p.taskId ?? null);
-  void drive(id);
+  started(id, p.ticketId, p.taskId ?? null);
   return id;
+}
+
+/** What follows a run row that is ready to drive: tell browsers, touch the task, drive it. */
+function started(id: string, ticketId: number | null, taskId: number | null) {
+  publish('runs');
+  if (ticketId !== null) publish('tickets');
+  touchTask(taskId);
+  void drive(id);
+}
+
+/**
+ * Stores a task run that can't start yet (no free host slot, or a limit that resets). It holds no host, and the
+ * allocation pass starts it with startQueued. Null when the task already has an active or queued run.
+ */
+export function queueRun(p: {
+  taskId: number;
+  repoId: number;
+  prompt: string | null;
+  browser: boolean;
+  agent: AgentName;
+  size: AgentSize;
+  model: string;
+  billing: Billing;
+  reason: string;
+}): string | null {
+  const id = crypto.randomUUID();
+  try {
+    run(
+      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, size, model, billing, status, queue_reason, started_at)
+       VALUES (?, NULL, ?, ?, ?, ?, ?, 'normal', 1, ?, ?, ?, 'queued', ?, ?)`,
+      id,
+      p.taskId,
+      p.repoId,
+      p.prompt,
+      Number(p.browser),
+      p.agent,
+      p.size,
+      p.model,
+      p.billing,
+      p.reason,
+      Date.now(),
+    );
+  } catch (err) {
+    if (String(err).includes('UNIQUE')) return null;
+    throw err;
+  }
+  publish('runs');
+  touchTask(p.taskId);
+  return id;
+}
+
+/** Starts a queued run on the host and connection chosen now. False when it was cancelled meanwhile. */
+export function startQueued(runId: string, p: { environmentId: number; size: AgentSize; slot: AgentSize; modelConnectionId: number; model: string; billing: Billing }): boolean {
+  const { changes } = run(
+    "UPDATE runs SET status = 'starting', environment_id = ?, size = ?, slot = ?, model_connection_id = ?, model = ?, billing = ?, volume = ?, queue_reason = NULL, started_at = ? WHERE id = ? AND status = 'queued'",
+    p.environmentId,
+    p.size,
+    p.slot,
+    p.modelConnectionId,
+    p.model,
+    p.billing,
+    `workshop-run-${runId}`,
+    Date.now(),
+    runId,
+  );
+  if (!changes) return false;
+  appendLog(runId, { step: 'workshop', stream: 'stdout', text: 'Started after waiting in the queue.' });
+  started(runId, null, getRun(runId)!.task_id);
+  return true;
 }
 
 /**
@@ -1297,6 +1384,7 @@ export function resume(runId: string, slot?: AgentSize) {
 export function requestPause(runId: string) {
   const r = getRun(runId);
   check(r, 'Run not found.', 404);
+  check(r.status !== 'queued', "This agent hasn't started yet. Cancel it instead.", 409);
   check(r.status !== 'publishing', "The agent has finished and is publishing its work, so it can't be paused.", 409);
   check(ACTIVE_STATUSES.includes(r.status), 'This run has already ended.', 409);
   if (r.status === 'paused') {
@@ -1406,7 +1494,7 @@ export async function fail(runId: string, message: string, limitReached = false)
 export async function stopRun(runId: string, reason: string, hold: boolean) {
   const r = getRun(runId);
   if (!r || !ACTIVE_STATUSES.includes(r.status)) return;
-  setRun(runId, { status: 'cancelled', error: reason, ended_at: Date.now() });
+  setRun(runId, { status: 'cancelled', error: reason, queue_reason: null, ended_at: Date.now() });
   activity.delete(runId);
   touchTask(r.task_id);
   const conn = getConnection(r.environment_id);

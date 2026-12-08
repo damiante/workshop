@@ -17,13 +17,28 @@ case "${1:-}" in
     rm -f .git/FETCH_HEAD
     git config user.name "$GIT_NAME"
     git config user.email "$GIT_EMAIL"
-    if git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" >/dev/null; then
-      git checkout -q -f -B "$BRANCH" "origin/$BRANCH"
-      # Pick up fixes pushed to the base since the branch started. A conflict is left for the Merge agent.
+    # Pick up fixes pushed to the base since the branch started. A conflict is left for the Merge agent.
+    merge_base() {
       if [ -n "${MERGE_BASE:-}" ] && ! git merge -q --no-edit "origin/$BASE_BRANCH"; then
         git merge --abort
         echo "origin/$BASE_BRANCH conflicts with $BRANCH; carrying on without it."
       fi
+    }
+    if [ -n "${HEAD_REF:-}" ]; then
+      # Someone else's pull request: its head, from the base repository (this works for forks too), and only if
+      # it is the commit the owner approved.
+      git fetch -q "$REPO_URL" "+$HEAD_REF:refs/workshop/head"
+      rm -f .git/FETCH_HEAD
+      head=$(git rev-parse refs/workshop/head)
+      if [ "$head" != "${APPROVED_SHA:-}" ]; then
+        echo "The pull request's head is $head, not the approved ${APPROVED_SHA:-}; refusing to work on it." >&2
+        exit 4
+      fi
+      git checkout -q -f -B "$BRANCH" "$APPROVED_SHA"
+      merge_base
+    elif git rev-parse --verify --quiet "refs/remotes/origin/$BRANCH" >/dev/null; then
+      git checkout -q -f -B "$BRANCH" "origin/$BRANCH"
+      merge_base
     else
       git checkout -q -f -B "$BRANCH" "origin/$BASE_BRANCH"
     fi
@@ -83,7 +98,28 @@ case "${1:-}" in
     # A task's ticket batch is read by Workshop from the volume, never pushed.
     g "${w[@]}" rm -r -q --cached --ignore-unmatch -- .workshop-tickets
     if ! g "${w[@]}" diff --cached --quiet; then
-      g "${w[@]}" commit -q --no-verify -m "Commit changes the agent left uncommitted"
+      if [ -n "${APPROVED_SHA:-}" ]; then
+        # Someone else's pull request gets one merge commit: leftovers go into it.
+        g "${w[@]}" commit -q --amend --no-edit --no-verify
+      else
+        g "${w[@]}" commit -q --no-verify -m "Commit changes the agent left uncommitted"
+      fi
+    fi
+    if [ -n "${APPROVED_SHA:-}" ]; then
+      # Someone else's pull request: push one merge commit on top of the approved commit, and nothing else. The
+      # lease is the approved commit, so a contributor's later push is never merged in or overwritten.
+      read -r -a parents <<< "$(g rev-list --parents -n1 HEAD)"
+      if [ "${#parents[@]}" != 3 ] || [ "${parents[1]}" != "$APPROVED_SHA" ] || ! g merge-base --is-ancestor "${parents[2]}" "origin/$BASE_BRANCH"; then
+        printf '{"refused":"shape"}\n'; exit 4
+      fi
+      if ! g push --force-with-lease="refs/heads/$BRANCH:$APPROVED_SHA" "$PUSH_URL" "HEAD:refs/heads/$BRANCH"; then
+        if [ "$(g ls-remote "$PUSH_URL" "refs/heads/$BRANCH" | cut -f1)" != "$APPROVED_SHA" ]; then
+          printf '{"refused":"moved"}\n'; exit 4
+        fi
+        exit 1
+      fi
+      printf '{"before":"%s","after":"%s","ahead":%s}\n' "$APPROVED_SHA" "$(g rev-parse HEAD)" "$(g rev-list --count "origin/$BASE_BRANCH..HEAD")"
+      exit 0
     fi
     # Tasks set SKIP_EMPTY: with no commits ahead of base there's nothing to push.
     if [ -n "${SKIP_EMPTY:-}" ] && [ "$(git rev-list --count "origin/$BASE_BRANCH..HEAD")" = 0 ]; then

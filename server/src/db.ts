@@ -446,6 +446,13 @@ export const MIGRATIONS = [
   UPDATE settings SET value = json_remove(value, '$.days', '$.start', '$.end') WHERE key = 'settings';
   `,
   `
+  -- A task run can wait ('queued') for a host slot or a limit that resets, and still counts as the task's active run.
+  ALTER TABLE runs ADD COLUMN queue_reason TEXT;
+  DROP INDEX runs_one_active_per_task;
+  CREATE UNIQUE INDEX runs_one_active_per_task ON runs(task_id)
+    WHERE status IN ('queued', 'starting', 'running', 'publishing', 'paused');
+  `,
+  `
   -- Tasks can open a pull request for their branch (#169).
   ALTER TABLE tasks ADD COLUMN open_pr INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE tasks ADD COLUMN pr_number INTEGER;
@@ -468,6 +475,10 @@ export const MIGRATIONS = [
     load TEXT NOT NULL DEFAULT '{}', -- JSON { [ticket id]: BatchTicketLoad }, filled when it's loaded (#168 part 3)
     created_at INTEGER NOT NULL
   );
+  `,
+  // Pull requests from other people you approved in Workshop rather than with a GitHub review (#190).
+  `
+  ALTER TABLE tickets ADD COLUMN approved_here INTEGER NOT NULL DEFAULT 0;
   `,
 ];
 

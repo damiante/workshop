@@ -4,7 +4,7 @@ import { publish } from '../events.ts';
 import { deleteMedia } from '../media.ts';
 import type { MergeRules, PullRequestState } from '../providers/types.ts';
 import { getSettings } from '../settings.ts';
-import { branchOf, editLabels, followUpsOf, getRepo, labelsOf, repoRef, rescueOf, sourceFor, vcsFor, type TicketRow } from '../tickets.ts';
+import { branchOf, editLabels, followUpsOf, getRepo, labelsOf, repoRef, rescueOf, sourceFor, vcsFor, type RepoRow, type TicketRow } from '../tickets.ts';
 import { label, moveTo } from '../workflow/labels.ts';
 import type { FollowUps } from '../workflow/schemas.ts';
 import { raiseFollowUps } from './raise.ts';
@@ -25,6 +25,13 @@ export async function trustHead(t: TicketRow, headSha: string): Promise<boolean>
   run('UPDATE tickets SET approved_sha = ? WHERE id = ?', headSha, t.id);
   t.approved_sha = headSha;
   return true;
+}
+
+/** Why the Merge agent can't resolve this outside pull request's conflict (Workshop can't push to its head), or null when it can. */
+export function outsidePushBlock(t: TicketRow, repo: RepoRow): string | null {
+  if (t.kind !== 'pr') return null;
+  const why = vcsFor(repo).pullRequestPushBlock({ headRepo: t.head_repo, maintainerCanModify: t.maintainer_can_modify === 1 });
+  return why && `Workshop can't resolve this conflict: ${why}. Ask the contributor to merge \`${repo.default_branch}\` into their branch`;
 }
 
 /** Takes Workshop's labels off an outside pull request and drops its row. Nothing else on GitHub is touched. */
@@ -191,7 +198,7 @@ async function advanceOutside(t: TicketRow, number: number, pr: PullRequestState
     return 'waiting';
   }
   // pr.decision counts a comment review from you as changes under a token; here only a real review of these commits counts.
-  if (!(await vcs.approvedBy(ref, number, reviewedCommits(t), getSettings().authors))) {
+  if (!t.approved_here && !(await vcs.approvedBy(ref, number, reviewedCommits(t), getSettings().authors))) {
     await dropOutsidePull(t);
     return 'waiting';
   }
@@ -207,8 +214,12 @@ async function advanceOutside(t: TicketRow, number: number, pr: PullRequestState
       raiseAlert('warning', 'merge-failed', `Couldn't merge ${repo.full_name}#${number}: ${result.message}`, `ticket:${t.id}`);
       return 'waiting';
     }
-    case 'conflict':
-      return 'agent';
+    case 'conflict': {
+      const reason = outsidePushBlock(t, repo);
+      if (!reason) return 'agent';
+      raiseAlert('warning', 'merge-conflict-outside', `${repo.full_name}#${number} conflicts with ${repo.default_branch}. ${reason}.`, `ticket:${t.id}`);
+      return 'waiting';
+    }
     case 'behind': {
       if (t.head_repo === null || t.maintainer_can_modify === 1) {
         try {

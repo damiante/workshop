@@ -31,6 +31,7 @@ export interface RemotePullRequest {
   headRepo: string | null | undefined;
   headSha: string;
   maintainerCanModify: boolean;
+  draft: boolean;
 }
 
 export interface RemoteTicket {
@@ -143,6 +144,13 @@ export interface MergeRules {
   unknown: string[];
 }
 
+/** Where an outside pull request's head lives. */
+export interface OutsidePull {
+  /** The fork's full name; null for a branch in the base repository. */
+  headRepo: string | null;
+  maintainerCanModify: boolean;
+}
+
 export interface BranchState {
   ahead: number;
   behind: number;
@@ -160,6 +168,10 @@ export interface VcsHost {
   findUser(repo: RepoRef, login: string): Promise<string | null>;
   createBranch(repo: RepoRef, branch: string, ticket: { number: number; nodeId?: string }): Promise<void>;
   gitAccess(repo: RepoRef, write: boolean): Promise<GitAccess>;
+  /** Why Workshop can't push to this pull request's head branch, phrased to follow "because"; null when it can. */
+  pullRequestPushBlock(pr: OutsidePull): string | null;
+  /** Write access whose url points at the repository the pull request's head lives in. Throws when `pullRequestPushBlock` gives a reason. */
+  gitAccessForPullRequest(repo: RepoRef, pr: OutsidePull): Promise<GitAccess>;
   fileUrl(repo: RepoRef, branch: string, path: string): string;
   /** The files directly inside folder `path` on `ref`, by name (subfolders are skipped). Null when the folder doesn't exist. */
   readFolder(repo: RepoRef, ref: string, path: string): Promise<Record<string, Buffer> | null>;
@@ -173,6 +185,8 @@ export interface VcsHost {
   pullRequestState(repo: RepoRef, number: number, reviewers: string[]): Promise<PullRequestState>;
   /** Open pull requests, every page. */
   listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]>;
+  /** One pull request in any state; null when there's no such pull request. */
+  pullRequest(repo: RepoRef, number: number): Promise<(RemotePullRequest & { state: 'open' | 'closed' | 'merged' }) | null>;
   /** Who approved: the latest approving or changes-requested review of any of `commits` by one of `reviewers`, when that's an approval. A comment review never counts. */
   approvedBy(repo: RepoRef, number: number, commits: string[], reviewers: string[]): Promise<string | null>;
   reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]>;

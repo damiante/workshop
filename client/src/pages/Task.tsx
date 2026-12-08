@@ -36,6 +36,16 @@ function RunBlock({ run, n, now }: { run: RunView; n: number; now: number }) {
   // The agent's reported outcome, once it has one: "Needs your answer" says more than the run's "Done".
   const status = taskState({ closed: false, latest: run });
   const r = run.result;
+  const queued = run.status === 'queued';
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const cancel = () => {
+    if (!confirm('Cancel this agent? It hasn’t started yet. The task stays open.')) return;
+    setBusy(true);
+    api(`/runs/${run.id}/stop`, { body: {} })
+      .then(() => setProblem(null), (e: Error) => setProblem(e.message))
+      .finally(() => setBusy(false));
+  };
   return (
     <li className="stack" style={{ gap: 6 }}>
       <div className="spread">
@@ -47,10 +57,19 @@ function RunBlock({ run, n, now }: { run: RunView; n: number; now: number }) {
       <div className="row small muted">
         <Link to={`/runs/${run.id}`}>{clock(run.startedAt)}</Link>
         <span>
-          {isActive(run) ? 'running' : 'took'} {duration(run.startedAt, run.endedAt ?? now)}
+          {queued ? 'waiting' : isActive(run) ? 'running' : 'took'} {duration(run.startedAt, run.endedAt ?? now)}
         </span>
         <span>{run.model}</span>
       </div>
+      {queued && (
+        <div className="row">
+          <span className="small muted">Waiting: {run.queueReason}</span>
+          <button className="danger" disabled={busy} onClick={cancel}>
+            Cancel
+          </button>
+        </div>
+      )}
+      <ErrorNote error={problem} />
       {run.prompt && <p className="prompt">{run.prompt}</p>}
       {r ? (
         <>
@@ -87,6 +106,7 @@ function StartAgent({ task, agents }: { task: TaskView; agents: AgentName[] }) {
   const [problem, setProblem] = useState<string | null>(null);
   const chosen = agent ?? task.latest?.agent ?? 'task';
   if (task.closed) return <p className="empty">This task is closed. Reopen it to start another agent.</p>;
+  if (task.latest?.status === 'queued') return <p className="empty">An agent is queued on this task. You can start another when it finishes or you cancel it.</p>;
   if (task.latest && isActive(task.latest)) return <p className="empty">An agent is working on this task. You can start another when it finishes.</p>;
   const start = (e: FormEvent) => {
     e.preventDefault();
@@ -125,7 +145,7 @@ export function Task() {
   if (!data) return null;
   const t = data;
   const state = taskState(t);
-  const working = Boolean(t.latest && isActive(t.latest));
+  const working = Boolean(t.latest && isActive(t.latest) && t.latest.status !== 'queued');
   const setClosed = (closed: boolean) => {
     setBusy(true);
     api<TaskView>(`/tasks/${t.id}/closed`, { method: 'PUT', body: { closed } })

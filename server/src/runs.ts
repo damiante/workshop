@@ -62,9 +62,11 @@ export interface RunRow {
   publish_retry_at: number | null;
   /** When publishing started failing on temporary GitHub errors, for the give-up. */
   publish_failing_since: number | null;
+  /** Why a queued task run waits; null once it starts. */
+  queue_reason: string | null;
 }
 
-export const ACTIVE_STATUSES: RunStatus[] = ['starting', 'running', 'publishing', 'paused'];
+export const ACTIVE_STATUSES: RunStatus[] = ['queued', 'starting', 'running', 'publishing', 'paused'];
 export const RUNNING_SQL = "status IN ('starting', 'running', 'publishing')";
 
 export const getRun = (id: string) => one<RunRow>('SELECT * FROM runs WHERE id = ?', id);
@@ -125,6 +127,7 @@ export function toView(r: ViewRow): RunView {
     model: r.model,
     billing: r.billing,
     status: r.status,
+    queueReason: r.queue_reason,
     step: r.step,
     summary: r.summary,
     activity: activity.get(r.id) ?? null,

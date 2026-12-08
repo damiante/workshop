@@ -23,7 +23,7 @@ const schemas: Record<string, Schema> = {
   Stage: enumOf('design', 'design-review', 'implement', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'),
   Size: enumOf('xs', 's', 'm', 'l', 'xl'),
   AgentName: enumOf('classifier', 'design', 'design-review', 'implement', 'code-review', 'merge', 'task'),
-  RunStatus: enumOf('starting', 'running', 'publishing', 'paused', 'succeeded', 'failed', 'cancelled', 'lost'),
+  RunStatus: enumOf('queued', 'starting', 'running', 'publishing', 'paused', 'succeeded', 'failed', 'cancelled', 'lost'),
   Settings: object({
     mode: ref('Mode'),
     ticketOrder: ref('TicketOrder'),
@@ -181,6 +181,7 @@ const schemas: Record<string, Schema> = {
     model: str,
     billing: ref('Billing'),
     status: ref('RunStatus'),
+    queueReason: nullable(str),
     step: nullable(str),
     summary: nullable(str),
     activity: nullable(str),
@@ -267,6 +268,19 @@ const schemas: Record<string, Schema> = {
   TaskRepo: object({ id: int, fullName: str }),
   SkillInfo: object({ name: str, description: str }),
   TasksView: object({ repos: array(ref('TaskRepo')), agents: array(ref('TaskAgent')), tasks: array(ref('TaskSummary')), skills: { ...array(ref('SkillInfo')), description: 'The skills Workshop ships, which a new task can load.' } }),
+  OutsidePullView: object({
+    number: int,
+    title: str,
+    url: str,
+    author: str,
+    headRepo: { ...nullable(str), description: "The fork's full name; null for a branch in this repository." },
+    headRef: str,
+    headSha: str,
+    draft: bool,
+    ticketId: { ...nullable(int), description: 'The Workshop ticket while the current head is approved, in Workshop or on GitHub.' },
+    approvedInWorkshop: { ...nullable(bool), description: 'Approved in Workshop (true), on GitHub (false), or not approved (null).' },
+    approvedBy: { ...nullable(str), description: 'The GitHub reviewer, when approved on GitHub.' },
+  }),
   TicketRef: object({ ref: str, ticketId: nullable(int) }),
   TicketView: object({
     id: int,
@@ -278,6 +292,8 @@ const schemas: Record<string, Schema> = {
     kind: { ...enumOf('issue', 'pr'), description: "'pr' for a pull request from someone else that you approved." },
     headRepo: { ...nullable(str), description: "The fork's full name; null for a branch in the same repository and for an issue." },
     approvedSha: { ...nullable(str), description: 'The commit you approved, for a pull request.' },
+    approvedBy: { ...nullable(str), description: 'Who approved this pull request on GitHub; null when you approved it in Workshop, and for an issue.' },
+    approvedInWorkshop: { ...bool, description: 'You approved this pull request in Workshop; unapprove withdraws it.' },
     state: enumOf('open', 'closed'),
     labels: array(str),
     size: nullable(ref('Size')),
@@ -356,6 +372,7 @@ const schemas: Record<string, Schema> = {
     mode: ref('Mode'),
     allowance: array(ref('AllowanceView')),
     running: array(ref('RunView')),
+    queuedRuns: array(ref('RunView')),
     publishWaiting: array(ref('RunView')),
     needsYou: array(ref('TicketView')),
     dismissed: array(ref('TicketView')),
@@ -567,6 +584,32 @@ const paths: Record<string, Record<string, Op>> = {
       errors: [400, 403, 404, 409],
     },
   },
+  '/repos/{id}/pull-requests': {
+    get: {
+      summary: "Open pull requests on a repository from other people (a fork, or a branch that isn't Workshop's own), read live from GitHub, with whether the current head is approved. Nothing is stored.",
+      params: ['id'],
+      ok: array(ref('OutsidePullView')),
+      errors: [400, 404, 502],
+    },
+  },
+  '/repos/{id}/pull-requests/{number}/approve': {
+    post: {
+      summary:
+        "Approves a pull request from someone else so Workshop merges it, pinned to the commit you saw. Send { \"sha\": \"<head commit>\" }. Session only: an API token can't approve code (403). Refused (409) for a closed, merged or draft pull request, one Workshop opened, a deleted fork, or a head that moved since the sha you sent. Approving the same commit again is a no-op.",
+      params: ['id', 'number'],
+      body: object({ sha: str }),
+      ok: ref('TicketView'),
+      errors: [400, 403, 404, 409, 502],
+    },
+  },
+  '/repos/{id}/pull-requests/{number}/unapprove': {
+    post: {
+      summary: "Withdraws an approval made in Workshop and takes Workshop's labels off the pull request. An approval made on GitHub is refused (409): request changes there. Refused (409) while an agent works on it.",
+      params: ['id', 'number'],
+      ok: object({ ok: bool }),
+      errors: [400, 403, 404, 409, 502],
+    },
+  },
   '/tickets/{id}': { get: { summary: "A ticket with every agent run on it, oldest first, and its media: the ticket's lifecycle in Workshop.", params: ['id'], ok: ref('TicketLifecycle'), errors: [400, 404] } },
   '/tickets/{id}/media': { get: { summary: "The images in the ticket's media store: screenshots agents added and images copied from the issue.", params: ['id'], ok: ref('TicketMedia'), errors: [400, 404] } },
   '/tickets/{id}/media/{name}': {
@@ -595,7 +638,7 @@ const paths: Record<string, Record<string, Op>> = {
     get: { summary: 'Every repository a task can use, the agents you can start on one, and every task: open ones first, then the most recently changed.', ok: ref('TasksView') },
     post: {
       summary:
-        "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; it opens a pull request only when openPullRequest is set. Takes optional skills, which every run on the task loads; an unknown skill name is refused (400) with the available names. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) rather than queuing it, with nothing stored. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
+        "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; it opens a pull request only when openPullRequest is set. Takes optional skills, which every run on the task loads; an unknown skill name is refused (400) with the available names. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) with nothing stored, unless it only waits for a free host slot or a limit that resets (an allowance, your limits, an API key's daily cap, GitHub's rate limit): then the task is stored with its first run queued (latest.status 'queued', with queueReason) and starts ahead of ticket work when it can. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
       body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool, openPullRequest: bool, skills: { ...array(str), description: 'Names of shipped skills (see GET /tasks) that every run on the task loads. An unknown name is refused (400).' } }, ['repoId', 'body']),
       status: '202',
       ok: ref('TaskView'),
@@ -606,7 +649,7 @@ const paths: Record<string, Record<string, Op>> = {
   '/tasks/{id}/runs': {
     post: {
       summary:
-        "Starts another agent on a task now, with optional instructions (answers to the last agent's questions, or what to do next). The agent sees the task and every earlier run's instructions and report. One agent at a time per task; a closed task or a closed gate refuses it (409).",
+        "Starts another agent on a task now, with optional instructions (answers to the last agent's questions, or what to do next). The agent sees the task and every earlier run's instructions and report. One agent at a time per task, counting a queued one. If it only waits for a free host slot or a limit that resets, the 202 run has status 'queued' and a queueReason, and starts ahead of ticket work, oldest first; cancel it with POST /runs/{id}/stop. A closed task, a missing model or connection, no hosts, or an agent already active or queued refuses it (409).",
       params: ['id'],
       body: object({ agent: ref('TaskAgent'), prompt: nullable(str), browser: bool }, ['agent']),
       status: '202',
@@ -616,7 +659,7 @@ const paths: Record<string, Record<string, Op>> = {
   },
   '/tasks/{id}/closed': {
     put: {
-      summary: "Closes or reopens a task. A closed task can't start agents. Closing is refused (409) while an agent is working on it; the branch is kept.",
+      summary: "Closes or reopens a task. A closed task can't start agents. Closing cancels a queued run, and is refused (409) while an agent is working on it; the branch is kept.",
       params: ['id'],
       body: object({ closed: bool }),
       ok: ref('TaskView'),

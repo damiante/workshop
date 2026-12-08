@@ -1,8 +1,8 @@
-import type { DependencyGraph, RepoAuthors, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
+import type { DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
 import { getConnection, ticketsOf, vcsOf } from './providers/index.ts';
-import type { RepoRef, TicketLink } from './providers/types.ts';
+import type { RemotePullRequest, RepoRef, TicketLink } from './providers/types.ts';
 import { mediaCount } from './media.ts';
 import { getSettings } from './settings.ts';
 import { dependencyBlock, implicitPriority, inScope, waitingCounts } from './scheduler/gates.ts';
@@ -77,6 +77,8 @@ export interface TicketRow {
   approved_sha: string | null;
   /** For a 'pr' row: the allowed reviewer who approved it. */
   approved_by: string | null;
+  /** For a 'pr' row: 1 when you approved it in Workshop rather than with a GitHub review (#190). */
+  approved_here: number;
   /** For a 'pr' row: the commit the owner reviewed. Never moves, unlike approved_sha, which follows Workshop's own branch updates. */
   reviewed_sha: string | null;
   /** For a 'pr' row: approved_sha when Workshop asked the contributor to update their branch, so it asks once. */
@@ -332,7 +334,7 @@ export function isAllowedAuthor(login: string, repo: Pick<RepoRow, 'authors' | '
 
 /** Like `isAllowedAuthor`, for a stored ticket: a pull request from someone else is allowed by who approved it, not who wrote it. */
 export function isAllowedTicket(t: TicketRow, repo: Pick<RepoRow, 'authors' | 'selected_authors'>) {
-  return t.kind === 'pr' ? t.approved_sha !== null && isAllowedAuthor(t.approved_by ?? '', repo) : isAllowedAuthor(t.author, repo);
+  return t.kind === 'pr' ? t.approved_sha !== null && (t.approved_here === 1 || isAllowedAuthor(t.approved_by ?? '', repo)) : isAllowedAuthor(t.author, repo);
 }
 
 export function activeRunId(ticketId: number) {
@@ -435,6 +437,8 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     kind: t.kind,
     headRepo: t.head_repo,
     approvedSha: t.approved_sha,
+    approvedBy: t.approved_by,
+    approvedInWorkshop: t.approved_here === 1,
     state: t.state,
     labels,
     size: state.size,
@@ -511,4 +515,69 @@ export async function markRunning(t: TicketRow, on: boolean) {
   } catch (err) {
     console.warn(`Couldn't update ${label.running} on #${t.number}: ${(err as Error).message}`);
   }
+}
+
+/** A pull request Workshop follows as a pull request from someone else: not its own (branches under `workshop/`), and with a head to merge. */
+export const isOutsidePull = (p: Pick<RemotePullRequest, 'headRef' | 'headRepo'>) => !p.headRef.startsWith('workshop/') && p.headRepo !== undefined;
+
+/** Stores an approved pull request from someone else as a ticket row (or refreshes it) and returns the row. `by` is the GitHub reviewer; `here` means you approved it in Workshop. */
+export function storeOutsidePull(repo: RepoRow, pull: RemotePullRequest, approval: { by: string | null; here: boolean; repin?: boolean }): TicketRow {
+  run(
+    `INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at, created_at,
+                          kind, branch, pr_number, pr_url, head_repo, maintainer_can_modify, approved_sha, approved_by, approved_here, reviewed_sha)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 'pr', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (repo_id, number) DO UPDATE SET title = excluded.title, body = excluded.body, url = excluded.url,
+       labels = excluded.labels, updated_at = excluded.updated_at, branch = excluded.branch, head_repo = excluded.head_repo,
+       maintainer_can_modify = excluded.maintainer_can_modify, approved_sha = excluded.approved_sha, approved_by = excluded.approved_by,
+       approved_here = excluded.approved_here`,
+    repo.id,
+    pull.number,
+    pull.nodeId ?? null,
+    pull.title,
+    pull.body,
+    pull.url,
+    pull.author,
+    JSON.stringify(pull.labels),
+    pull.updatedAt,
+    pull.createdAt ?? null,
+    pull.headRef,
+    pull.number,
+    pull.url,
+    pull.headRepo ?? null,
+    pull.maintainerCanModify ? 1 : 0,
+    pull.headSha,
+    approval.by,
+    approval.here ? 1 : 0,
+    pull.headSha,
+  );
+  // reviewed_sha stays on the commit the owner read when Workshop's own update moves approved_sha; a new approval pins it again.
+  if (approval.repin) run('UPDATE tickets SET reviewed_sha = ?, update_requested_sha = NULL WHERE repo_id = ? AND number = ?', pull.headSha, repo.id, pull.number);
+  return one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, pull.number)!;
+}
+
+/** Takes Workshop's labels off a pull request from someone else and deletes its row, if there is one. Returns whether a row was deleted; the caller publishes. */
+export async function dropOutsidePull(repo: RepoRow, number: number, labels: string[], row?: TicketRow): Promise<boolean> {
+  const ours = labels.filter((l) => l.startsWith('workshop/'));
+  if (ours.length) await sourceFor(repo).setLabels(repoRef(repo), number, [], ours);
+  if (!row) return false;
+  run('DELETE FROM tickets WHERE id = ?', row.id);
+  return true;
+}
+
+/** A listed pull request against the row that follows it, if any. It's approved while the row's commit is still the head. */
+export function outsidePullView(pull: RemotePullRequest, row?: TicketRow): OutsidePullView {
+  const approved = row !== undefined && row.approved_sha === pull.headSha;
+  return {
+    number: pull.number,
+    title: pull.title,
+    url: pull.url,
+    author: pull.author,
+    headRepo: pull.headRepo ?? null,
+    headRef: pull.headRef,
+    headSha: pull.headSha,
+    draft: pull.draft,
+    ticketId: approved ? row.id : null,
+    approvedInWorkshop: approved ? row.approved_here === 1 : null,
+    approvedBy: approved ? row.approved_by : null,
+  };
 }

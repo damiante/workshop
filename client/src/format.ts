@@ -19,7 +19,7 @@ export function runSubject(run: Pick<RunView, 'ticketId' | 'ticket' | 'repo' | '
 /** The second line under a run's subject: the ticket's title, or the task's. */
 export const runTitle = (run: Pick<RunView, 'ticketTitle' | 'task'>) => run.task?.title ?? run.ticketTitle ?? '';
 
-const ACTIVE: RunStatus[] = ['starting', 'running', 'publishing', 'paused'];
+const ACTIVE: RunStatus[] = ['queued', 'starting', 'running', 'publishing', 'paused'];
 export const isActive = (run: Pick<RunView, 'status'>) => ACTIVE.includes(run.status);
 
 /** Where a task stands: closed, its agent's status while one works, or what the latest agent reported. */
@@ -46,6 +46,7 @@ export const STAGE_TEXT: Record<Stage, string> = {
 };
 
 export const RUN_STATUS: Record<RunStatus, { label: string; tone: Tone }> = {
+  queued: { label: 'Queued', tone: 'idle' },
   starting: { label: 'Preparing', tone: 'running' },
   running: { label: 'Working', tone: 'running' },
   publishing: { label: 'Publishing', tone: 'running' },

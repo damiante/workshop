@@ -7,7 +7,9 @@ import {
   blockersOf,
   editLabels,
   getTicket,
+  dropOutsidePull,
   isAllowedAuthor,
+  isOutsidePull,
   labelsOf,
   partsOf,
   linkCount,
@@ -18,6 +20,7 @@ import {
   setBlockers,
   setLinks,
   sourceFor,
+  storeOutsidePull,
   vcsFor,
   type RepoRow,
   type TicketRow,
@@ -280,15 +283,10 @@ async function syncOutsidePulls(repo: RepoRow) {
   let touched = false;
   /** Takes off Workshop's labels and drops the row, if there is one. */
   const lose = async (number: number, labels: string[], row: TicketRow | undefined) => {
-    const ours = labels.filter((l) => l.startsWith('workshop/'));
-    if (ours.length) await sourceFor(repo).setLabels(ref, number, [], ours);
-    if (row) {
-      run('DELETE FROM tickets WHERE id = ?', row.id);
-      touched = true;
-    }
+    if (await dropOutsidePull(repo, number, labels, row)) touched = true;
   };
   for (const pull of pulls) {
-    if (pull.headRef.startsWith('workshop/') || pull.headRepo === undefined) continue;
+    if (!isOutsidePull(pull)) continue;
     const key = `${repo.id}#${pull.number}`;
     try {
       const row = one<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND number = ? AND kind = 'pr'", repo.id, pull.number);
@@ -301,36 +299,19 @@ async function syncOutsidePulls(repo: RepoRow) {
         if (row) await editLabels(row, [label.stage('merge')], []); // retries a label edit that failed last time
         continue;
       }
+      if (row?.approved_here) {
+        // Approved in Workshop: no GitHub review backs it. Adding the label changed updated_at, so refresh the row and keep it.
+        const stored = storeOutsidePull(repo, pull, { by: null, here: true });
+        touched = true;
+        await editLabels(stored, [label.stage('merge')], []);
+        seenPulls.set(key, pull.updatedAt);
+        continue;
+      }
       const approver = await vcs.approvedBy(ref, pull.number, row ? reviewedCommits(row) : [pull.headSha], authors);
       if (approver) {
-        run(
-          `INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at, created_at,
-                                kind, branch, pr_number, pr_url, head_repo, maintainer_can_modify, approved_sha, approved_by, reviewed_sha)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 'pr', ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT (repo_id, number) DO UPDATE SET title = excluded.title, body = excluded.body, url = excluded.url,
-             labels = excluded.labels, updated_at = excluded.updated_at, branch = excluded.branch, head_repo = excluded.head_repo,
-             maintainer_can_modify = excluded.maintainer_can_modify, approved_sha = excluded.approved_sha, approved_by = excluded.approved_by`,
-          repo.id,
-          pull.number,
-          pull.nodeId ?? null,
-          pull.title,
-          pull.body,
-          pull.url,
-          pull.author,
-          JSON.stringify(pull.labels),
-          pull.updatedAt,
-          pull.createdAt ?? null,
-          pull.headRef,
-          pull.number,
-          pull.url,
-          pull.headRepo,
-          pull.maintainerCanModify ? 1 : 0,
-          pull.headSha,
-          approver,
-          pull.headSha,
-        );
+        const stored = storeOutsidePull(repo, pull, { by: approver, here: false });
         touched = true;
-        await editLabels(one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, pull.number)!, [label.stage('merge')], []);
+        await editLabels(stored, [label.stage('merge')], []);
       } else if (row) await lose(pull.number, pull.labels, row);
       else await lose(pull.number, pull.labels, undefined); // a label someone added by hand, with no approval behind it
       seenPulls.set(key, pull.updatedAt);
