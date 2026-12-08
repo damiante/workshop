@@ -99,3 +99,15 @@ describe('the tasks migration', () => {
     expect(db.prepare('SELECT COUNT(*) AS n FROM run_stats').get()).toEqual({ n: 0 });
   });
 });
+
+describe('the task skills migration', () => {
+  it('gives an existing task no skills', () => {
+    const db = before();
+    db.exec('BEGIN');
+    for (const m of MIGRATIONS.slice(TASKS, -1)) db.exec(m);
+    db.exec('COMMIT');
+    db.exec("INSERT INTO tasks (id, repo_id, title, body, branch, created_at, updated_at) VALUES (1, 5, 't', 'b', 'workshop/task-1-t', 1, 1)");
+    db.exec(MIGRATIONS.at(-1)!);
+    expect(db.prepare('SELECT skills FROM tasks WHERE id = 1').get()).toEqual({ skills: '[]' });
+  });
+});

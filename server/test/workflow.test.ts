@@ -3,6 +3,8 @@ import { addNeeds, agentSize, applyEdits, branchFor, describeStep, labelDiff, im
 import { parseResult, schemaFor, taskSchemaFor, type ClassifierResult, type Finding, type Rescue } from '../src/workflow/schemas.ts';
 import { effectiveFindings, followUpBody, MAX_FINDINGS_SHOWN, MAX_REWORKS, planTransition, reviewSection, stageForRework, type PlanContext } from '../src/workflow/transitions.ts';
 import { capabilitiesOf, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
+import { planBatch } from '../src/workflow/batch.ts';
+import type { BatchTicket } from '../src/api-types.ts';
 import { isDuplicate, keywords, similarity } from '../src/workflow/similar.ts';
 import { taskBranch, taskDocPath, taskTitle } from '../src/tasks.ts';
 import { stepPriority } from '../src/scheduler/gates.ts';
@@ -1252,5 +1254,59 @@ describe('similar tickets', () => {
   it('counts strongly overlapping bodies', () => {
     const body = 'The engine needs a hook that changes the outcome of a saving throw after the roll.';
     expect(isDuplicate(similarity(t('Save outcome hook', body), t('Modify saving throws', body)))).toBe(true);
+  });
+});
+
+describe('planBatch (validate and order a ticket batch)', () => {
+  const t = (id: string, deps: string[] = [], extra: Partial<BatchTicket> = {}): BatchTicket => ({ id, title: `Title ${id}`, body: `Body ${id}`, deps, ...extra });
+  const errorsOf = (tickets: BatchTicket[]) => {
+    const r = planBatch(tickets);
+    return r.ok ? [] : r.errors;
+  };
+
+  it('orders least dependent first by depth, keeping input order within a wave', () => {
+    const r = planBatch([t('c', ['b']), t('b', ['a']), t('x'), t('a')]);
+    expect(r).toMatchObject({ ok: true, waves: 3 });
+    if (r.ok) expect(r.order.map((x) => x.id)).toEqual(['x', 'a', 'b', 'c']);
+  });
+
+  it('estimates GitHub writes and counts waves', () => {
+    const r = planBatch([t('a'), t('b', ['a', '#7'])]);
+    // 1 + a (create + release) + b (create + release + 2 links)
+    expect(r).toMatchObject({ ok: true, waves: 2, writes: 7 });
+    expect(planBatch([])).toMatchObject({ ok: true, waves: 0 });
+  });
+
+  it('accepts deps on existing issues without needing them in the batch', () => {
+    const r = planBatch([t('a', ['#12'])]);
+    expect(r).toMatchObject({ ok: true, waves: 1 });
+  });
+
+  it('reports duplicate ids', () => {
+    expect(errorsOf([t('a'), t('a')])).toEqual(['a: duplicate id']);
+  });
+
+  it('reports unknown deps', () => {
+    expect(errorsOf([t('a', ['nope'])])).toEqual(['a: unknown dependency nope']);
+  });
+
+  it('reports self links', () => {
+    expect(errorsOf([t('a', ['a'])])).toEqual(['a: depends on itself']);
+  });
+
+  it('reports cycles', () => {
+    expect(errorsOf([t('a', ['b']), t('b', ['c']), t('c', ['a'])])).toEqual(['Dependency cycle: a -> b -> c -> a']);
+  });
+
+  it('reports more than 100 links on one issue', () => {
+    const many = Array.from({ length: 101 }, (_, i) => `#${i + 1}`);
+    expect(errorsOf([t('a', many)])[0]).toMatch(/^a: 101 blockers, GitHub allows 100/);
+    const blocked = Array.from({ length: 101 }, (_, i) => t(`d${i}`, ['a']));
+    expect(errorsOf([t('a'), ...blocked])[0]).toMatch(/^a: blocks 101 tickets, GitHub allows 100/);
+  });
+
+  it('reports a missing title or body', () => {
+    expect(errorsOf([t('a', [], { title: ' ' })])).toEqual(['a: needs a title']);
+    expect(errorsOf([t('a', [], { body: '' })])).toEqual(['a: needs a body']);
   });
 });

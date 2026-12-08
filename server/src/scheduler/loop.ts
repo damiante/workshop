@@ -425,8 +425,6 @@ export function settleManual() {
 export async function mergeApproved(pushedOnly: boolean) {
   for (const t of all<TicketRow>(openTicketsSql)) {
     if (pushedOnly && !t.push) continue;
-    // Guard until "Merge outside pull requests through the API": outside pull requests are tracked, not merged or worked on.
-    if (t.kind === 'pr') continue;
     const repo = getRepo(t.repo_id)!;
     if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo) || nextStep(parseLabels(labelsOf(t)), true)?.kind !== 'merge' || activeRunId(t.id)) continue;
     if (blockersOf(t).length) continue; // an approved pull request waits for its blockers too
@@ -826,12 +824,12 @@ export const TASK_AGENT_ERROR = `Choose one of these agents: ${TASK_AGENTS.map((
  * Creates a task on a repository and starts its first agent. The gate is checked before anything is stored,
  * so a refusal leaves no task behind. The first run may come back queued. Returns the task id.
  */
-export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean }): Promise<number> {
+export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean; openPullRequest: boolean; skills: string[] }): Promise<number> {
   const repo = getRepo(p.repoId);
   check(repo, 'Repository not found.', 404);
   check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
   await openTaskGate(p.agent, repo, p.browser);
-  const task = createTask({ repoId: repo.id, title: p.title, body: p.body });
+  const task = createTask({ repoId: repo.id, title: p.title, body: p.body, openPr: p.openPullRequest, skills: p.skills });
   try {
     await startTaskRun({ task, agent: p.agent, prompt: null, browser: p.browser });
   } catch (err) {
@@ -869,17 +867,16 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo) || active.has(t.id)) continue;
     const step = nextStep(parseLabels(labelsOf(t)), true);
     if (!step) continue;
-    // Guard until "Merge outside pull requests through the API": outside pull requests are tracked, not merged or worked on.
-    // They stay in the queue, blocked, so they show as waiting.
-    const outside = t.kind === 'pr';
-    if (step.kind === 'merge' && t.pr_status !== 'conflict' && !outside) continue; // merged through the API, no agent needed
+    if (step.kind === 'merge' && t.pr_status !== 'conflict') continue; // merged through the API, no agent needed
     const agent: AgentName = step.kind === 'merge' ? 'merge' : step.agent;
     const mode = step.kind === 'merge' ? 'normal' : step.mode;
     // A ticket a prioritised ticket waits on goes first as if you'd prioritised it too.
     const prioritisedFor = graph.prioritisedFor(t, repo).map((r) => r.ref);
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
-    let reason = (outside ? "Workshop doesn't merge pull requests from other people yet" : null) ?? dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
+    let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
+    // Guard until OPR-04: the Merge agent can't work on someone else's pull request yet. It still takes its turn in the lane above.
+    if (!reason && t.kind === 'pr') reason = "Workshop's Merge agent doesn't resolve conflicts on pull requests from other people yet";
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
     const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);

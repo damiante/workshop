@@ -452,6 +452,20 @@ export const MIGRATIONS = [
   CREATE UNIQUE INDEX runs_one_active_per_task ON runs(task_id)
     WHERE status IN ('queued', 'starting', 'running', 'publishing', 'paused');
   `,
+  `
+  -- Tasks can open a pull request for their branch (#169).
+  ALTER TABLE tasks ADD COLUMN open_pr INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE tasks ADD COLUMN pr_number INTEGER;
+  ALTER TABLE tasks ADD COLUMN pr_url TEXT;
+  `,
+  `
+  -- Merging pull requests from other people (#189).
+  ALTER TABLE tickets ADD COLUMN reviewed_sha TEXT;          -- the commit your approval was for; approved_sha moves past it only by Workshop's own update
+  ALTER TABLE tickets ADD COLUMN update_requested_sha TEXT;  -- approved_sha when Workshop asked the contributor to update their branch
+  `,
+  `
+  ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'; -- JSON names of the shipped skills every run on the task loads
+  `,
 ];
 
 export let db: DatabaseSync;
