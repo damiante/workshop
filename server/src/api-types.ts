@@ -278,6 +278,8 @@ export interface RunView {
   pauseRequested: boolean;
   /** How many images this run added to the ticket's media store. */
   mediaCount: number;
+  /** The ticket batch a task run left; null for ticket runs and runs without one. */
+  batch: RunBatch | null;
   /** The turn limit the agent's current or last session ran with; null for runs from before Workshop recorded it. */
   maxTurns: number | null;
   /** The time limit in minutes for each agent session (it restarts when a paused run resumes); null for older runs. */
@@ -854,6 +856,22 @@ export interface BatchTicket {
   body: string;
   deps: string[];
   labels?: string[];
+}
+
+/** How loading one batch ticket went. Empty until loading exists (#168 part 3). */
+export interface BatchTicketLoad {
+  /** The issue it became. */
+  number?: number;
+}
+
+/** The ticket batch a task run left in .workshop-tickets/. */
+export interface RunBatch {
+  /** In load order when the batch is valid, otherwise in file-name order. */
+  tickets: BatchTicket[];
+  /** Why the batch can't be loaded; empty when it's valid. */
+  errors: string[];
+  /** Load state by ticket id. */
+  load: Record<string, BatchTicketLoad>;
 }
 
 /** The result of validating a batch: the load order (least dependent first), or readable errors. */

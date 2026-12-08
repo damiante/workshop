@@ -95,6 +95,8 @@ case "${1:-}" in
     w=(--git-dir="$pub/.git" --work-tree="$src")
     g "${w[@]}" reset -q
     g "${w[@]}" add -A
+    # A task's ticket batch is read by Workshop from the volume, never pushed.
+    g "${w[@]}" rm -r -q --cached --ignore-unmatch -- .workshop-tickets
     if ! g "${w[@]}" diff --cached --quiet; then
       if [ -n "${APPROVED_SHA:-}" ]; then
         # Someone else's pull request gets one merge commit: leftovers go into it.

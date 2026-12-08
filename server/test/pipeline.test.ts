@@ -89,7 +89,9 @@ class FakeEnv {
   wait = async (id: string) => ({ running: false, exitCode: this.exitCodes[id.split('-')[0]] ?? 0, oomKilled: false });
   /** What the run's /work/media holds when the agent finishes (a tar archive), or null for none. */
   archive: Buffer | null = null;
-  readArchive = async () => this.archive;
+  /** What /work/repo/.workshop-tickets holds when the agent finishes (a tar archive), or null for no folder. */
+  batch: Buffer | null = null;
+  readArchive = async (p: { path: string }) => (p.path.endsWith('.workshop-tickets') ? this.batch : this.archive);
   spec = (step: string) => this.started.find((s) => s.cmd[0] === step);
 }
 
@@ -5518,6 +5520,93 @@ describe('tasks', () => {
       const taskId = await create({ skills: ['example'] });
       await settle(runsOf(taskId)[0]);
       expect(logOf(runsOf(taskId)[0])).toContain('Claude Code didn\'t load the skill "example".');
+    });
+  });
+
+  describe('ticket batches', () => {
+    const T = (id: string, deps: string[] = []) => JSON.stringify({ id, title: `Ticket ${id}`, body: `Do ${id}`, deps });
+    const batchTar = (files: Record<string, string>) => tar({ '.workshop-tickets/': '', ...Object.fromEntries(Object.entries(files).map(([k, v]) => [`.workshop-tickets/${k}`, v])) });
+    const ranWith = async (batch: Buffer | null, ticketRun = false) => {
+      const e = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      e.batch = batch;
+      fake.env = e;
+      const taskId = await create();
+      const id = runsOf(taskId)[0];
+      await settle(id);
+      return { e, taskId, id };
+    };
+    const stored = (id: string) => runView(id)!.batch;
+
+    it('stores a valid batch in load order, with no load state', async () => {
+      const { e, taskId, id } = await ranWith(batchTar({ 'a.json': T('a', ['b']), 'b.json': T('b') }));
+      expect(runView(id)!.status).toBe('succeeded');
+      expect(stored(id)).toMatchObject({ errors: [], load: {} });
+      expect(stored(id)!.tickets.map((t) => t.id)).toEqual(['b', 'a']);
+      expect(taskView(taskId)!.runs[0].batch).toEqual(stored(id));
+      expect((e as unknown as { started: StepSpec[] }).started.length).toBe(3);
+    });
+
+    it('reads the folder at the checkout root', async () => {
+      const paths: string[] = [];
+      const e = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      e.readArchive = async (p: { path: string }) => (paths.push(p.path), null);
+      fake.env = e;
+      const taskId = await create();
+      await settle(runsOf(taskId)[0]);
+      expect(paths).toContain('/work/repo/.workshop-tickets');
+    });
+
+    it('stores an invalid batch with its errors, and the run still succeeds', async () => {
+      const { id } = await ranWith(batchTar({ 'a.json': T('a', ['zzz']), 'bad.json': '{nope', 'notes.txt': 'hi' }));
+      expect(runView(id)!.status).toBe('succeeded');
+      const b = stored(id)!;
+      expect(b.errors).toEqual(expect.arrayContaining(["bad.json: isn't valid JSON", 'notes.txt: only .json files directly in .workshop-tickets/ are read', 'a: unknown dependency zzz']));
+      expect(b.tickets.map((t) => t.id)).toEqual(['a']);
+    });
+
+    it('reads at most 200 files', async () => {
+      const files: Record<string, string> = {};
+      for (let i = 0; i < 201; i++) files[`t${String(i).padStart(3, '0')}.json`] = T(`t${i}`);
+      const { id } = await ranWith(batchTar(files));
+      const b = stored(id)!;
+      expect(b.tickets).toHaveLength(200);
+      expect(b.errors).toContain('The batch has 201 files; Workshop reads at most 200');
+    });
+
+    it('skips a file over 64 KB', async () => {
+      const big = JSON.stringify({ id: 'big', title: 't', body: 'x'.repeat(70_000), deps: [] });
+      const { id } = await ranWith(batchTar({ 'big.json': big, 'ok.json': T('ok') }));
+      const b = stored(id)!;
+      expect(b.errors).toContain('big.json: larger than 64 KB');
+      expect(b.tickets.map((t) => t.id)).toEqual(['ok']);
+    });
+
+    it('stores a size error when the folder is over the total limit, and only warns on other read errors', async () => {
+      let e = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      e.readArchive = async (p: { path: string }) => {
+        throw new Error(`${p.path} is larger than 4 MB`);
+      };
+      fake.env = e;
+      let taskId = await create();
+      let id = runsOf(taskId)[0];
+      expect((await settle(id)).status).toBe('succeeded');
+      expect(stored(id)).toMatchObject({ tickets: [], errors: ['The batch folder is larger than 4 MB'] });
+
+      e = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      e.readArchive = async () => {
+        throw new Error('socket hang up');
+      };
+      fake.env = e;
+      taskId = await create();
+      id = runsOf(taskId)[0];
+      expect((await settle(id)).status).toBe('succeeded');
+      expect(stored(id)).toBeNull();
+      expect(logOf(id).join('\n')).toContain("couldn't read .workshop-tickets: socket hang up");
+    });
+
+    it('stores nothing without a folder, or for an empty one', async () => {
+      expect(stored((await ranWith(null)).id)).toBeNull();
+      expect(stored((await ranWith(tar({ '.workshop-tickets/': '' }))).id)).toBeNull();
     });
   });
 
