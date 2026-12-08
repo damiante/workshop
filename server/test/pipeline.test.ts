@@ -5447,7 +5447,8 @@ describe('tasks', () => {
   const done = (over: object = {}) => result({ outcome: 'done', summary: 'Fixed the host count.', tests: 'npm test: 3 passed', ...over });
   const pushed = (report: object, res = done()) => ({ prepare: ['ok'], run: [RATE, res], publish: [line(report)] });
   const fresh = () => recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
-  const create = (p: { agent?: AgentName; browser?: boolean; openPr?: boolean } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, openPullRequest: p.openPr ?? false });
+  const logOf = (id: string) => readLog(id).filter((e) => e.step === 'workshop').map((e) => e.text);
+  const create = (p: { agent?: AgentName; browser?: boolean; openPr?: boolean; skills?: string[] } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, openPullRequest: p.openPr ?? false, skills: p.skills ?? [] });
   const runsOf = (taskId: number) => all<{ id: string }>('SELECT id FROM runs WHERE task_id = ? ORDER BY started_at, rowid', taskId).map((r) => r.id);
   const setLimitsSlots = (slots: number) => run("UPDATE connections SET config = json_set(config, '$.slots', ?) WHERE id = ?", slots, ids.env);
   const follow = (taskId: number, agent: AgentName, prompt: string | null = null, browser = false) => startTaskRun({ task: getTask(taskId)!, agent, prompt, browser });
@@ -5463,6 +5464,53 @@ describe('tasks', () => {
     updateAgent('task', { model: 'claude-opus-5-5', billing: 'subscription' });
     updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
     updateAgent('code-review', { model: 'claude-opus-5-5', billing: 'subscription' });
+  });
+
+  describe('skills', () => {
+    const SKILL_KEYS = ['.claude/', '.claude/skills/', '.claude/skills/example/', '.claude/skills/example/SKILL.md', '.claude/skills/example/scripts/', '.claude/skills/example/scripts/run.mjs'];
+    const init = (skills: string[]) => line({ type: 'system', subtype: 'init', session_id: 's', skills });
+    const agentSpec = () => (fake.env.started as StepSpec[]).find((s) => s.cmd[0] === 'run')!;
+
+    it('writes a skill into every run of the task, first or follow-up', async () => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [init(['example']), RATE, done()], publish: [line({ before: '', after: 'a', ahead: 0 })] });
+      const taskId = await create({ skills: ['example'] });
+      expect(getTask(taskId)!.skills).toBe('["example"]');
+      await settle(runsOf(taskId)[0]);
+      expect(Object.keys(agentSpec().files!)).toEqual(expect.arrayContaining(SKILL_KEYS));
+      expect(agentSpec().files!['.claude/skills/example/scripts/run.mjs'].toString()).toBe('console.log("hello");\n');
+      expect(logOf(runsOf(taskId)[0]).join('\n')).not.toContain("didn't load");
+
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [init(['example']), RATE, done()], publish: [line({ before: '', after: 'a', ahead: 0 })] });
+      await follow(taskId, 'task');
+      await settle(runsOf(taskId)[1]);
+      expect(Object.keys(agentSpec().files!)).toEqual(expect.arrayContaining(SKILL_KEYS));
+    });
+
+    it('adds no .claude folder to a task without skills', async () => {
+      fake.env = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      const taskId = await create();
+      await settle(runsOf(taskId)[0]);
+      expect(Object.keys(agentSpec().files!).filter((k) => k.startsWith('.claude'))).toEqual([]);
+    });
+
+    it('skips a stored skill Workshop no longer ships, with a warning', async () => {
+      fake.env = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      const taskId = await create();
+      await settle(runsOf(taskId)[0]);
+      run("UPDATE tasks SET skills = '[\"gone\"]' WHERE id = ?", taskId);
+      fake.env = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      await follow(taskId, 'task');
+      await settle(runsOf(taskId)[1]);
+      expect(Object.keys(agentSpec().files!).filter((k) => k.startsWith('.claude'))).toEqual([]);
+      expect(logOf(runsOf(taskId)[1])).toContain('Workshop no longer ships the skill "gone", so this run doesn\'t have it.');
+    });
+
+    it("warns when Claude Code's init message doesn't list a chosen skill", async () => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [init([]), RATE, done()], publish: [line({ before: '', after: 'a', ahead: 0 })] });
+      const taskId = await create({ skills: ['example'] });
+      await settle(runsOf(taskId)[0]);
+      expect(logOf(runsOf(taskId)[0])).toContain('Claude Code didn\'t load the skill "example".');
+    });
   });
 
   it('creates a task and works on its branch with the description, with no ticket updates', async () => {
@@ -5774,7 +5822,7 @@ describe('tasks', () => {
     });
 
     it('refuses an unknown repository and agents that are not for tasks', async () => {
-      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false })).rejects.toThrow('Repository not found.');
+      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false, skills: [] })).rejects.toThrow('Repository not found.');
       await expect(create({ agent: 'classifier' })).rejects.toThrow('Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.');
     });
 
@@ -5810,7 +5858,7 @@ describe('tasks', () => {
     const configure = (cfg: object) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, ...cfg }), ids.env);
     /** A run holding the host's standard slot, so a standard run has to borrow the large one. */
     const occupyStandard = () => {
-      const other = createTask({ repoId: 1, title: 'Occupant', body: 'Busy.', openPr: false });
+      const other = createTask({ repoId: 1, title: 'Occupant', body: 'Busy.', openPr: false, skills: [] });
       run("INSERT INTO runs (id, task_id, repo_id, agent, attempt, environment_id, size, slot, model, billing, status, started_at) VALUES ('busy-standard', ?, 1, 'task', 1, ?, 'standard', 'standard', 'm', 'subscription', 'running', 0)", other.id, ids.env);
     };
     const original = () => getTicket(1)!.labels;
@@ -5984,7 +6032,7 @@ describe('tasks', () => {
 
   it('resumes after a usage limit while Workshop is paused', async () => {
     saveSettings({ mode: 'paused' });
-    const task = createTask({ repoId: 1, title: TITLE, body: BODY, openPr: false });
+    const task = createTask({ repoId: 1, title: TITLE, body: BODY, openPr: false, skills: [] });
     run(
       `INSERT INTO runs (id, ticket_id, task_id, repo_id, agent, attempt, environment_id, model_connection_id, model, billing, status, step, volume, resets_at, pause_reason, started_at)
        VALUES ('task-paused', NULL, ?, 1, 'task', 1, ?, ?, 'claude-opus-5-5', 'subscription', 'paused', 'run', 'v', ?, 'limit', 0)`,
@@ -6000,7 +6048,7 @@ describe('tasks', () => {
   });
 
   it('cleanup past retention deletes a ticket run but keeps a task run without its log', async () => {
-    const task = createTask({ repoId: 1, title: TITLE, body: BODY, openPr: false });
+    const task = createTask({ repoId: 1, title: TITLE, body: BODY, openPr: false, skills: [] });
     const old = Date.now() - 400 * 86400_000;
     run(`INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at) VALUES ('old-ticket', 1, 1, 'implement', 1, 'm', 'subscription', 'succeeded', ?, ?)`, old, old);
     run(`INSERT INTO runs (id, task_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at, result) VALUES ('old-task', ?, 1, 'task', 1, 'm', 'subscription', 'succeeded', ?, ?, ?)`, task.id, old, old, JSON.stringify({ outcome: 'done', summary: 'Answer.' }));

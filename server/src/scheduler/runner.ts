@@ -8,6 +8,7 @@ import { all, run } from '../db.ts';
 import { publish } from '../events.ts';
 import { hitUsageLimit, readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { limitsFor, type DockerConfig } from '../providers/docker/index.ts';
+import { listSkills, skillFiles } from '../skills.ts';
 import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
 import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
@@ -16,7 +17,7 @@ import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, taskR
 import { getSettings } from '../settings.ts';
 import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
-import { getTask, taskDocPath, taskPrBody, touchTask, type TaskRow } from '../tasks.ts';
+import { getTask, taskDocPath, taskPrBody, taskSkills, touchTask, type TaskRow } from '../tasks.ts';
 import {
   addLinks,
   branchOf,
@@ -301,6 +302,12 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       history: earlier.map((h) => ({ agent: h.agent, prompt: h.prompt, status: h.status, error: h.error, result: taskResultOf(h), endedAt: h.ended_at })),
       prompt: r.prompt,
     });
+    // The skills the task loads, written where Claude Code looks for them. A resumed run's volume has them already.
+    const shipped = new Set(listSkills().map((s) => s.name));
+    for (const name of taskSkills(task)) {
+      if (shipped.has(name)) Object.assign(files, skillFiles(name));
+      else warn(r.id, `Workshop no longer ships the skill "${name}", so this run doesn't have it.`);
+    }
   } else if (r.resumes === 0 && ctx.ticket) {
     const t = ctx.ticket;
     const repo = repoRef(ctx.repo);
@@ -508,7 +515,11 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     (text, replayed) => {
       const before = claude.activity;
       const hadResult = !!claude.result;
+      const hadSkills = !!claude.skills;
       readClaudeLine(claude, text);
+      if (!hadSkills && claude.skills && ctx.task) {
+        for (const name of taskSkills(ctx.task)) if (!claude.skills.includes(name)) warn(r.id, `Claude Code didn't load the skill "${name}".`);
+      }
       if (switched && claude.boundary) {
         switched = false;
         setRun(r.id, { switched_from: null });

@@ -63,7 +63,7 @@ curl -X POST $WORKSHOP/api/tickets/12/launch -H "Authorization: Bearer $TOKEN"
 
 # Create a task and start its first agent (repo id from GET /api/tasks)
 curl -X POST $WORKSHOP/api/tasks -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"repoId": 3, "body": "How does the sync decide which tickets to fetch?"}'
+  -d '{"repoId": 3, "body": "How does the sync decide which tickets to fetch?", "skills": ["name"]}'
 
 # Read what the agent reported, then start a follow-up with another agent
 curl $WORKSHOP/api/tasks/7 -H "Authorization: Bearer $TOKEN"
@@ -115,8 +115,8 @@ Each `allowance` entry also has a `burndown`. With `burndown.enabled`, the weekl
 
 A task is a virtual ticket outside the label workflow: a repository, a title and a description, with agents you start on it by hand, one at a time. Nothing happens automatically on a task: no labels, comments, reviews or next stage, and a pull request only if you ask for one. It stays open until you close it.
 
-- `GET /api/tasks` lists the repositories (`repos`), the agents you can start on a task (`agents`: `task`, `design`, `design-review`, `implement`, `code-review`) and every task (`tasks`: open ones first, then the most recently changed), each with its run count and `latest` run.
-- `POST /api/tasks` with `{"repoId": 3, "body": "…", "title": "…", "agent": "task", "browser": false, "openPullRequest": false}` creates a task and starts its first agent, and answers 202 with the task. Only `repoId` and `body` are needed: `title` defaults to the description's first line and `agent` to `task`, a general agent. `browser: true` gives the agent the browser image (Playwright with Chromium). `openPullRequest: true` makes Workshop open a pull request for the task's branch (default `false`).
+- `GET /api/tasks` lists the repositories (`repos`), the agents you can start on a task (`agents`: `task`, `design`, `design-review`, `implement`, `code-review`) and every task (`tasks`: open ones first, then the most recently changed), each with its run count, its `skills` and its `latest` run. `skills` lists the skills Workshop ships (`name` and `description`), which a new task can load.
+- `POST /api/tasks` with `{"repoId": 3, "body": "…", "title": "…", "agent": "task", "browser": false, "openPullRequest": false, "skills": ["name"]}` creates a task and starts its first agent, and answers 202 with the task. Only `repoId` and `body` are needed: `title` defaults to the description's first line and `agent` to `task`, a general agent. `browser: true` gives the agent the browser image (Playwright with Chromium). `openPullRequest: true` makes Workshop open a pull request for the task's branch (default `false`). `skills` is an optional list of names from `GET /api/tasks`: every run on the task gets those skills under `.claude/skills/<name>/`, and the task shows them as `skills`. An unknown name is refused with 400, listing the available skills.
 - `GET /api/tasks/:id` returns the task with every run on it, oldest first.
 - `POST /api/tasks/:id/runs` with `{"agent": "implement", "prompt": "…", "browser": false}` starts another agent on the task and answers 202 with the run. `prompt` is optional: use it to answer the last agent's questions or say what to do next.
 - `PUT /api/tasks/:id/closed` with `{"closed": true}` closes the task, and `false` reopens it. A closed task can't start agents. Closing is refused with 409 while an agent is working on it.

@@ -16,6 +16,8 @@ export interface TaskRow {
   branch: string;
   /** A run pushed the branch with commits ahead of the base (0 or 1). */
   pushed: number;
+  /** JSON list of the names of the skills the task loads. */
+  skills: string;
   /** Open or update a pull request for the branch when a run pushes commits (0 or 1). */
   open_pr: number;
   pr_number: number | null;
@@ -24,6 +26,8 @@ export interface TaskRow {
   created_at: number;
   updated_at: number;
 }
+
+export const taskSkills = (t: Pick<TaskRow, 'skills'>): string[] => JSON.parse(t.skills);
 
 export const getTask = (id: number) => one<TaskRow>('SELECT * FROM tasks WHERE id = ?', id);
 
@@ -51,9 +55,9 @@ export function touchTask(id: number | null) {
   publish('tasks');
 }
 
-export function createTask(p: { repoId: number; title: string; body: string; openPr: boolean }): TaskRow {
+export function createTask(p: { repoId: number; title: string; body: string; openPr: boolean; skills: string[] }): TaskRow {
   const now = Date.now();
-  const { lastInsertRowid } = run('INSERT INTO tasks (repo_id, title, body, branch, open_pr, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', p.repoId, p.title, p.body, '', p.openPr ? 1 : 0, now, now);
+  const { lastInsertRowid } = run('INSERT INTO tasks (repo_id, title, body, branch, open_pr, skills, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', p.repoId, p.title, p.body, '', p.openPr ? 1 : 0, JSON.stringify(p.skills), now, now);
   const id = Number(lastInsertRowid);
   run('UPDATE tasks SET branch = ? WHERE id = ?', taskBranch(id, p.title), id);
   publish('tasks');
@@ -99,6 +103,7 @@ function summary(t: TaskListRow, latest: ViewRow | undefined): Omit<TaskSummary,
     title: t.title,
     closed: t.closed_at !== null,
     branch: t.branch,
+    skills: taskSkills(t),
     branchUrl: t.pushed ? `${t.repo_url}/tree/${t.branch}` : null,
     openPullRequest: Boolean(t.open_pr),
     pullRequestUrl: t.pr_url,

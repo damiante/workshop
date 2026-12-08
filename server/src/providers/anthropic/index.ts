@@ -94,6 +94,8 @@ function toWindow(w: { utilization?: number; resetsAt?: number } | undefined): U
 /** What Workshop learns from a Claude Code stream-json run. */
 export interface ClaudeRun {
   sessionId?: string;
+  /** The skills (or commands) Claude Code listed in its init message, if it listed any. */
+  skills?: string[];
   result?: {
     subtype: string;
     isError: boolean;
@@ -205,6 +207,9 @@ export function readClaudeLine(run: ClaudeRun, line: string): ClaudeRun {
     case 'system':
       if (event.subtype === 'init') {
         run.sessionId = event.session_id;
+        // Skills show up as `skills`, and as slash commands.
+        const listed = [event.skills, event.slash_commands].find((l) => Array.isArray(l) && l.every((s) => typeof s === 'string'));
+        if (listed) run.skills = listed;
         if (run.result) run.superseded = true;
       }
       if (event.subtype === 'api_retry') run.apiError = event.error;

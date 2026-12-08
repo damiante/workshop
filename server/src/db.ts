@@ -456,6 +456,9 @@ export const MIGRATIONS = [
   ALTER TABLE tickets ADD COLUMN reviewed_sha TEXT;          -- the commit your approval was for; approved_sha moves past it only by Workshop's own update
   ALTER TABLE tickets ADD COLUMN update_requested_sha TEXT;  -- approved_sha when Workshop asked the contributor to update their branch
   `,
+  `
+  ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'; -- JSON names of the shipped skills every run on the task loads
+  `,
 ];
 
 export let db: DatabaseSync;

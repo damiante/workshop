@@ -365,6 +365,8 @@ export interface TaskSummary {
   branch: string;
   /** Set once Workshop pushed the branch with commits on it. */
   branchUrl: string | null;
+  /** The names of the shipped skills every run on the task loads. */
+  skills: string[];
   /** Workshop opens or updates a pull request when a run pushes commits. */
   openPullRequest: boolean;
   /** The pull request Workshop opened for the branch, if any. */
@@ -391,6 +393,12 @@ export interface TaskRepo {
   fullName: string;
 }
 
+/** A skill Workshop ships, from its SKILL.md. */
+export interface SkillInfo {
+  name: string;
+  description: string;
+}
+
 export interface TasksView {
   /** Every repository Workshop can see, enabled ones first. */
   repos: TaskRepo[];
@@ -398,6 +406,8 @@ export interface TasksView {
   agents: AgentName[];
   /** Open tasks first, then by when they last changed, newest first. */
   tasks: TaskSummary[];
+  /** The skills Workshop ships, which a new task can load. */
+  skills: SkillInfo[];
 }
 
 export type PauseReason = 'limit' | 'threshold' | 'manual' | 'connection';
