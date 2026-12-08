@@ -446,6 +446,13 @@ export const MIGRATIONS = [
   UPDATE settings SET value = json_remove(value, '$.days', '$.start', '$.end') WHERE key = 'settings';
   `,
   `
+  -- A task run can wait ('queued') for a host slot or a limit that resets, and still counts as the task's active run.
+  ALTER TABLE runs ADD COLUMN queue_reason TEXT;
+  DROP INDEX runs_one_active_per_task;
+  CREATE UNIQUE INDEX runs_one_active_per_task ON runs(task_id)
+    WHERE status IN ('queued', 'starting', 'running', 'publishing', 'paused');
+  `,
+  `
   -- Tasks can open a pull request for their branch (#169).
   ALTER TABLE tasks ADD COLUMN open_pr INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE tasks ADD COLUMN pr_number INTEGER;

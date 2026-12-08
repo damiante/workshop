@@ -19,7 +19,7 @@ import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
 import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
-import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, resume, switchConnection } from './runner.ts';
+import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, queueRun, resume, startQueued, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
 
 const TICK_MS = 60_000;
@@ -196,8 +196,25 @@ async function refreshOnce() {
   }
 }
 
+/** Starts queued task runs, oldest first and ahead of tickets, and keeps the reason of those still waiting current. */
+function startQueuedRuns() {
+  for (const r of all<RunRow>("SELECT * FROM runs WHERE status = 'queued' ORDER BY started_at, rowid")) {
+    const gate = taskGate(r.agent, getRepo(r.repo_id)!, Boolean(r.browser));
+    if (!gate.blockedBy) {
+      startQueued(r.id, { environmentId: gate.hostId!, size: gate.size, slot: gate.slot!, modelConnectionId: gate.modelConnectionId!, model: gate.model!, billing: gate.billing });
+      continue;
+    }
+    if (gate.blockedBy === 'Checking allowance' && gate.modelConnectionId) void probeAllowance(gate.modelConnectionId).catch(() => {});
+    if (gate.blockedBy !== r.queue_reason) {
+      run('UPDATE runs SET queue_reason = ? WHERE id = ?', gate.blockedBy, r.id);
+      publish('runs');
+    }
+  }
+}
+
 /** Starts the best ready candidate again and again, until no ready one fits a free slot. Returns the last queue built. */
 export function allocate(s: Settings, now: number): Candidate[] {
+  startQueuedRuns();
   const tried = new Set<number>();
   for (;;) {
     // Rebuilt after every start: launch() records the run at once, so host loads count the slot just taken.
@@ -713,16 +730,19 @@ function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spe
  * slot placed the way Start now places a ticket. The operation mode and hours never hold a task run: you started it.
  * A ticket the scheduler would start meanwhile keep the larger slots they could use, as they do from each other.
  */
-function taskGate(agent: AgentName, repo: RepoRow, browser: boolean): Gate & { hostId: number | null; size: AgentSize; slot: AgentSize | null } {
+function taskGate(agent: AgentName, repo: RepoRow, browser: boolean): Gate & { hostId: number | null; size: AgentSize; slot: AgentSize | null; queueable: boolean } {
   const s = getSettings();
   const now = Date.now();
   // On a task the browser flag alone picks the browser image (and so a large slot), whatever the agent.
   const size = agentSize('task', parseLabels([]), browser);
   const gate = agentGate(agent, subscriptions(s, now), (id) => apiSpendSince(startOfDay(now, s.timezone), id));
   let { blockedBy } = gate;
+  // Reasons that clear by themselves: a connection's allowance or cap, GitHub's rate limit, a busy host.
+  let queueable = blockedBy !== null && gate.modelConnectionId !== null;
   if (!blockedBy) {
     const until = vcsConn(repo)?.rateLimitedUntil?.() ?? null;
     if (until) blockedBy = `GitHub's rate limit is used up until ${formatTime(until, s.timezone, now)}`;
+    queueable = blockedBy !== null;
   }
   let at: { hostId: number; slot: AgentSize } | null = null;
   if (!blockedBy) {
@@ -733,16 +753,17 @@ function taskGate(agent: AgentName, repo: RepoRow, browser: boolean): Gate & { h
       const ready = hosts.filter((h) => h.healthy && h.available);
       const outsideSchedule = ready.length > 0 && ready.every((h) => !h.inSchedule);
       blockedBy = hosts.length ? (outsideSchedule ? 'Every agent host is outside its schedule' : 'Every agent host is busy or offline') : 'No agent hosts connected';
+      queueable = hosts.length > 0;
     }
   }
-  return { ...gate, blockedBy, hostId: at?.hostId ?? null, size, slot: at?.slot ?? null };
+  return { ...gate, blockedBy, queueable, hostId: at?.hostId ?? null, size, slot: at?.slot ?? null };
 }
 
 /** The most characters a task's description, or a run's instructions, may have. */
 export const MAX_TASK_PROMPT = 20_000;
 
 /**
- * The gates for an agent on a task, now. There's no queue, so a closed gate refuses it (409). A stale allowance
+ * The gates for an agent on a task, now. A closed gate refuses it (409) unless it only waits for a slot or a limit to reset; then the run is queued. A stale allowance
  * reading is read again first, so an idle instance doesn't refuse with "Checking allowance".
  */
 async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean) {
@@ -756,13 +777,14 @@ async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean) {
     }
     gate = taskGate(agent, repo, browser);
   }
-  check(!gate.blockedBy, `Can't start the agent yet: ${gate.blockedBy}.`, 409);
+  check(!gate.blockedBy || gate.queueable, `Can't start the agent yet: ${gate.blockedBy}.`, 409);
   return gate;
 }
 
 /**
  * Starts an agent on a task now, with your instructions: the same gates as Start now on a ticket, and one agent
- * at a time per task. Returns the run id.
+ * at a time per task. When it only waits for a host slot or a limit to reset, the run is queued instead and the
+ * allocation pass starts it. Returns the run id.
  */
 export async function startTaskRun(p: { task: TaskRow; agent: AgentName; prompt: string | null; browser: boolean }): Promise<string> {
   check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
@@ -774,7 +796,9 @@ export async function startTaskRun(p: { task: TaskRow; agent: AgentName; prompt:
   // so closing the task can't miss the new run.
   const task = getTask(p.task.id);
   check(task && !task.closed_at, 'Reopen this task to start another agent.', 409);
-  const id = launch({
+  const id = gate.blockedBy
+    ? queueRun({ taskId: task.id, repoId: task.repo_id, prompt: p.prompt, browser: p.browser, agent: p.agent, size: gate.size, model: gate.model!, billing: gate.billing, reason: gate.blockedBy })
+    : launch({
     ticketId: null,
     taskId: task.id,
     repoId: task.repo_id,
@@ -798,7 +822,7 @@ export const TASK_AGENT_ERROR = `Choose one of these agents: ${TASK_AGENTS.map((
 
 /**
  * Creates a task on a repository and starts its first agent. The gate is checked before anything is stored,
- * so a refusal leaves no task behind. Returns the task id.
+ * so a refusal leaves no task behind. The first run may come back queued. Returns the task id.
  */
 export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean; openPullRequest: boolean; skills: string[] }): Promise<number> {
   const repo = getRepo(p.repoId);
