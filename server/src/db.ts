@@ -459,6 +459,16 @@ export const MIGRATIONS = [
   `
   ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'; -- JSON names of the shipped skills every run on the task loads
   `,
+  `
+  -- A task run's ticket batch (#204): what the agent left in .workshop-tickets/, validated.
+  CREATE TABLE run_batches (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    tickets TEXT NOT NULL,     -- JSON BatchTicket[]: load order when valid, file order otherwise
+    errors TEXT,               -- JSON string[]; null when the batch is valid
+    load TEXT NOT NULL DEFAULT '{}', -- JSON { [ticket id]: BatchTicketLoad }, filled when it's loaded (#168 part 3)
+    created_at INTEGER NOT NULL
+  );
+  `,
 ];
 
 export let db: DatabaseSync;

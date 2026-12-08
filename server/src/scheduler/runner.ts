@@ -13,7 +13,7 @@ import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
 import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
 import { collectAgentMedia, deleteMedia, fetchTicketImages, listMedia, mediaFiles, warn, type IssueImage } from '../media.ts';
-import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, taskResultOf, type RunRow } from '../runs.ts';
+import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, saveBatch, taskResultOf, type RunRow } from '../runs.ts';
 import { getSettings } from '../settings.ts';
 import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
@@ -50,6 +50,7 @@ import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } fr
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
 import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
 import { BLOCKING_AGENTS, isLarge, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
+import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
 import { check } from '../http/util.ts';
@@ -428,6 +429,20 @@ async function copyBackMedia(ctx: Ctx, parsed: AgentResult) {
   }
 }
 
+/** Reads a task run's ticket batch (/work/repo/.workshop-tickets) and stores it with its errors. Read problems are run warnings. */
+async function copyBackBatch(ctx: Ctx) {
+  const r = ctx.run;
+  if (!r.volume || r.task_id === null) return;
+  try {
+    const archive = await ctx.env.readArchive({ image: ctx.image, volume: r.volume, path: `/work/repo/${BATCH_DIR}`, labels: ctx.labels, maxBytes: MAX_BATCH_BYTES });
+    const batch = archive && readBatch(untar(archive));
+    if (batch) saveBatch(r.id, batch);
+  } catch (err) {
+    if (/larger than/.test((err as Error).message)) saveBatch(r.id, { tickets: [], errors: [`The batch folder is larger than ${MAX_BATCH_BYTES / 1048576} MB`] });
+    else warn(r.id, `Workshop couldn't read ${BATCH_DIR}: ${(err as Error).message}`);
+  }
+}
+
 /** The claude step. Returns true when the run should go on to publishing. */
 async function runAgent(ctx: Ctx): Promise<boolean> {
   const r = ctx.run;
@@ -634,6 +649,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   const parsed = parseResult(r.agent, res.structured, r.agent === 'classifier' ? splitRule(ctx.ticket!, r.mode) : undefined);
   if (typeof parsed === 'string') throw new Error(`The agent's result was invalid: ${parsed}`);
   await copyBackMedia(ctx, parsed);
+  await copyBackBatch(ctx);
   setRun(r.id, { status: 'publishing', step: null, container_id: null, result: JSON.stringify(parsed), summary: summarize(parsed), pause_requested_at: null });
   return true;
 }

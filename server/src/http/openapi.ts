@@ -194,6 +194,7 @@ const schemas: Record<string, Schema> = {
     pauseReason: nullable(enumOf('limit', 'threshold', 'manual', 'connection')),
     pauseRequested: bool,
     mediaCount: int,
+    batch: { ...nullable(ref('RunBatch')), description: 'The ticket batch a task run left in .workshop-tickets/; null for ticket runs and runs without one.' },
     maxTurns: nullable(int),
     timeoutMin: nullable(int),
     stepStartedAt: nullable(int),
@@ -202,6 +203,12 @@ const schemas: Record<string, Schema> = {
     diff: nullable(ref('DiffStats')),
   }),
   TaskRef: object({ id: int, title: str }),
+  BatchTicket: object({ id: str, title: str, body: str, deps: array(str), labels: array(str) }, ['id', 'title', 'body', 'deps']),
+  RunBatch: object({
+    tickets: { ...array(ref('BatchTicket')), description: 'In load order when the batch is valid, otherwise in file-name order.' },
+    errors: { ...array(str), description: "Why the batch can't be loaded; empty when it's valid." },
+    load: { type: 'object', additionalProperties: object({ number: int }, []), description: 'Load state by ticket id. Empty until loading exists.' },
+  }),
   Finding: object(
     {
       severity: enumOf('severe', 'moderate', 'minor'),

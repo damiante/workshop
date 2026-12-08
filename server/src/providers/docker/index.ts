@@ -251,7 +251,7 @@ export class DockerEnvironment implements Environment {
         total += (chunk as Buffer).length;
         if (total > p.maxBytes) {
           (stream as unknown as { destroy?: () => void }).destroy?.();
-          throw new Error(`Media folder is larger than ${Math.round(p.maxBytes / 1048576)} MB`);
+          throw new Error(`${p.path} is larger than ${Math.round(p.maxBytes / 1048576)} MB`);
         }
         chunks.push(chunk as Buffer);
       }
