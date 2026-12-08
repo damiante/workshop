@@ -103,7 +103,7 @@ export function Dashboard() {
   if (!data) return <ErrorNote error={error} />;
 
   const steps = setupSteps(connections ?? [], repos ?? [], settings, data);
-  const waiting = data.queue.find((q) => q.blockedBy);
+  const waitingReason = data.queuedRuns[0]?.queueReason ?? data.queue.find((q) => q.blockedBy)?.blockedBy;
   return (
     <div className="stack">
       <div className="spread">
@@ -132,7 +132,7 @@ export function Dashboard() {
               ))}
             </ul>
           ) : (
-            <p className="empty">{waiting ? `Nothing running. Next up is waiting: ${waiting.blockedBy}.` : 'Nothing running, and nothing waiting.'}</p>
+            <p className="empty">{waitingReason ? `Nothing running. Next up is waiting: ${waitingReason}.` : 'Nothing running, and nothing waiting.'}</p>
           )}
         </Panel>
         <Panel title="Needs you">
@@ -165,9 +165,23 @@ export function Dashboard() {
           )}
         </Panel>
         <Panel title="Up next" action={<Link to="/tickets">All tickets</Link>}>
-          {data.queue.length ? (
+          {data.queue.length || data.queuedRuns.length ? (
             <>
               <ul className="list">
+                {data.queuedRuns.map((r) => (
+                  <li key={r.id} className="stack" style={{ gap: 4 }}>
+                    <div className="spread">
+                      <span>
+                        <Link to={`/runs/${r.id}`}>
+                          {AGENT_LABEL[r.agent]} on Task {r.task?.id}
+                        </Link>
+                        : {r.task?.title}
+                      </span>
+                      <span className="tag">Task</span>
+                    </div>
+                    {r.queueReason && <span className="small muted">Waiting: {r.queueReason}</span>}
+                  </li>
+                ))}
                 {data.queue.map((q) => (
                   <li key={q.ticketId} className="stack" style={{ gap: 4 }}>
                     <div className="spread">
