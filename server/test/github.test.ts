@@ -236,6 +236,34 @@ describe('GitHub with a personal access token', () => {
     });
   });
 
+  it("pushes to a pull request's fork with a classic token, to the fork's own URL", async () => {
+    const { app } = gh({ 'GET /user': { login: 'me', id: 42 } });
+    const fork = { headRepo: 'friend/app', maintainerCanModify: true };
+    expect(app.pullRequestPushBlock(fork)).toBeNull();
+    await expect(app.gitAccessForPullRequest(repo, fork)).resolves.toEqual({
+      url: 'https://x-access-token:ghp_secret@github.com/friend/app.git',
+      cleanUrl: 'https://github.com/friend/app.git',
+      name: 'me',
+      email: '42+me@users.noreply.github.com',
+    });
+    await expect(app.gitAccessForPullRequest(repo, { headRepo: null, maintainerCanModify: false })).resolves.toMatchObject({ url: 'https://x-access-token:ghp_secret@github.com/me/app.git' });
+  });
+
+  it('reports why it cannot push to a fork', async () => {
+    const { app } = gh({});
+    expect(app.pullRequestPushBlock({ headRepo: null, maintainerCanModify: false })).toBeNull();
+    expect(app.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: false })).toMatch(/doesn't allow edits/);
+    const fine = new GitHubApp({ auth: 'token', appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] }, { token: 'github_pat_x' });
+    expect(fine.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: true })).toMatch(/fine-grained/);
+    await expect(fine.gitAccessForPullRequest(repo, { headRepo: 'friend/app', maintainerCanModify: true })).rejects.toThrow(/can't push/);
+  });
+
+  it('cannot push to a fork as an App', () => {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    expect(app.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: true })).toMatch(/GitHub App can't push to forks/);
+    expect(app.pullRequestPushBlock({ headRepo: null, maintainerCanModify: false })).toBeNull();
+  });
+
   it('takes your comment review on the latest commit as requesting changes', async () => {
     expect(await decision([review('COMMENTED')])).toBe('changes_requested');
     expect(await decision([review('COMMENTED', 'me', 'older')])).toBeNull();

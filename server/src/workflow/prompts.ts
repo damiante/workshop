@@ -170,6 +170,8 @@ export interface TaskContext {
   ui: boolean;
   /** What's in the ticket's media store, at /work/media/<name>. */
   media: { name: string; source: string; runId: string | null; caption: string | null }[];
+  /** Merge agent only: the ticket is a pull request someone else opened, checked out at the commit the owner approved. */
+  outside?: boolean;
   /** Merge agent only: work Workshop saved on another branch because a push conflicted. */
   rescue?: { branch: string; agent: AgentName; summary: string };
   /** The code review sent the ticket back: the findings being fixed. */
@@ -258,6 +260,9 @@ function taskLine(c: TaskContext): string {
     case 'merge':
       if (c.rescue) {
         return `Workshop couldn't push the ${AGENT_INFO[c.rescue.agent].label} agent's work because \`${c.branch}\` changed on GitHub meanwhile. That work is saved on \`origin/${c.rescue.branch}\`; its summary: "${c.rescue.summary}". Run \`git merge origin/${c.rescue.branch}\`, resolve the conflicts keeping both sides' intent, run the tests and commit the merge.`;
+      }
+      if (c.outside) {
+        return `This is a pull request someone else opened, checked out at the commit the owner approved. Run \`git merge origin/${c.base}\`, resolve the conflicts and run the tests. Put every fix in the merge commit itself (amend it); make no other commits and don't rebase. Workshop pushes only a single merge commit on top of the approved commit.`;
       }
       return `Run \`git merge origin/${c.base}\`, resolve the conflicts, run the tests and commit the merge.`;
     case 'task':
