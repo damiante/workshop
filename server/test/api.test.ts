@@ -1021,6 +1021,20 @@ describe('tasks', () => {
     expect(Object.keys(res.body.tasks[0]).sort()).toEqual(Object.keys((OPENAPI.components.schemas.TaskSummary as { properties: object }).properties).sort());
   });
 
+  it('lists the skills Workshop ships, and lets a task choose them', async () => {
+    const list = await request(app).get('/api/tasks').set('cookie', cookie);
+    expect(list.body.skills).toEqual([{ name: 'example', description: 'An example skill for tests.' }]);
+    expect(list.body.tasks[0].skills).toEqual([]);
+    const before = Number(one<{ n: number }>('SELECT COUNT(*) AS n FROM tasks')!.n);
+    const nope = await post({ repoId: repo, body: 'Do it', skills: ['example', 'nope'] });
+    expect([nope.status, nope.body.error]).toEqual([400, 'Workshop has no skill called "nope". Available skills: example.']);
+    for (const skills of ['example', [1], Array(21).fill('example')]) {
+      const bad = await post({ repoId: repo, body: 'Do it', skills });
+      expect([bad.status, bad.body.error]).toEqual([400, 'skills must be a list of skill names.']);
+    }
+    expect(Number(one<{ n: number }>('SELECT COUNT(*) AS n FROM tasks')!.n)).toBe(before);
+  });
+
   it('shows one task with its runs oldest first, each with its outcome and no ticket fields', async () => {
     const res = await request(app).get(`/api/tasks/${task}`).set('cookie', cookie);
     expect(res.status).toBe(200);

@@ -27,6 +27,12 @@ const SUCCESS = {
 const read = (...events: unknown[]) => events.reduce<ClaudeRun>((run, e) => readClaudeLine(run, typeof e === 'string' ? e : JSON.stringify(e)), {});
 
 describe('readClaudeLine', () => {
+  it('reads the skills from the init message, or its slash commands', () => {
+    expect(read({ type: 'system', subtype: 'init', session_id: 's', skills: ['example'], slash_commands: ['compact'] }).skills).toEqual(['example']);
+    expect(read({ type: 'system', subtype: 'init', session_id: 's', slash_commands: ['compact', 'example'] }).skills).toEqual(['compact', 'example']);
+    expect(read({ type: 'system', subtype: 'init', session_id: 's' }).skills).toBeUndefined();
+  });
+
   it('collects session, usage windows, activity and the result', () => {
     const run = read(
       { type: 'system', subtype: 'init', session_id: 's1', model: 'claude-haiku-5-5' },

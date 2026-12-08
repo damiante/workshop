@@ -15,6 +15,7 @@ import { hostViews, kick, launchNow, MAX_TASK_PROMPT, newTask, queueView, refres
 import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
 import { lifetimeSpend, USAGE_RANGES, usageHistory } from '../spend.ts';
+import { listSkills } from '../skills.ts';
 import { getTask, setTaskClosed, setTaskOpenPr, taskTitle, taskView, taskViews } from '../tasks.ts';
 import { activeRunId, dependencyGraphs, editLabels, getRepo, getTicket, isAllowedTicket, labelsOf, listTicketViews, needsYouViews, setBypassLimits, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
@@ -316,7 +317,7 @@ apiRouter.post('/tickets/:id/launch', (req, res) => {
 
 apiRouter.get('/tasks', (_req, res) => {
   const repos = all<{ id: number; full_name: string }>('SELECT id, full_name FROM repos ORDER BY enabled DESC, full_name').map((r): TaskRepo => ({ id: r.id, fullName: r.full_name }));
-  const body: TasksView = { repos, agents: TASK_AGENTS, tasks: taskViews() };
+  const body: TasksView = { repos, agents: TASK_AGENTS, tasks: taskViews(), skills: listSkills() };
   res.json(body);
 });
 
@@ -333,6 +334,19 @@ const browserFlag = (value: unknown) => {
   return value === true;
 };
 
+const MAX_TASK_SKILLS = 20;
+
+/** The skill names a new task asks for: a list of shipped skills, without repeats. */
+function skillList(value: unknown): string[] {
+  if (value === undefined) return [];
+  check(Array.isArray(value) && value.length <= MAX_TASK_SKILLS && value.every((s) => typeof s === 'string'), 'skills must be a list of skill names.');
+  const names = [...new Set(value as string[])];
+  const available = listSkills().map((s) => s.name);
+  for (const name of names) {
+    check(available.includes(name), `Workshop has no skill called "${name}". ${available.length ? `Available skills: ${available.join(', ')}.` : 'Workshop has no skills to offer.'}`);
+  }
+  return names;
+}
 const pullRequestFlag = (value: unknown) => {
   check(value === undefined || typeof value === 'boolean', 'Say whether to open a pull request: openPullRequest must be true or false.');
   return value === true;
@@ -348,7 +362,8 @@ apiRouter.post('/tasks', async (req, res) => {
   check(b.title === undefined || b.title === null || typeof b.title === 'string', 'title must be text.');
   const given = typeof b.title === 'string' ? b.title.trim() : '';
   check(given.length <= MAX_TASK_TITLE, `Keep the title under ${MAX_TASK_TITLE} characters.`);
-  const id = await newTask({ repoId, title: given || taskTitle(body), body, agent: taskAgent(b.agent, 'task'), browser: browserFlag(b.browser), openPullRequest: pullRequestFlag(b.openPullRequest) });
+  const skills = skillList(b.skills);
+  const id = await newTask({ repoId, title: given || taskTitle(body), body, agent: taskAgent(b.agent, 'task'), browser: browserFlag(b.browser), openPullRequest: pullRequestFlag(b.openPullRequest), skills });
   kick();
   res.status(202).json(taskView(id));
 });

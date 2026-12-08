@@ -231,6 +231,7 @@ const schemas: Record<string, Schema> = {
     closed: bool,
     branch: { ...str, description: 'The branch every agent on the task shares, workshop/task-<id>-<title>.' },
     branchUrl: { ...nullable(str), description: 'Set once Workshop pushed the branch with commits on it.' },
+    skills: { ...array(str), description: 'The names of the shipped skills every run on the task loads.' },
     openPullRequest: { ...bool, description: 'Workshop opens or updates a pull request when a run pushes commits.' },
     pullRequestUrl: { ...nullable(str), description: 'The pull request Workshop opened for the branch, if any.' },
     createdAt: int,
@@ -245,6 +246,7 @@ const schemas: Record<string, Schema> = {
     closed: bool,
     branch: str,
     branchUrl: nullable(str),
+    skills: array(str),
     openPullRequest: bool,
     pullRequestUrl: nullable(str),
     createdAt: int,
@@ -256,7 +258,8 @@ const schemas: Record<string, Schema> = {
   }),
   TaskAgent: enumOf('task', 'design', 'design-review', 'implement', 'code-review'),
   TaskRepo: object({ id: int, fullName: str }),
-  TasksView: object({ repos: array(ref('TaskRepo')), agents: array(ref('TaskAgent')), tasks: array(ref('TaskSummary')) }),
+  SkillInfo: object({ name: str, description: str }),
+  TasksView: object({ repos: array(ref('TaskRepo')), agents: array(ref('TaskAgent')), tasks: array(ref('TaskSummary')), skills: { ...array(ref('SkillInfo')), description: 'The skills Workshop ships, which a new task can load.' } }),
   TicketRef: object({ ref: str, ticketId: nullable(int) }),
   TicketView: object({
     id: int,
@@ -585,8 +588,8 @@ const paths: Record<string, Record<string, Op>> = {
     get: { summary: 'Every repository a task can use, the agents you can start on one, and every task: open ones first, then the most recently changed.', ok: ref('TasksView') },
     post: {
       summary:
-        "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; it opens a pull request only when openPullRequest is set. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) rather than queuing it, with nothing stored. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
-      body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool, openPullRequest: bool }, ['repoId', 'body']),
+        "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; it opens a pull request only when openPullRequest is set. Takes optional skills, which every run on the task loads; an unknown skill name is refused (400) with the available names. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) rather than queuing it, with nothing stored. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
+      body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool, openPullRequest: bool, skills: { ...array(str), description: 'Names of shipped skills (see GET /tasks) that every run on the task loads. An unknown name is refused (400).' } }, ['repoId', 'body']),
       status: '202',
       ok: ref('TaskView'),
       errors: [400, 403, 404, 409],
