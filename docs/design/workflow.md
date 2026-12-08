@@ -132,7 +132,17 @@ For a pull request someone else opened (`kind = 'pr'`), the same table applies w
 - **Pinned commit:** Workshop merges, and updates the branch, only against the commit you approved (`approved_sha`), so a push between the check and the merge is refused by GitHub. Right before merging it checks your approval again, so requested changes drop the row in every repository. When Workshop updates the branch itself, GitHub's merge commit (a merge with the approved commit as first parent, signed by GitHub, authored by Workshop's account) is trusted and becomes the commit Workshop may merge. `reviewed_sha` keeps the commit you reviewed, so your review still counts. Any other new head drops the approval.
 - **Behind:** Workshop updates the branch when it's in the same repository or the fork allows edits from maintainers. Otherwise, or if GitHub refuses, it comments once asking the contributor to update, and waits. The contributor's push drops the approval, so you approve again.
 - **Blocked:** Workshop waits. It doesn't request a review from the contributor or move the pull request back.
-- **Conflict:** Workshop waits ("Workshop's Merge agent doesn't resolve conflicts on pull requests from other people yet"). No agent starts, but the pull request still takes its turn in the repository's merge lane.
+- **Conflict:** the Merge agent resolves it where Workshop can push to the pull request's head, and otherwise Workshop doesn't start an agent. This is decided before any run (`VcsHost.pullRequestPushBlock`), so no run is spent on a push that can't happen:
+
+  | Head lives in | GitHub App | Personal access token |
+  |---|---|---|
+  | Same repository | Merge agent, pushes to the head branch with the installation's write access | Merge agent, same |
+  | Fork, maintainer edits allowed | Can't push: the installation covers only the base repository, and a fork is almost never in it. Not tested against GitHub; `pullRequestPushBlock` is the one place to relax if it works. | Merge agent pushes to the fork's URL with a classic token. A fine-grained token (`github_pat_…`) can't write to other people's repositories. |
+  | Fork, no maintainer edits | Can't push | Can't push |
+
+  Where Workshop can't push, the row stays in conflict, the queue says why, one `merge-conflict-outside` alert is raised and no agent runs. It stays until the contributor pushes (which drops the approval) or the pull request is closed. The conflicting pull request still takes its turn in the merge lane only when an agent can run on it.
+
+  When the agent runs, `prepare` fetches `refs/pull/<n>/head` from the base repository (that works for forks under both auth paths) and refuses unless it is `approved_sha`, then merges the base in. The agent gets the pull request's title and body as its ticket text, and the rescue/reconcile flow doesn't apply. `publish` pushes one merge commit only: its first parent is the approved commit and its other parent is already on the base branch (leftover changes are folded into it). The push is leased against the approved commit, with no retry loop. If the contributor pushed meanwhile, or the work isn't a single merge commit, the run fails and nothing is pushed; their new commits aren't approved and are never merged in. After a push, `approved_sha` moves to Workshop's merge commit, which is trusted, and the merge goes through the API as above. Between the push landing and Workshop recording the new commit, a sync could drop the row; the owner then approves again.
 - **Merged:** Workshop clears its labels and keeps the ticket as closed. It closes no issue and never deletes the contributor's branch or fork.
 - **Closed:** Workshop clears its labels and drops the ticket. It closes no issue and posts no comment.
 

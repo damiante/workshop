@@ -32,7 +32,7 @@ Every few minutes Workshop reads open issues opened by you (or anyone else you l
    - Everything else goes into the pull request for you to decide on. Workshop then opens the pull request and asks for your review.
 6. **Your review.**
    - Approve, and Workshop merges the pull request (through GitHub, no tokens needed), closes the issue and deletes the branch. Only real merge conflicts need the Merge agent.
-   - Approve a pull request someone else opened (from a branch or a fork) and Workshop tracks it at the merge step. Workshop merges it through the API like its own pull requests. Conflicts wait for now. A new push, requested changes or closing drops the approval.
+   - Approve a pull request someone else opened (from a branch or a fork) and Workshop tracks it at the merge step. Workshop merges it through the API like its own pull requests. When it conflicts, the Merge agent resolves it and pushes the merge commit to the pull request's own branch where Workshop can: a branch in the same repository, or a fork that allows maintainer edits with a classic personal access token. Otherwise Workshop raises an alert and leaves the conflict to the contributor. A new push, requested changes or closing drops the approval.
    - Request changes, and the Classifier sizes just those changes and the pipeline runs again on the same branch.
 
 Any agent can stop and ask you a question as a comment on the issue. You answer, remove the `workshop/needs-info` label, and the same stage picks up where it left off.

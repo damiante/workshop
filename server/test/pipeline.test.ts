@@ -30,6 +30,7 @@ const { activity, appendLog, getRun, readLog, runView } = await import('../src/r
 const { createTask, getTask, setTaskClosed, taskPrBody, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
+const { advanceMerge } = await import('../src/scheduler/merge.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
 const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
@@ -135,6 +136,13 @@ beforeEach(() => {
     gitAccess: async (repo: { fullName: string }, write: boolean) => ({
       url: `https://x-access-token:${write ? 'WRITE' : 'READ'}@github.com/${repo.fullName}.git`,
       cleanUrl: `https://github.com/${repo.fullName}.git`,
+      name: 'bot[bot]',
+      email: '1+bot[bot]@users.noreply.github.com',
+    }),
+    pullRequestPushBlock: () => null,
+    gitAccessForPullRequest: async (repo: { fullName: string }, pr: { headRepo: string | null }) => ({
+      url: `https://x-access-token:WRITE@github.com/${pr.headRepo ?? repo.fullName}.git`,
+      cleanUrl: `https://github.com/${pr.headRepo ?? repo.fullName}.git`,
       name: 'bot[bot]',
       email: '1+bot[bot]@users.noreply.github.com',
     }),
@@ -6433,7 +6441,13 @@ describe('outside pull requests', () => {
       fake.vcs.pullRequestState = vi.fn(async () => ({ number: 40, url: 'u', state: 'open', headSha: 'aaa', mergeable: 'clean', decision: null, ...over }));
     };
     const id = () => one<any>('SELECT id FROM tickets WHERE number = 40')?.id;
-    const blocked = "Workshop's Merge agent doesn't resolve conflicts on pull requests from other people yet";
+    const blocked = "Workshop can't resolve this conflict: the fork doesn't allow edits from maintainers. Ask the contributor to merge `main` into their branch";
+    const launchOutside = () => launch({ ticketId: id(), repoId: 1, agent: 'merge', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'subscription' })!;
+    const merging = (publish: string[], exit?: number) => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Resolved.' })], publish });
+      if (exit) fake.env.exitCodes.publish = exit;
+      return fake.env;
+    };
     beforeEach(() => {
       saveSettings({ mode: 'always' });
       state();
@@ -6546,16 +6560,87 @@ describe('outside pull requests', () => {
       expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
     });
 
-    it('waits on a conflict and starts no agent', async () => {
-      insert();
+    it.each([
+      ['a fork without maintainer edits', { head_repo: 'friend/app', maintainer_can_modify: 0 }, null],
+      ['a fork the provider can\'t push to (an App connection)', { head_repo: 'friend/app', maintainer_can_modify: 1 }, "the Workshop GitHub App can't push to forks outside its installation"],
+    ])('waits on a conflict and starts no agent: %s', async (_name, over, why) => {
+      const block = why ?? "the fork doesn't allow edits from maintainers";
+      fake.vcs.pullRequestPushBlock = () => block;
+      insert(null, over);
       state({ mergeable: 'conflict' });
+      await mergeApproved(false);
       await mergeApproved(false);
       expect(row()).toMatchObject({ pr_status: 'conflict' });
       expect(fake.vcs.merge).not.toHaveBeenCalled();
-      expect(buildQueue().find((c) => c.ticket.id === id())).toMatchObject({ blockedBy: blocked });
-      expect(() => launchNow(id())).toThrow(`Can't start an agent yet: ${blocked}.`);
+      const reason = `Workshop can't resolve this conflict: ${block}. Ask the contributor to merge \`main\` into their branch`;
+      expect(buildQueue().find((c) => c.ticket.id === id())).toMatchObject({ blockedBy: reason });
+      expect(() => launchNow(id())).toThrow(`Can't start an agent yet: ${reason}.`);
       allocate(getSettings(), Date.now());
       expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
+      expect(all("SELECT * FROM alerts WHERE kind = 'merge-conflict-outside'")).toHaveLength(1);
+      run("DELETE FROM alerts WHERE kind = 'merge-conflict-outside'");
+    });
+
+    it.each([
+      ['a branch in the same repository', null, 'me/app'],
+      ['a fork the provider can push to', 'friend/app', 'friend/app'],
+    ])('resolves a conflict on %s: pushes where the head lives, then merges the pushed commit', async (_name, head_repo, pushTo) => {
+      insert('conflict', { head_repo, maintainer_can_modify: 1 });
+      state({ mergeable: 'conflict' });
+      expect(await advanceMerge(getTicket(id())!)).toBe('agent');
+      expect(buildQueue().find((c) => c.ticket.id === id())!.blockedBy).not.toMatch(/resolve this conflict/); // only the test's missing model holds it
+      const env = merging([line({ before: 'aaa', after: 'mmm', ahead: 1 })]);
+      state({ headSha: 'mmm', mergeable: 'conflict' }); // the pushed head, still conflicting for this test
+      const r = await settle(launchOutside());
+      expect(r).toMatchObject({ status: 'succeeded', error: null });
+      expect(env.spec('prepare')!.env).toMatchObject({ HEAD_REF: 'refs/pull/40/head', APPROVED_SHA: 'aaa', BRANCH: 'fix-typo' });
+      expect(env.spec('publish')!.env).toMatchObject({ PUSH_URL: `https://x-access-token:WRITE@github.com/${pushTo}.git`, APPROVED_SHA: 'aaa', BRANCH: 'fix-typo' });
+      expect(env.spec('run')!.files['.workshop/prompt.md'].toString()).toContain('Fix a typo');
+      expect(env.spec('run')!.files['.workshop/prompt.md'].toString()).toContain('someone else opened');
+      expect(row()).toMatchObject({ approved_sha: 'mmm', reviewed_sha: 'aaa' });
+    });
+
+    it('merges the pushed commit once GitHub reports the pull request clean', async () => {
+      insert('conflict', { head_repo: null });
+      state({ mergeable: 'conflict' });
+      merging([line({ before: 'aaa', after: 'mmm', ahead: 1 })]);
+      state({ headSha: 'mmm', mergeable: 'clean' });
+      const r = await settle(launchOutside());
+      expect(r.status).toBe('succeeded');
+      expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 40, 'mmm');
+      expect(fake.vcs.deleteBranch).not.toHaveBeenCalled();
+      expect(row()).toMatchObject({ state: 'closed', pr_status: 'merged' });
+    });
+
+    it("fails the run when the contributor pushed meanwhile, and doesn't merge or approve their commits", async () => {
+      insert('conflict', { head_repo: null });
+      state({ mergeable: 'conflict' });
+      merging([line({ refused: 'moved' })], 4);
+      const r = await settle(launchOutside());
+      expect(r).toMatchObject({ status: 'failed', error: expect.stringContaining("changed on GitHub while the Merge agent was working. Workshop didn't push") });
+      expect(row()).toMatchObject({ approved_sha: 'aaa' });
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      state({ headSha: 'xxx', mergeable: 'clean' });
+      listing(pull({ headSha: 'xxx', labels: [MERGE], headRepo: null }));
+      await syncRepo(repo());
+      expect(row()).toBeUndefined();
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+    });
+
+    it("doesn't move the approval when publish refuses the shape of the work, or on a retried publish", async () => {
+      insert('conflict', { head_repo: null });
+      state({ mergeable: 'conflict' });
+      merging([line({ refused: 'shape' })], 4);
+      const r = await settle(launchOutside());
+      expect(r).toMatchObject({ status: 'failed', error: expect.stringContaining('single merge commit') });
+      expect(row()).toMatchObject({ approved_sha: 'aaa' });
+      // The update only follows a push from the approved commit.
+      run("UPDATE tickets SET approved_sha = 'mmm' WHERE id = ?", id());
+      run("UPDATE runs SET status = 'publishing', error = NULL, publish_state = ? WHERE id = ?", JSON.stringify({ pushed: { before: 'aaa', after: 'mmm', ahead: 1 }, done: [] }), r.id);
+      state({ headSha: 'mmm', mergeable: 'conflict' });
+      fake.env = new FakeEnv({ publish: [] });
+      await drive(r.id);
+      expect(row()).toMatchObject({ approved_sha: 'mmm' });
     });
 
     it('drops the row without touching issues when the pull request was closed', async () => {
@@ -6598,9 +6683,8 @@ describe('outside pull requests', () => {
         allocate(getSettings(), Date.now());
         expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
         run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = 'lane'", Date.now() - 31 * 60_000);
-        expect(queued().blockedBy).toBe(blocked);
-        allocate(getSettings(), Date.now());
-        expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
+        // Once the lane is free it queues like any Merge agent run (here only the missing model holds it).
+        expect(queued().blockedBy).not.toMatch(/Waits for/);
       } finally {
         run("DELETE FROM runs WHERE id = 'lane'");
         run('DELETE FROM tickets WHERE number = 41');
