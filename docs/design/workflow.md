@@ -112,7 +112,7 @@ You can also approve a pull request someone else opened on a tracked repository,
 - **Approved:** the latest approving or changes-requested review **of the current head commit** by one of your authors is an approval. Workshop adds a ticket (`kind = 'pr'`, with the head branch, the fork's name and the approved commit) and puts `workshop/stage:merge` on the pull request. The allowlist is checked against the approver, not the pull request's author, and in a repository that only works on nominated tickets the approval counts as nominating it. Only `Approve` and `Request changes` count: a plain comment review never does, under either sign-in.
 - **The approval is lost** when the head moves to another commit, when a newer review requests changes, or when the pull request is closed or merged by someone else. Workshop then removes its `workshop/*` labels from the pull request and drops the ticket. To withdraw an approval, request changes: taking the merge label off by hand only has it added again while the approval holds.
 - **A merge label added by hand** with no approval behind it is removed.
-- **Not merged yet:** these tickets show in the queue as waiting ("Workshop doesn't merge pull requests from other people yet"). No agent runs on them and nothing merges them until "Merge outside pull requests through the API" is done.
+- **Merged through the API:** see [Merging](#merging). These tickets take the same queue position and the same merge lane as Workshop's own.
 
 ## Merging
 
@@ -126,6 +126,15 @@ For a ticket in `stage:merge`, Workshop reads the pull request's mergeability:
 | blocked, still approved | Wait (required checks or reviews pending) |
 | blocked, approval dismissed (setting off) | Back to `stage:pr-review` and request your review |
 | blocked, merge without review on | Wait (required checks pending) |
+
+For a pull request someone else opened (`kind = 'pr'`), the same table applies with these differences:
+
+- **Pinned commit:** Workshop merges, and updates the branch, only against the commit you approved (`approved_sha`), so a push between the check and the merge is refused by GitHub. Right before merging it checks your approval again, so requested changes drop the row in every repository. When Workshop updates the branch itself, GitHub's merge commit (a merge with the approved commit as first parent, signed by GitHub, authored by Workshop's account) is trusted and becomes the commit Workshop may merge. `reviewed_sha` keeps the commit you reviewed, so your review still counts. Any other new head drops the approval.
+- **Behind:** Workshop updates the branch when it's in the same repository or the fork allows edits from maintainers. Otherwise, or if GitHub refuses, it comments once asking the contributor to update, and waits. The contributor's push drops the approval, so you approve again.
+- **Blocked:** Workshop waits. It doesn't request a review from the contributor or move the pull request back.
+- **Conflict:** Workshop waits ("Workshop's Merge agent doesn't resolve conflicts on pull requests from other people yet"). No agent starts, but the pull request still takes its turn in the repository's merge lane.
+- **Merged:** Workshop clears its labels and keeps the ticket as closed. It closes no issue and never deletes the contributor's branch or fork.
+- **Closed:** Workshop clears its labels and drops the ticket. It closes no issue and posts no comment.
 
 Turning **Merge without review** on checks the rules on the repository's default branch through the provider (`VcsHost.mergeRules`):
 

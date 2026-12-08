@@ -25,7 +25,7 @@ import {
 import type { RemoteTicket } from '../providers/types.ts';
 import { label, moveTo, parseLabels } from '../workflow/labels.ts';
 import { raiseAlert } from '../alerts.ts';
-import { cleanUpClosedIssue, finishMerged, stopAfterClosedPr } from './merge.ts';
+import { cleanUpClosedIssue, finishMerged, reviewedCommits, stopAfterClosedPr, trustHead } from './merge.ts';
 import { stopRun } from './runner.ts';
 import { isRateLimited, isTransient } from './gates.ts';
 
@@ -292,7 +292,7 @@ async function syncOutsidePulls(repo: RepoRow) {
     const key = `${repo.id}#${pull.number}`;
     try {
       const row = one<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND number = ? AND kind = 'pr'", repo.id, pull.number);
-      if (row && pull.headSha !== row.approved_sha) {
+      if (row && pull.headSha !== row.approved_sha && !(await trustHead(row, pull.headSha))) {
         await lose(pull.number, pull.labels, row);
         seenPulls.delete(key);
         continue;
@@ -301,12 +301,12 @@ async function syncOutsidePulls(repo: RepoRow) {
         if (row) await editLabels(row, [label.stage('merge')], []); // retries a label edit that failed last time
         continue;
       }
-      const approver = await vcs.approvedBy(ref, pull.number, pull.headSha, authors);
+      const approver = await vcs.approvedBy(ref, pull.number, row ? reviewedCommits(row) : [pull.headSha], authors);
       if (approver) {
         run(
           `INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at, created_at,
-                                kind, branch, pr_number, pr_url, head_repo, maintainer_can_modify, approved_sha, approved_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 'pr', ?, ?, ?, ?, ?, ?, ?)
+                                kind, branch, pr_number, pr_url, head_repo, maintainer_can_modify, approved_sha, approved_by, reviewed_sha)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 'pr', ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (repo_id, number) DO UPDATE SET title = excluded.title, body = excluded.body, url = excluded.url,
              labels = excluded.labels, updated_at = excluded.updated_at, branch = excluded.branch, head_repo = excluded.head_repo,
              maintainer_can_modify = excluded.maintainer_can_modify, approved_sha = excluded.approved_sha, approved_by = excluded.approved_by`,
@@ -327,6 +327,7 @@ async function syncOutsidePulls(repo: RepoRow) {
           pull.maintainerCanModify ? 1 : 0,
           pull.headSha,
           approver,
+          pull.headSha,
         );
         touched = true;
         await editLabels(one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, pull.number)!, [label.stage('merge')], []);
@@ -338,7 +339,7 @@ async function syncOutsidePulls(repo: RepoRow) {
     }
   }
   // Closed, or merged by someone else: nothing of Workshop's stays on it.
-  for (const row of all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND kind = 'pr'", repo.id)) {
+  for (const row of all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND kind = 'pr' AND state = 'open'", repo.id)) {
     if (open.has(row.number)) continue;
     try {
       await lose(row.number, labelsOf(row), row);

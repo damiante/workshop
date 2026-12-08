@@ -77,6 +77,10 @@ export interface TicketRow {
   approved_sha: string | null;
   /** For a 'pr' row: the allowed reviewer who approved it. */
   approved_by: string | null;
+  /** For a 'pr' row: the commit the owner reviewed. Never moves, unlike approved_sha, which follows Workshop's own branch updates. */
+  reviewed_sha: string | null;
+  /** For a 'pr' row: approved_sha when Workshop asked the contributor to update their branch, so it asks once. */
+  update_requested_sha: string | null;
 }
 
 export const MAX_ATTEMPTS = 2;

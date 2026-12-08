@@ -33,7 +33,7 @@ const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
 const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
-const { pushMessage } = await import('../src/scheduler/merge.ts');
+const { cleanUpClosedIssue, pushMessage } = await import('../src/scheduler/merge.ts');
 const { getSettings, saveSettings } = await import('../src/settings.ts');
 const { label } = await import('../src/workflow/labels.ts');
 /** The repository a ticket belongs to, for runs inserted by hand. */
@@ -142,6 +142,7 @@ beforeEach(() => {
     reviewFeedback: async () => [],
     listPullRequests: async () => [],
     approvedBy: vi.fn(async () => null),
+    isOwnUpdate: vi.fn(async () => false),
     readFolder: vi.fn(async () => null),
     findPullRequest: vi.fn(async () => null),
     openPullRequest: vi.fn(async () => ({ number: 7, url: 'https://github.com/me/app/pull/7' })),
@@ -6224,7 +6225,7 @@ describe('outside pull requests', () => {
     listing(pull());
     approve(null);
     await syncRepo(repo());
-    expect(fake.vcs.approvedBy).toHaveBeenCalledWith(expect.anything(), 40, 'aaa', getSettings().authors);
+    expect(fake.vcs.approvedBy).toHaveBeenCalledWith(expect.anything(), 40, ['aaa'], getSettings().authors);
     expect(row()).toBeUndefined();
     expect(fake.tickets.setLabels).not.toHaveBeenCalled();
   });
@@ -6302,32 +6303,191 @@ describe('outside pull requests', () => {
     expect(one<any>('SELECT pr_status FROM tickets WHERE id = 1').pr_status).toBeNull();
   });
 
-  describe('guard until outside pull requests are merged through the API', () => {
-    const insert = (prStatus: string | null) =>
+  describe('merging outside pull requests', () => {
+    const insert = (prStatus: string | null = null, over: { head_repo?: string | null; maintainer_can_modify?: number } = {}) =>
       run(
-        `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, pr_status, head_repo, approved_sha, approved_by)
-         VALUES (1, 40, 'Fix a typo', '', 'u', 'friend', 'open', ?, '2026-10-13T00:00:00Z', 'pr', 'fix-typo', 40, ?, 'friend/app', 'aaa', 'me')`,
+        `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, pr_status, head_repo, maintainer_can_modify, approved_sha, reviewed_sha, approved_by)
+         VALUES (1, 40, 'Fix a typo', '', 'u', 'friend', 'open', ?, '2026-10-13T00:00:00Z', 'pr', 'fix-typo', 40, ?, ?, ?, 'aaa', 'aaa', 'me')`,
         JSON.stringify([MERGE]),
         prStatus,
+        over.head_repo === undefined ? 'friend/app' : over.head_repo,
+        over.maintainer_can_modify ?? 0,
       );
-    const blocked = "Workshop doesn't merge pull requests from other people yet";
+    const state = (over: object = {}) => {
+      fake.vcs.pullRequestState = vi.fn(async () => ({ number: 40, url: 'u', state: 'open', headSha: 'aaa', mergeable: 'clean', decision: null, ...over }));
+    };
+    const id = () => one<any>('SELECT id FROM tickets WHERE number = 40')?.id;
+    const blocked = "Workshop's Merge agent doesn't resolve conflicts on pull requests from other people yet";
+    beforeEach(() => {
+      saveSettings({ mode: 'always' });
+      state();
+      fake.vcs.approvedBy = vi.fn(async () => 'me');
+      fake.vcs.isOwnUpdate = vi.fn(async () => false);
+      fake.vcs.merge = vi.fn(async () => ({ merged: true }));
+      fake.vcs.updateBranch = vi.fn(async () => {});
+      fake.vcs.requestReview = vi.fn(async () => {});
+      fake.vcs.commentOnPullRequest = vi.fn(async () => {});
+      fake.vcs.deleteBranch = vi.fn(async () => {});
+      fake.tickets.close = vi.fn(async () => {});
+      fake.tickets.comment = vi.fn(async () => {});
+      fake.tickets.setLabels.mockClear();
+    });
+    afterEach(() => run("UPDATE repos SET merge_without_review = 0"));
+    const untouched = () => {
+      expect(fake.vcs.deleteBranch).not.toHaveBeenCalled();
+      expect(fake.tickets.close).not.toHaveBeenCalled();
+      expect(fake.tickets.comment).not.toHaveBeenCalled();
+    };
 
-    it.each([[null], ['conflict'], ['approved']])('neither merges nor starts an agent (pr_status %s)', async (status) => {
-      for (const selection of ['all', 'nominated']) {
-        run('UPDATE repos SET selection = ?', selection);
-        insert(status);
-        const id = one<any>('SELECT id FROM tickets WHERE number = 40').id;
-        fake.vcs.merge = vi.fn(async () => ({ merged: true }));
-        fake.vcs.updateBranch = vi.fn(async () => {});
-        await mergeApproved(false);
-        expect(fake.vcs.merge).not.toHaveBeenCalled();
-        expect(fake.vcs.updateBranch).not.toHaveBeenCalled();
-        expect(buildQueue().find((c) => c.ticket.id === id)).toMatchObject({ blockedBy: blocked });
-        expect(() => launchNow(id)).toThrow(`Can't start an agent yet: ${blocked}.`);
+    it.each([['all'], ['nominated']])('merges a clean one pinned to the approved commit and leaves the branch alone (%s)', async (selection) => {
+      run('UPDATE repos SET selection = ?', selection);
+      insert();
+      await mergeApproved(false);
+      expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 40, 'aaa');
+      expect(row()).toMatchObject({ state: 'closed', pr_status: 'merged' });
+      expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], expect.arrayContaining([MERGE]));
+      untouched();
+      // A merged row survives the next sync.
+      listing();
+      await syncRepo(repo());
+      expect(row()).toMatchObject({ pr_status: 'merged' });
+    });
+
+    it('does nothing more for a pull request merged elsewhere, and leaves the branch alone', async () => {
+      insert();
+      state({ state: 'merged' });
+      await mergeApproved(false);
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(row()).toMatchObject({ state: 'closed', pr_status: 'merged' });
+      untouched();
+    });
+
+    it("doesn't merge a head that moved since approval", async () => {
+      insert();
+      state({ headSha: 'bbb' });
+      await mergeApproved(false);
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(row()).toBeUndefined();
+      expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+    });
+
+    it("trusts Workshop's own update of the approved commit", async () => {
+      insert();
+      state({ headSha: 'bbb' });
+      fake.vcs.isOwnUpdate = vi.fn(async () => true);
+      await mergeApproved(false);
+      expect(fake.vcs.isOwnUpdate).toHaveBeenCalledWith(expect.anything(), 'bbb', 'aaa');
+      expect(fake.vcs.approvedBy).toHaveBeenCalledWith(expect.anything(), 40, ['aaa', 'bbb'], getSettings().authors);
+      expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 40, 'bbb');
+      expect(row()).toMatchObject({ approved_sha: 'bbb', reviewed_sha: 'aaa' });
+    });
+
+    it.each([[null, 0], ['friend/app', 1]])('updates a branch that is behind when it can (head repo %s, maintainer edits %s)', async (head_repo, edits) => {
+      insert(null, { head_repo, maintainer_can_modify: edits });
+      state({ mergeable: 'behind' });
+      await mergeApproved(false);
+      expect(fake.vcs.updateBranch).toHaveBeenCalledWith(expect.anything(), 40, 'aaa');
+      expect(fake.vcs.commentOnPullRequest).not.toHaveBeenCalled();
+      expect(row()).toMatchObject({ pr_status: 'behind' });
+    });
+
+    it('asks a fork without maintainer edits to update, once', async () => {
+      insert();
+      state({ mergeable: 'behind' });
+      await mergeApproved(false);
+      await mergeApproved(false);
+      expect(fake.vcs.updateBranch).not.toHaveBeenCalled();
+      expect(fake.vcs.commentOnPullRequest).toHaveBeenCalledTimes(1);
+      expect(row()).toMatchObject({ update_requested_sha: 'aaa' });
+    });
+
+    it('asks once when the update is refused', async () => {
+      insert(null, { maintainer_can_modify: 1 });
+      state({ mergeable: 'behind' });
+      fake.vcs.updateBranch = vi.fn(async () => {
+        throw new Error('Resource not accessible by integration');
+      });
+      await mergeApproved(false);
+      expect(fake.vcs.commentOnPullRequest).toHaveBeenCalledTimes(1);
+    });
+
+    it("doesn't ask the contributor for a review, or move back, when blocked", async () => {
+      insert();
+      state({ mergeable: 'blocked', decision: null });
+      await mergeApproved(false);
+      expect(fake.vcs.requestReview).not.toHaveBeenCalled();
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(JSON.parse(row().labels)).toEqual([MERGE]);
+    });
+
+    it.each([[0], [1]])('drops the row when changes were requested (merge without review %s)', async (without) => {
+      run('UPDATE repos SET merge_without_review = ?', without);
+      insert();
+      fake.vcs.approvedBy = vi.fn(async () => null);
+      await mergeApproved(false);
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(row()).toBeUndefined();
+      expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+    });
+
+    it('waits on a conflict and starts no agent', async () => {
+      insert();
+      state({ mergeable: 'conflict' });
+      await mergeApproved(false);
+      expect(row()).toMatchObject({ pr_status: 'conflict' });
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(buildQueue().find((c) => c.ticket.id === id())).toMatchObject({ blockedBy: blocked });
+      expect(() => launchNow(id())).toThrow(`Can't start an agent yet: ${blocked}.`);
+      allocate(getSettings(), Date.now());
+      expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
+    });
+
+    it('drops the row without touching issues when the pull request was closed', async () => {
+      insert();
+      state({ state: 'closed' });
+      await mergeApproved(false);
+      expect(row()).toBeUndefined();
+      expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+      untouched();
+      insert();
+      await cleanUpClosedIssue(getTicket(id())!);
+      expect(row()).toBeUndefined();
+      expect(fake.vcs.closePullRequest).not.toHaveBeenCalled();
+      untouched();
+    });
+
+    it('keeps a head Workshop updated through sync, and drops an unknown one', async () => {
+      listing(pull());
+      approve('me');
+      await syncRepo(repo());
+      listing(pull({ headSha: 'bbb', labels: [MERGE], updatedAt: '2026-10-13T02:00:00Z' }));
+      fake.vcs.isOwnUpdate = vi.fn(async () => true);
+      await syncRepo(repo());
+      expect(row()).toMatchObject({ approved_sha: 'bbb', reviewed_sha: 'aaa' });
+      expect(fake.vcs.approvedBy).toHaveBeenLastCalledWith(expect.anything(), 40, ['aaa', 'bbb'], getSettings().authors);
+      listing(pull({ headSha: 'ccc', labels: [MERGE], updatedAt: '2026-10-13T03:00:00Z' }));
+      fake.vcs.isOwnUpdate = vi.fn(async () => false);
+      await syncRepo(repo());
+      expect(row()).toBeUndefined();
+    });
+
+    it("waits its turn in the repository's merge lane", () => {
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, pr_status, updated_at) VALUES (1, 41, 'T', '', 'u', 'me', 'open', ?, 'conflict', '2026-10-12T00:00:00Z')", JSON.stringify([MERGE, label.size('s')]));
+      const first = one<any>('SELECT id FROM tickets WHERE number = 41').id;
+      insert('conflict');
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model, billing, status, started_at) VALUES ('lane', ?, 1, 'merge', 'normal', 1, 1, 'm', 'subscription', 'running', ?)", first, Date.now());
+      try {
+        const queued = () => buildQueue().find((c) => c.ticket.id === id())!;
+        expect(queued().blockedBy).toBe('Waits for #41 to merge first, so its conflicts are resolved once');
         allocate(getSettings(), Date.now());
-        expect(all('SELECT * FROM runs WHERE ticket_id = ?', id)).toEqual([]);
-        expect(ticketView(getTicket(id)!, getRepo(1)!)).toMatchObject({ kind: 'pr', headRepo: 'friend/app', approvedSha: 'aaa', next: expect.not.stringContaining('Not nominated') });
-        run('DELETE FROM tickets WHERE id = ?', id);
+        expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
+        run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = 'lane'", Date.now() - 31 * 60_000);
+        expect(queued().blockedBy).toBe(blocked);
+        allocate(getSettings(), Date.now());
+        expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
+      } finally {
+        run("DELETE FROM runs WHERE id = 'lane'");
+        run('DELETE FROM tickets WHERE number = 41');
       }
     });
   });
