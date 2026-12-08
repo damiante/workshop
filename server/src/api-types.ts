@@ -261,6 +261,8 @@ export interface RunView {
   status: RunStatus;
   /** Why a queued task run hasn't started yet, e.g. 'Every agent host is busy or offline'. Null otherwise. */
   queueReason: string | null;
+  /** Whether a task run was given the browser image (Playwright with Chromium). False for ticket runs. */
+  browser: boolean;
   step: string | null;
   summary: string | null;
   /** The latest thing a running agent did, e.g. "Bash: npm test". */
