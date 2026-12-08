@@ -27,7 +27,7 @@ const { all, initDb, one, run } = await import('../src/db.ts');
 const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setApiCaps, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
 const { bus, publish } = await import('../src/events.ts');
 const { activity, appendLog, getRun, readLog, runView } = await import('../src/runs.ts');
-const { createTask, getTask, setTaskClosed, taskView, taskViews } = await import('../src/tasks.ts');
+const { createTask, getTask, setTaskClosed, taskPrBody, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
@@ -146,6 +146,7 @@ beforeEach(() => {
     readFolder: vi.fn(async () => null),
     findPullRequest: vi.fn(async () => null),
     openPullRequest: vi.fn(async () => ({ number: 7, url: 'https://github.com/me/app/pull/7' })),
+    updatePullRequest: vi.fn(async () => {}),
     commentOnPullRequest: vi.fn(async () => {}),
     closePullRequest: vi.fn(async () => {}),
     deleteBranch: vi.fn(async () => {}),
@@ -5446,7 +5447,7 @@ describe('tasks', () => {
   const done = (over: object = {}) => result({ outcome: 'done', summary: 'Fixed the host count.', tests: 'npm test: 3 passed', ...over });
   const pushed = (report: object, res = done()) => ({ prepare: ['ok'], run: [RATE, res], publish: [line(report)] });
   const fresh = () => recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
-  const create = (p: { agent?: AgentName; browser?: boolean } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false });
+  const create = (p: { agent?: AgentName; browser?: boolean; openPr?: boolean } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, openPullRequest: p.openPr ?? false });
   const runsOf = (taskId: number) => all<{ id: string }>('SELECT id FROM runs WHERE task_id = ? ORDER BY started_at, rowid', taskId).map((r) => r.id);
   const setLimitsSlots = (slots: number) => run("UPDATE connections SET config = json_set(config, '$.slots', ?) WHERE id = ?", slots, ids.env);
   const follow = (taskId: number, agent: AgentName, prompt: string | null = null, browser = false) => startTaskRun({ task: getTask(taskId)!, agent, prompt, browser });
@@ -5508,6 +5509,104 @@ describe('tasks', () => {
     });
     expect(taskView(taskId)).toMatchObject({ branchUrl: `https://github.com/me/app/tree/${task.branch}`, closed: false, body: BODY, runs: [{ id }], latest: { id } });
     expect(one('SELECT repo, agent, ticket FROM spend WHERE run_id = ?', id)).toEqual({ repo: 'me/app', agent: 'task', ticket: null });
+  });
+
+  describe('pull request', () => {
+    const pr = (state: 'open' | 'closed' | 'merged') => async () => ({ number: 7, url: 'https://github.com/me/app/pull/7', state, headSha: 'x', mergeable: 'clean' as const, decision: null });
+    const push = { before: '', after: 'def5678', ahead: 1 };
+
+    it('opens one pull request when a run pushes commits, and shows its link', async () => {
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create({ openPr: true });
+      await settle(runsOf(taskId)[0]);
+      const task = getTask(taskId)!;
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(1);
+      const [, opened] = fake.vcs.openPullRequest.mock.calls[0];
+      expect(opened).toMatchObject({ branch: task.branch, title: TITLE });
+      expect(opened.body).toContain('Fixed the host count.');
+      expect(opened.body).toContain('**Tests:** npm test: 3 passed');
+      expect(opened.body).toContain("Workshop doesn't review or merge it");
+      expect(task).toMatchObject({ pr_number: 7, pr_url: 'https://github.com/me/app/pull/7' });
+      expect(taskView(taskId)).toMatchObject({ openPullRequest: true, pullRequestUrl: 'https://github.com/me/app/pull/7' });
+      expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+      expect(fake.tickets.comment).not.toHaveBeenCalled();
+      expect(fake.vcs.requestReview).not.toHaveBeenCalled();
+    });
+
+    it('updates its body on a later push instead of opening another', async () => {
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create({ openPr: true });
+      await settle(runsOf(taskId)[0]);
+      fake.vcs.pullRequestState = pr('open');
+      fake.env = new FakeEnv(pushed({ before: 'def5678', after: 'aaa1111', ahead: 2 }, done({ summary: 'Also fixed the slot count.' })));
+      await settle(await follow(taskId, 'implement'));
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(1);
+      expect(fake.vcs.updatePullRequest).toHaveBeenCalledWith(expect.anything(), 7, expect.stringContaining('Also fixed the slot count.'));
+    });
+
+    it('opens a new one when the stored one was merged', async () => {
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create({ openPr: true });
+      await settle(runsOf(taskId)[0]);
+      fake.vcs.pullRequestState = pr('merged');
+      fake.vcs.openPullRequest.mockResolvedValueOnce({ number: 9, url: 'https://github.com/me/app/pull/9' });
+      fake.env = new FakeEnv(pushed({ before: 'def5678', after: 'aaa1111', ahead: 2 }));
+      await settle(await follow(taskId, 'implement'));
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(2);
+      expect(fake.vcs.updatePullRequest).not.toHaveBeenCalled();
+      expect(getTask(taskId)).toMatchObject({ pr_number: 9, pr_url: 'https://github.com/me/app/pull/9' });
+    });
+
+    it('opens none when nothing was pushed', async () => {
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      await settle(runsOf(await create({ openPr: true }))[0]);
+      fake.env = new FakeEnv(pushed({ before: 'abc', after: 'abc', ahead: 3 }));
+      const taskId = await create({ openPr: true });
+      await settle(runsOf(taskId)[0]);
+      expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+      expect(getTask(taskId)!.pr_url).toBeNull();
+    });
+
+    it('opens none with the option off', async () => {
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create();
+      await settle(runsOf(taskId)[0]);
+      expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+      expect(taskView(taskId)).toMatchObject({ openPullRequest: false, pullRequestUrl: null });
+    });
+
+    it('retries a temporary GitHub error without pushing again or opening two', async () => {
+      failOnce(fake.vcs.openPullRequest, Object.assign(new Error(''), { status: 502 }));
+      const env = new FakeEnv(pushed(push));
+      fake.env = env;
+      const taskId = await create({ openPr: true });
+      const id = runsOf(taskId)[0];
+      expect((await deferred(id)).status).toBe('publishing');
+      fake.vcs.openPullRequest.mockImplementation(async () => ({ number: 7, url: 'https://github.com/me/app/pull/7' }));
+      due(id);
+      reattachRuns();
+      expect(await settle(id)).toMatchObject({ status: 'succeeded' });
+      expect(env.started.filter((x: StepSpec) => x.cmd[0] === 'publish')).toHaveLength(1);
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(2);
+      expect(getTask(taskId)!.pr_number).toBe(7);
+    });
+
+    it('keeps the run succeeded and warns when the pull request is refused', async () => {
+      failOnce(fake.vcs.openPullRequest, Object.assign(new Error('Resource not accessible'), { status: 403 }));
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create({ openPr: true });
+      const id = runsOf(taskId)[0];
+      expect(await settle(id)).toMatchObject({ status: 'succeeded', error: null });
+      expect(readLog(id).some((l) => l.text.includes("couldn't open the pull request") && l.text.includes('Resource not accessible'))).toBe(true);
+      expect(getTask(taskId)!.pr_url).toBeNull();
+    });
+
+    it('builds the body with a link back to the task only when the public URL is known', () => {
+      expect(taskPrBody({ id: 4 }, { summary: 'Did it.' }, null)).toBe("Did it.\n\n---\n_Opened by Workshop for task 4. Workshop doesn't review or merge it._");
+      expect(taskPrBody({ id: 4 }, { summary: 'Did it.', tests: 'ok' }, 'https://w.example/')).toBe(
+        "Did it.\n\n**Tests:** ok\n\n---\n_Opened by Workshop for [task 4](https://w.example/tasks/4). Workshop doesn't review or merge it._",
+      );
+    });
   });
 
   it("gives a follow-up the earlier runs' reports and questions, with that agent's settings, on the same branch", async () => {
@@ -5675,7 +5774,7 @@ describe('tasks', () => {
     });
 
     it('refuses an unknown repository and agents that are not for tasks', async () => {
-      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false })).rejects.toThrow('Repository not found.');
+      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false })).rejects.toThrow('Repository not found.');
       await expect(create({ agent: 'classifier' })).rejects.toThrow('Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.');
     });
 
@@ -5711,7 +5810,7 @@ describe('tasks', () => {
     const configure = (cfg: object) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, ...cfg }), ids.env);
     /** A run holding the host's standard slot, so a standard run has to borrow the large one. */
     const occupyStandard = () => {
-      const other = createTask({ repoId: 1, title: 'Occupant', body: 'Busy.' });
+      const other = createTask({ repoId: 1, title: 'Occupant', body: 'Busy.', openPr: false });
       run("INSERT INTO runs (id, task_id, repo_id, agent, attempt, environment_id, size, slot, model, billing, status, started_at) VALUES ('busy-standard', ?, 1, 'task', 1, ?, 'standard', 'standard', 'm', 'subscription', 'running', 0)", other.id, ids.env);
     };
     const original = () => getTicket(1)!.labels;
@@ -5885,7 +5984,7 @@ describe('tasks', () => {
 
   it('resumes after a usage limit while Workshop is paused', async () => {
     saveSettings({ mode: 'paused' });
-    const task = createTask({ repoId: 1, title: TITLE, body: BODY });
+    const task = createTask({ repoId: 1, title: TITLE, body: BODY, openPr: false });
     run(
       `INSERT INTO runs (id, ticket_id, task_id, repo_id, agent, attempt, environment_id, model_connection_id, model, billing, status, step, volume, resets_at, pause_reason, started_at)
        VALUES ('task-paused', NULL, ?, 1, 'task', 1, ?, ?, 'claude-opus-5-5', 'subscription', 'paused', 'run', 'v', ?, 'limit', 0)`,
@@ -5901,7 +6000,7 @@ describe('tasks', () => {
   });
 
   it('cleanup past retention deletes a ticket run but keeps a task run without its log', async () => {
-    const task = createTask({ repoId: 1, title: TITLE, body: BODY });
+    const task = createTask({ repoId: 1, title: TITLE, body: BODY, openPr: false });
     const old = Date.now() - 400 * 86400_000;
     run(`INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at) VALUES ('old-ticket', 1, 1, 'implement', 1, 'm', 'subscription', 'succeeded', ?, ?)`, old, old);
     run(`INSERT INTO runs (id, task_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at, result) VALUES ('old-task', ?, 1, 'task', 1, 'm', 'subscription', 'succeeded', ?, ?, ?)`, task.id, old, old, JSON.stringify({ outcome: 'done', summary: 'Answer.' }));
@@ -6177,6 +6276,15 @@ describe('outside pull requests', () => {
     await syncRepo(repo());
     expect(row()).toBeUndefined();
     expect(fake.vcs.approvedBy).not.toHaveBeenCalled();
+  });
+
+  it("never imports a task's pull request", async () => {
+    listing(pull({ headRef: 'workshop/task-3-plan-x', headRepo: null, author: 'me' }));
+    approve('me');
+    await syncRepo(repo());
+    expect(row()).toBeUndefined();
+    expect(fake.vcs.approvedBy).not.toHaveBeenCalled();
+    expect(fake.tickets.setLabels).not.toHaveBeenCalled();
   });
 
   it("reads reviews again only when the pull request changed", async () => {

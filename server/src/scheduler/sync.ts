@@ -269,7 +269,7 @@ export const seenPulls = new Map<string, string>();
  * Pull requests from other people that you approved. A pull request is approved when the latest approving or
  * changes-requested review of its current head commit, by one of your authors, is an approval. The row exists only
  * while that holds: it's dropped when the head moves, changes are requested, or the pull request is closed. Workshop's
- * own pull requests (branches under `workshop/`) are skipped by branch, not author: with a token they're yours.
+ * own pull requests (branches under `workshop/`, task branches `workshop/task-*` included) are skipped by branch, not author: with a token they're yours.
  */
 async function syncOutsidePulls(repo: RepoRow) {
   const vcs = vcsFor(repo);

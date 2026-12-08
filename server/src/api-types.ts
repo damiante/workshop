@@ -365,6 +365,10 @@ export interface TaskSummary {
   branch: string;
   /** Set once Workshop pushed the branch with commits on it. */
   branchUrl: string | null;
+  /** Workshop opens or updates a pull request when a run pushes commits. */
+  openPullRequest: boolean;
+  /** The pull request Workshop opened for the branch, if any. */
+  pullRequestUrl: string | null;
   createdAt: number;
   updatedAt: number;
   /** How many agents have run on the task. */
@@ -805,3 +809,17 @@ export interface SyncProgress {
   /** The sync failures of the last pass, if any. */
   lastError: string | null;
 }
+
+/** A ticket in a batch to load. A dep is another ticket's `id`, or "#123" for an issue already on GitHub. */
+export interface BatchTicket {
+  id: string;
+  title: string;
+  body: string;
+  deps: string[];
+  labels?: string[];
+}
+
+/** The result of validating a batch: the load order (least dependent first), or readable errors. */
+export type BatchPlan =
+  | { ok: true; order: BatchTicket[]; waves: number; writes: number }
+  | { ok: false; errors: string[] };

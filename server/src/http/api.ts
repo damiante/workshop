@@ -15,7 +15,7 @@ import { hostViews, kick, launchNow, MAX_TASK_PROMPT, newTask, queueView, refres
 import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
 import { lifetimeSpend, USAGE_RANGES, usageHistory } from '../spend.ts';
-import { getTask, setTaskClosed, taskTitle, taskView, taskViews } from '../tasks.ts';
+import { getTask, setTaskClosed, setTaskOpenPr, taskTitle, taskView, taskViews } from '../tasks.ts';
 import { activeRunId, dependencyGraphs, editLabels, getRepo, getTicket, isAllowedTicket, labelsOf, listTicketViews, needsYouViews, setBypassLimits, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
 import { CONTENT_TYPES, extType, validName } from '../workflow/media.ts';
@@ -333,6 +333,11 @@ const browserFlag = (value: unknown) => {
   return value === true;
 };
 
+const pullRequestFlag = (value: unknown) => {
+  check(value === undefined || typeof value === 'boolean', 'Say whether to open a pull request: openPullRequest must be true or false.');
+  return value === true;
+};
+
 /** Creates a task, a virtual ticket outside the workflow, and starts its first agent now or not at all. */
 apiRouter.post('/tasks', async (req, res) => {
   const b = req.body ?? {};
@@ -343,7 +348,7 @@ apiRouter.post('/tasks', async (req, res) => {
   check(b.title === undefined || b.title === null || typeof b.title === 'string', 'title must be text.');
   const given = typeof b.title === 'string' ? b.title.trim() : '';
   check(given.length <= MAX_TASK_TITLE, `Keep the title under ${MAX_TASK_TITLE} characters.`);
-  const id = await newTask({ repoId, title: given || taskTitle(body), body, agent: taskAgent(b.agent, 'task'), browser: browserFlag(b.browser) });
+  const id = await newTask({ repoId, title: given || taskTitle(body), body, agent: taskAgent(b.agent, 'task'), browser: browserFlag(b.browser), openPullRequest: pullRequestFlag(b.openPullRequest) });
   kick();
   res.status(202).json(taskView(id));
 });
@@ -375,6 +380,13 @@ apiRouter.put('/tasks/:id/closed', (req, res) => {
   const task = taskOf(req.params.id);
   check(typeof req.body?.closed === 'boolean', 'Say whether the task is closed: closed must be true or false.');
   setTaskClosed(task.id, req.body.closed);
+  res.json(taskView(task.id));
+});
+
+apiRouter.put('/tasks/:id/open-pull-request', (req, res) => {
+  const task = taskOf(req.params.id);
+  check(typeof req.body?.openPullRequest === 'boolean', 'Say whether to open a pull request: openPullRequest must be true or false.');
+  setTaskOpenPr(task.id, req.body.openPullRequest);
   res.json(taskView(task.id));
 });
 
