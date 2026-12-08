@@ -17,7 +17,7 @@ import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '
 import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
-import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, withinHours, type ClockState, type HostLoad } from './gates.ts';
+import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, resume, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
@@ -219,7 +219,6 @@ async function allocateOnce() {
   const queue = allocate(s, now);
   probeStale(queue);
   const nextClock: ClockState = {
-    withinHours: withinHours(s, new Date(now)),
     // The burndown's whole points: the meters move with the line.
     blocks: JSON.stringify(allowanceViews().map((a) => [a.connectionId, a.blockedUntil, a.burndown.ceiling === null ? null : Math.floor(a.burndown.ceiling)])),
     queue: JSON.stringify(queue.map((c) => [c.ticket.id, c.blockedBy])),
@@ -409,8 +408,6 @@ export function settleManual() {
 export async function mergeApproved(pushedOnly: boolean) {
   for (const t of all<TicketRow>(openTicketsSql)) {
     if (pushedOnly && !t.push) continue;
-    // Guard until "Merge outside pull requests through the API": outside pull requests are tracked, not merged or worked on.
-    if (t.kind === 'pr') continue;
     const repo = getRepo(t.repo_id)!;
     if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo) || nextStep(parseLabels(labelsOf(t)), true)?.kind !== 'merge' || activeRunId(t.id)) continue;
     if (blockersOf(t).length) continue; // an approved pull request waits for its blockers too
@@ -458,12 +455,19 @@ function subscriptions(s: Settings, now: number, ignoreLimits = false) {
 const offering = (pool: ReturnType<typeof subscriptions>, model: string, agent?: AgentName) =>
   pool.filter((c) => (c.pair ? Boolean(agent && c.roles?.includes(agent)) && !c.full : c.models.includes(model)));
 
-/** The first connection in your order with an API key that offers the model, paused or not: pausing only manages subscriptions. */
-const apiConnectionFor = (model: string) =>
-  listConnections('model').find((c) => {
-    const p = modelsOf(c);
-    return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
-  }) ?? null;
+/**
+ * The first connection in your order with an API key that offers the model and is under its own daily limit, paused
+ * or not: pausing only manages subscriptions. When every one is over, the first one's reason.
+ */
+const apiConnectionFor = (model: string, spentToday: (id: number) => number) =>
+  pickSubscription(
+    listConnections('model')
+      .filter((c) => {
+        const p = modelsOf(c);
+        return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
+      })
+      .map((c) => ({ id: c.id, block: apiCapBlock(spentToday(c.id), c.apiCaps.dailyUsd, c.name), failing: false })),
+  );
 
 /**
  * Where a subscription run on a paused connection can carry on: the subscription the queue would pick for
@@ -486,7 +490,7 @@ function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number
 const onPausedSubscription = (r: RunRow) => r.billing === 'subscription' && Boolean(getConnection(r.model_connection_id)?.paused);
 
 export function resumePaused(s: Settings, now: number) {
-  const modeReason = modeBlock(s, new Date(now));
+  const modeReason = modeBlock(s);
   const hosts = hostLoads();
   for (let r of all<RunRow>("SELECT * FROM runs WHERE status = 'paused'")) {
     if (onPausedSubscription(r)) {
@@ -676,7 +680,7 @@ interface Gate {
  * order that can run it, the API cap or a subscription's allowance. Hosts aren't part of it: they're placed after
  * every candidate is known. Returns the first reason the agent waits, if any.
  */
-function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spentToday: number, s: Settings): Gate {
+function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spentToday: (connectionId: number) => number): Gate {
   const cls = getAgent(agent);
   const name = AGENT_INFO[agent].label;
   const billing = cls.billing;
@@ -686,8 +690,9 @@ function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spe
   let model: string | null = cls.model;
   let blockedBy: string | null = null;
   if (billing === 'api') {
-    useConnection = apiConnectionFor(cls.model);
-    blockedBy = useConnection ? apiCapBlock(spentToday, s) : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
+    const pick = apiConnectionFor(cls.model, spentToday);
+    useConnection = pick ? { id: pick.id } : null;
+    blockedBy = pick ? pick.block : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
   } else {
     // Your subscriptions in your order, whoever provides them: the first that can take this run does, on its
     // own model of the same class as the agent's.
@@ -713,7 +718,7 @@ function taskGate(agent: AgentName, repo: RepoRow, browser: boolean): Gate & { h
   const now = Date.now();
   // On a task the browser flag alone picks the browser image (and so a large slot), whatever the agent.
   const size = agentSize('task', parseLabels([]), browser);
-  const gate = agentGate(agent, subscriptions(s, now), apiSpendSince(startOfDay(now, s.timezone)), s);
+  const gate = agentGate(agent, subscriptions(s, now), (id) => apiSpendSince(startOfDay(now, s.timezone), id));
   let { blockedBy } = gate;
   if (!blockedBy) {
     const until = vcsConn(repo)?.rateLimitedUntil?.() ?? null;
@@ -795,12 +800,12 @@ export const TASK_AGENT_ERROR = `Choose one of these agents: ${TASK_AGENTS.map((
  * Creates a task on a repository and starts its first agent. The gate is checked before anything is stored,
  * so a refusal leaves no task behind. Returns the task id.
  */
-export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean; skills: string[] }): Promise<number> {
+export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean; openPullRequest: boolean; skills: string[] }): Promise<number> {
   const repo = getRepo(p.repoId);
   check(repo, 'Repository not found.', 404);
   check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
   await openTaskGate(p.agent, repo, p.browser);
-  const task = createTask({ repoId: repo.id, title: p.title, body: p.body, skills: p.skills });
+  const task = createTask({ repoId: repo.id, title: p.title, body: p.body, openPr: p.openPullRequest, skills: p.skills });
   try {
     await startTaskRun({ task, agent: p.agent, prompt: null, browser: p.browser });
   } catch (err) {
@@ -814,8 +819,10 @@ type Ranked = Candidate & { priority: number; repoPriority: number; boosted: boo
 
 /** Every ticket Workshop could work on next, with the reason it's waiting (if any) but no host yet, in no order. */
 function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean }): Ranked[] {
-  const modeReason = opts.ignoreMode ? null : modeBlock(s, new Date(now));
-  const spentToday = apiSpendSince(startOfDay(now, s.timezone));
+  const modeReason = opts.ignoreMode ? null : modeBlock(s);
+  const dayStart = startOfDay(now, s.timezone);
+  const spent = new Map<number, number>();
+  const spentToday = (id: number) => spent.get(id) ?? spent.set(id, apiSpendSince(dayStart, id)).get(id)!;
   const repos = new Map(all<RepoRow>('SELECT * FROM repos').map((r) => [r.id, r]));
   const rows = all<TicketRow>(`${openTicketsSql} ORDER BY ${ORDER_SQL[s.ticketOrder] ?? ORDER_SQL['updated-asc']}, t.id`);
   const pool = subscriptions(s, now);
@@ -836,20 +843,19 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo) || active.has(t.id)) continue;
     const step = nextStep(parseLabels(labelsOf(t)), true);
     if (!step) continue;
-    // Guard until "Merge outside pull requests through the API": outside pull requests are tracked, not merged or worked on.
-    // They stay in the queue, blocked, so they show as waiting.
-    const outside = t.kind === 'pr';
-    if (step.kind === 'merge' && t.pr_status !== 'conflict' && !outside) continue; // merged through the API, no agent needed
+    if (step.kind === 'merge' && t.pr_status !== 'conflict') continue; // merged through the API, no agent needed
     const agent: AgentName = step.kind === 'merge' ? 'merge' : step.agent;
     const mode = step.kind === 'merge' ? 'normal' : step.mode;
     // A ticket a prioritised ticket waits on goes first as if you'd prioritised it too.
     const prioritisedFor = graph.prioritisedFor(t, repo).map((r) => r.ref);
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
-    let reason = (outside ? "Workshop doesn't merge pull requests from other people yet" : null) ?? dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
+    let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
+    // Guard until OPR-04: the Merge agent can't work on someone else's pull request yet. It still takes its turn in the lane above.
+    if (!reason && t.kind === 'pr') reason = "Workshop's Merge agent doesn't resolve conflicts on pull requests from other people yet";
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
-    const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday, s);
+    const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
     out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
   }

@@ -38,7 +38,7 @@ export const anthropicInfo: ProviderInfo = {
       label: 'API key',
       type: 'password',
       secret: true,
-      help: 'From platform.claude.com → API keys. Billed per token; Workshop caps spend per run and per day (Settings).',
+      help: 'From platform.claude.com → API keys. Billed per token; Workshop limits spend per run and per day; set them under this connection.',
     },
     { key: 'customModels', label: 'Extra model IDs', type: 'text', placeholder: 'claude-sonnet-5', help: 'Optional, comma-separated. Added to the model list.' },
   ],

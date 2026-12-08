@@ -2,20 +2,13 @@
 
 export type Topic = 'runs' | 'tickets' | 'alerts' | 'connections' | 'settings' | 'allowance' | 'repos' | 'agents' | 'tokens' | 'media' | 'activity' | 'sync' | 'tasks';
 
-export type Mode = 'paused' | 'scheduled' | 'always';
+export type Mode = 'paused' | 'always';
 
 export type TicketOrder = 'updated-asc' | 'updated-desc' | 'created-asc' | 'created-desc';
 
 export interface Settings {
   mode: Mode;
   timezone: string;
-  /** 0 = Sunday … 6 = Saturday */
-  days: number[];
-  /** 'HH:MM'. start === end means all day; start > end spans midnight. */
-  start: string;
-  end: string;
-  apiRunCapUsd: number;
-  apiDailyCapUsd: number;
   pollMinutes: number;
   /** GitHub logins whose tickets Workshop acts on. */
   authors: string[];
@@ -374,6 +367,10 @@ export interface TaskSummary {
   branchUrl: string | null;
   /** The names of the shipped skills every run on the task loads. */
   skills: string[];
+  /** Workshop opens or updates a pull request when a run pushes commits. */
+  openPullRequest: boolean;
+  /** The pull request Workshop opened for the branch, if any. */
+  pullRequestUrl: string | null;
   createdAt: number;
   updatedAt: number;
   /** How many agents have run on the task. */
@@ -569,7 +566,6 @@ export interface AlertView {
 
 export interface Overview {
   mode: Mode;
-  withinHours: boolean;
   allowance: AllowanceView[];
   /** Runs using an agent slot, plus paused ones. */
   running: RunView[];
@@ -587,17 +583,29 @@ export interface Overview {
 
 export interface StatusSummary {
   mode: Mode;
-  withinHours: boolean;
   allowance: AllowanceView[];
   /** Unacknowledged alerts. */
   openAlerts: number;
 }
 
+/** What an API key's runs may spend. */
+export interface ApiCaps {
+  perRunUsd: number;
+  dailyUsd: number;
+}
+
+export interface ApiCapView {
+  connectionId: number;
+  connectionName: string;
+  caps: ApiCaps;
+  spentTodayUsd: number;
+}
+
 export interface Usage {
   allowance: AllowanceView[];
+  /** Today's API spend over every connection. */
   apiSpendTodayUsd: number;
-  apiRunCapUsd: number;
-  apiDailyCapUsd: number;
+  apiCaps: ApiCapView[];
 }
 
 export interface SpendTotals {
@@ -811,3 +819,17 @@ export interface SyncProgress {
   /** The sync failures of the last pass, if any. */
   lastError: string | null;
 }
+
+/** A ticket in a batch to load. A dep is another ticket's `id`, or "#123" for an issue already on GitHub. */
+export interface BatchTicket {
+  id: string;
+  title: string;
+  body: string;
+  deps: string[];
+  labels?: string[];
+}
+
+/** The result of validating a batch: the load order (least dependent first), or readable errors. */
+export type BatchPlan =
+  | { ok: true; order: BatchTicket[]; waves: number; writes: number }
+  | { ok: false; errors: string[] };

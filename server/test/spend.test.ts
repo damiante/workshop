@@ -5,7 +5,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { seedAgents, updateAgent } from '../src/agents.ts';
 import { all, initDb, MIGRATIONS, one, run } from '../src/db.ts';
 import { initCrypto } from '../src/crypto.ts';
-import { createConnection, setBurndown, setLimits } from '../src/providers/index.ts';
+import { createConnection, setApiCaps, setBurndown, setLimits } from '../src/providers/index.ts';
 import { saveSettings } from '../src/settings.ts';
 import { backfillSpend, lifetimeSpend, usageHistory } from '../src/spend.ts';
 
@@ -53,7 +53,8 @@ describe('backfillSpend', () => {
     fs.rmSync(file, { force: true });
     const old = new DatabaseSync(file);
     old.exec('PRAGMA foreign_keys = ON');
-    for (const m of MIGRATIONS.slice(0, MIGRATIONS.findIndex((x) => x.includes('CREATE TABLE runs_new')))) old.exec(m);
+    const tasks = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE runs_new'));
+    for (const m of MIGRATIONS.slice(0, tasks)) old.exec(m);
     old.exec("INSERT INTO connections (kind, provider, name, config, created_at, updated_at) VALUES ('vcs', 'github', 'g', '{}', 0, 0)");
     old.exec("INSERT INTO repos (id, vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (1, 1, 1, 'me/gone', 'main', 'u', 1)");
     old.exec("INSERT INTO tickets (id, repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, 1, 3, 't', '', 'u', 'me', 'open', '[]', 'x')");
@@ -213,7 +214,12 @@ describe('usageHistory', () => {
 
   it('splits month-to-date and the pace by billing', () => {
     run('DELETE FROM spend');
-    saveSettings({ apiDailyCapUsd: 20 });
+    initCrypto('test-secret-key');
+    const keyA = createConnection('model', 'anthropic', 'Key A', {}, { apiKey: 'sk-a' });
+    const keyB = createConnection('model', 'anthropic', 'Key B', {}, { apiKey: 'sk-b' });
+    createConnection('model', 'anthropic', 'Subscription', {}, { oauthToken: 't' });
+    setApiCaps(keyA, { perRunUsd: 5, dailyUsd: 20 });
+    setApiCaps(keyB, { perRunUsd: 5, dailyUsd: 15 });
     ins('s1', '2026-10-30T00:00:00Z', { cost: 100 }); // last month: in the pace, not month-to-date
     ins('s2', '2026-11-03T00:00:00Z', { cost: 7 });
     ins('a1', '2026-11-25T00:00:00Z', { billing: 'api', cost: 14 });
@@ -224,7 +230,7 @@ describe('usageHistory', () => {
     expect(h.projection.subscription.perDayTokens).toBeCloseTo(22 / 6.5);
     expect(h.projection.subscription.monthToDateUsd).toBe(7);
     expect(h.projection.subscription.monthEndUsd).toBeCloseTo(7 + (107 / 6.5) * 25.5);
-    expect(h.projection.api).toMatchObject({ perDayUsd: 0, monthToDateUsd: 0, monthEndUsd: 0, dailyCapUsd: 20 });
+    expect(h.projection.api).toMatchObject({ perDayUsd: 0, monthToDateUsd: 0, monthEndUsd: 0, dailyCapUsd: 35 }); // the sum over the API keys' own daily limits
 
     const later = usageHistory('7d', 'UTC', Date.parse('2026-11-26T12:00:00Z'));
     expect(later.projection.api.perDayUsd).toBeCloseTo(14 / 1.5); // API first used 1.5 days before
@@ -320,7 +326,7 @@ describe('usageHistory burn rates and backlog', () => {
   beforeAll(() => {
     seedAgents();
     initCrypto('test-secret-key');
-    saveSettings({ authors: ['me'], apiDailyCapUsd: 20 });
+    saveSettings({ authors: ['me'] });
     run('DELETE FROM spend');
     run("DELETE FROM tickets WHERE state = 'open'");
     run("DELETE FROM connections WHERE kind = 'model'");
@@ -329,6 +335,7 @@ describe('usageHistory burn rates and backlog', () => {
       run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (?, ?, 'me/backlog', 'main', 'u', 1)", vcs, vcs).lastInsertRowid,
     );
     claude = createConnection('model', 'anthropic', 'Claude-1', {}, { oauthToken: 't' });
+    setApiCaps(createConnection('model', 'anthropic', 'Key', {}, { apiKey: 'k' }), { perRunUsd: 5, dailyUsd: 20 });
     // Three finished M tickets: implement $6 and code review $3 each, and one design run of $9.
     for (const n of [1, 2, 3]) {
       ticketAt(n, 'closed', ['workshop/size:m']);

@@ -34,7 +34,7 @@ curl -X PUT $WORKSHOP/api/settings -H "Authorization: Bearer $TOKEN" \
 curl -X PUT $WORKSHOP/api/settings -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"ticketOrder":"updated-desc"}'
 
-# Read usage: Claude allowance and limits per subscription, and today's API spend against the caps
+# Read usage: Claude allowance and limits per subscription, and today's API spend against each API key's limits
 curl $WORKSHOP/api/usage -H "Authorization: Bearer $TOKEN"
 
 # Change one subscription's usage limits (connection id from GET /api/usage; send any of them)
@@ -44,6 +44,10 @@ curl -X PUT $WORKSHOP/api/usage/limits/3 -H "Authorization: Bearer $TOKEN" \
 # Let the weekly burndown decide this subscription's weekly limit
 curl -X PUT $WORKSHOP/api/usage/limits/3 -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"weekly":100,"burndown":true}'
+
+# Change one API key's spend limits in US dollars (connection id from the apiCaps in GET /api/usage; send either)
+curl -X PUT $WORKSHOP/api/usage/api-caps/3 -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"perRunUsd":2.5,"dailyUsd":30}'
 
 # Lifetime token use and token-equivalent cost, by billing, model, project and month
 curl $WORKSHOP/api/usage/lifetime -H "Authorization: Bearer $TOKEN"
@@ -99,6 +103,8 @@ curl -X POST $WORKSHOP/api/runs/<run id>/stop -H "Authorization: Bearer $TOKEN"
 
 Usage limits are set per subscription. `PUT /api/settings` with the old global `fiveHourMax` or `weeklyMax` returns 400, and `/api/overview` and `/api/usage` no longer have a `thresholds` field: each `allowance` entry carries its own `limits`.
 
+API billing limits are set per connection too. `PUT /api/settings` with the old global `apiRunCapUsd` or `apiDailyCapUsd` returns 400, and `/api/usage` has an `apiCaps` entry for each connection with an API key (its `caps`, and `spentTodayUsd`) instead of those two fields. An API-billed agent uses the first key in your order that offers its model and is under its daily limit, so two keys with a $20 daily limit can spend up to $40 a day between them. Each run's budget is its key's per-run limit.
+
 Each `allowance` entry also has a `burndown`. With `burndown.enabled`, the weekly limit Workshop starts agents under is the lower of `limits.weekly` and `burndown.ceiling`, a line that rises through the week to `burndown.target` (100% minus a margin Workshop adjusts each week) at the reset. Agents already under way ignore it: they pause only on the set limits and Claude's own. `ceiling` is computed when it's off too, and is null without a weekly reading. `otherPerHour`, `workshopPerHour` and `duty` are the rates the line is shaped from, and `bound` says which part of the formula set it. `PUT /api/usage/limits/:id` takes `"burndown": true` or `false`; leaving it out keeps the current setting, and anything else returns 400. `/api/usage/history` adds `weeks`, how each closed week ended, and each sample's `ceiling`.
 
 ## Launching
@@ -107,19 +113,28 @@ Each `allowance` entry also has a `burndown`. With `burndown.enabled`, the weekl
 
 ## Tasks
 
-A task is a virtual ticket outside the label workflow: a repository, a title and a description, with agents you start on it by hand, one at a time. Nothing happens automatically on a task: no labels, comments, pull requests or next stage. It stays open until you close it.
+A task is a virtual ticket outside the label workflow: a repository, a title and a description, with agents you start on it by hand, one at a time. Nothing happens automatically on a task: no labels, comments, reviews or next stage, and a pull request only if you ask for one. It stays open until you close it.
 
 - `GET /api/tasks` lists the repositories (`repos`), the agents you can start on a task (`agents`: `task`, `design`, `design-review`, `implement`, `code-review`) and every task (`tasks`: open ones first, then the most recently changed), each with its run count, its `skills` and its `latest` run. `skills` lists the skills Workshop ships (`name` and `description`), which a new task can load.
-- `POST /api/tasks` with `{"repoId": 3, "body": "…", "title": "…", "agent": "task", "browser": false, "skills": ["name"]}` creates a task and starts its first agent, and answers 202 with the task. Only `repoId` and `body` are needed: `title` defaults to the description's first line and `agent` to `task`, a general agent. `browser: true` gives the agent the browser image (Playwright with Chromium). `skills` is an optional list of names from `GET /api/tasks`: every run on the task gets those skills under `.claude/skills/<name>/`, and the task shows them as `skills`. An unknown name is refused with 400, listing the available skills.
+- `POST /api/tasks` with `{"repoId": 3, "body": "…", "title": "…", "agent": "task", "browser": false, "openPullRequest": false, "skills": ["name"]}` creates a task and starts its first agent, and answers 202 with the task. Only `repoId` and `body` are needed: `title` defaults to the description's first line and `agent` to `task`, a general agent. `browser: true` gives the agent the browser image (Playwright with Chromium). `openPullRequest: true` makes Workshop open a pull request for the task's branch (default `false`). `skills` is an optional list of names from `GET /api/tasks`: every run on the task gets those skills under `.claude/skills/<name>/`, and the task shows them as `skills`. An unknown name is refused with 400, listing the available skills.
 - `GET /api/tasks/:id` returns the task with every run on it, oldest first.
 - `POST /api/tasks/:id/runs` with `{"agent": "implement", "prompt": "…", "browser": false}` starts another agent on the task and answers 202 with the run. `prompt` is optional: use it to answer the last agent's questions or say what to do next.
 - `PUT /api/tasks/:id/closed` with `{"closed": true}` closes the task, and `false` reopens it. A closed task can't start agents. Closing is refused with 409 while an agent is working on it.
+- `PUT /api/tasks/:id/open-pull-request` with `{"openPullRequest": true}` turns the task's pull request on or off, and answers with the task. It works on closed tasks too.
+
+```sh
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"openPullRequest": true}' http://localhost:3000/api/tasks/4/open-pull-request
+```
+
+A task has `openPullRequest` and `pullRequestUrl` (the pull request Workshop opened, or `null`).
 
 How it works:
 
 - **Agents start now or not at all.** Like launching a ticket, a task run ignores the operation mode and hours. The chosen agent's model and limits (Agents page), the Claude allowance, the API cap and a free agent host still apply. There's no queue: if one of them blocks the start you get 409 with the reason, for example `Can't start the agent yet: Every agent host is busy or offline.`, and `POST /api/tasks` then stores nothing. When the subscription's usage reading is stale, Workshop reads it first, so the request may take a few seconds longer (up to two minutes if Claude is slow to answer). Disabled repositories can be used too.
 - **Each run sees what came before.** Every run is a new Claude session. Its prompt holds the task's description, then each earlier run's instructions and report (oldest first, up to about 60,000 characters, keeping the newest), then this run's instructions.
-- **Agents share one branch**, `workshop/task-<id>-<title>`, made from the default branch for the first run. Workshop pushes it after a run when it has commits ahead of the base, and never opens a pull request. The Code reviewer pushes nothing. The task's `branchUrl` links to the branch once it's been pushed. Closing a task keeps the branch: merge or delete it on GitHub.
+- **Agents share one branch**, `workshop/task-<id>-<title>`, made from the default branch for the first run. Workshop pushes it after a run when it has commits ahead of the base, and, with `openPullRequest` on, opens or updates a pull request for it. The Code reviewer pushes nothing. The task's `branchUrl` links to the branch once it's been pushed. Closing a task keeps the branch: merge or delete it on GitHub.
+- **The pull request** is opened, or its body updated, after a run that pushes new commits while `openPullRequest` is on. Its title is the task title; its body is the run's summary and tests, and a link back to the task when `WORKSHOP_PUBLIC_URL` is set. Turning the option on doesn't open one for commits already pushed: it opens after the next run that pushes commits. Workshop adds no labels, requests no reviews and never merges it; the ticket sync ignores it. If you close or merge it, the next push opens a new one. Closing the task leaves it open. If the pull request can't be opened (a permission error, for example), the run still succeeds and logs a warning.
 - **Every run's outcome is kept** in its `result`: `outcome` (`done`, `needs_info` or `failed`), `summary` (the agent's report in Markdown, with the answer when the task asked a question), `questions`, `tests` and the Code reviewer's `findings`. A `failed` outcome pushes any commits, then ends the run `failed`. Task runs are kept past the retention period in Settings; only their logs are removed.
 - **Tasks have no media store**, so screenshots an agent takes on a task are not kept.
 - **The description and instructions are stored** and readable with read-only tokens. Don't put long-lived secrets in them. If the agent needs to look at this instance, paste the read-only, 8-hour token from **Give Claude access**.

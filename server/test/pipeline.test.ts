@@ -24,16 +24,16 @@ const { allowanceBlock } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
 const { initCrypto } = await import('../src/crypto.ts');
 const { all, initDb, one, run } = await import('../src/db.ts');
-const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
+const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setApiCaps, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
 const { bus, publish } = await import('../src/events.ts');
 const { activity, appendLog, getRun, readLog, runView } = await import('../src/runs.ts');
-const { createTask, getTask, setTaskClosed, taskView, taskViews } = await import('../src/tasks.ts');
+const { createTask, getTask, setTaskClosed, taskPrBody, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
 const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
-const { pushMessage } = await import('../src/scheduler/merge.ts');
+const { cleanUpClosedIssue, pushMessage } = await import('../src/scheduler/merge.ts');
 const { getSettings, saveSettings } = await import('../src/settings.ts');
 const { label } = await import('../src/workflow/labels.ts');
 /** The repository a ticket belongs to, for runs inserted by hand. */
@@ -142,9 +142,11 @@ beforeEach(() => {
     reviewFeedback: async () => [],
     listPullRequests: async () => [],
     approvedBy: vi.fn(async () => null),
+    isOwnUpdate: vi.fn(async () => false),
     readFolder: vi.fn(async () => null),
     findPullRequest: vi.fn(async () => null),
     openPullRequest: vi.fn(async () => ({ number: 7, url: 'https://github.com/me/app/pull/7' })),
+    updatePullRequest: vi.fn(async () => {}),
     commentOnPullRequest: vi.fn(async () => {}),
     closePullRequest: vi.fn(async () => {}),
     deleteBranch: vi.fn(async () => {}),
@@ -675,6 +677,19 @@ describe('runner', () => {
       const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'api' })!;
       expect((await settle(id)).status).toBe('succeeded');
       expect(state.killedAt).toBe(-1);
+    });
+
+    it("gives an API-billed run its connection's per-run budget", async () => {
+      setApiCaps(ids.model, { perRunUsd: 2.5, dailyUsd: 20 });
+      try {
+        const { env } = killable([DONE]);
+        fake.env = env;
+        const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing: 'api' })!;
+        await settle(id);
+        expect(env.spec('run')!.env).toMatchObject({ MAX_BUDGET_USD: '2.5' });
+      } finally {
+        setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 20 });
+      }
     });
 
     it('stops anyway after the grace period when a tool call stays open', async () => {
@@ -2906,6 +2921,51 @@ describe('subscription order', () => {
     expect(pick()).toMatchObject({ modelConnectionId: first, blockedBy: null });
     run('DELETE FROM connections WHERE id = ?', first);
     expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+  });
+
+  describe('API keys and their daily limits', () => {
+    const spend = (conn: number, usd: number) =>
+      run(
+        "INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, cost_usd, started_at) VALUES (?, 1, 1, 'implement', 'normal', 1, ?, ?, 'm', 'api', 'succeeded', ?, ?)",
+        `spend-${conn}-${usd}`,
+        ids.env,
+        conn,
+        usd,
+        Date.now(),
+      );
+    beforeEach(() => {
+      fake.models.billing = () => ['subscription', 'api'];
+      updateAgent('implement', { billing: 'api' });
+      setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 10 });
+      setApiCaps(second, { perRunUsd: 5, dailyUsd: 10 });
+    });
+    afterEach(() => {
+      run("DELETE FROM runs WHERE id LIKE 'spend-%'");
+      fake.models.billing = () => ['subscription'];
+      updateAgent('implement', { billing: 'subscription' });
+    });
+
+    it('uses the first key while it is under its own limit', () => {
+      spend(second, 50); // another key's spend doesn't count against the first
+      expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
+    });
+
+    it('moves on to the next key once the first reaches its limit', () => {
+      spend(ids.model, 10);
+      expect(pick()).toMatchObject({ modelConnectionId: second, blockedBy: null });
+    });
+
+    it('gives the first key\'s reason when every key is over its limit', () => {
+      spend(ids.model, 12);
+      spend(second, 11);
+      expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: "Claude's API spend today $12.00 reached its $10 daily limit" });
+    });
+
+    it('holds every key with a limit of nothing', () => {
+      setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 0 });
+      setApiCaps(second, { perRunUsd: 5, dailyUsd: 0 });
+      expect(pick().blockedBy).toMatch(/daily limit$/);
+    });
   });
 
   it('uses a subscription with unknown usage in its place', () => {
@@ -5388,7 +5448,7 @@ describe('tasks', () => {
   const pushed = (report: object, res = done()) => ({ prepare: ['ok'], run: [RATE, res], publish: [line(report)] });
   const fresh = () => recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
   const logOf = (id: string) => readLog(id).filter((e) => e.step === 'workshop').map((e) => e.text);
-  const create = (p: { agent?: AgentName; browser?: boolean; skills?: string[] } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, skills: p.skills ?? [] });
+  const create = (p: { agent?: AgentName; browser?: boolean; openPr?: boolean; skills?: string[] } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, openPullRequest: p.openPr ?? false, skills: p.skills ?? [] });
   const runsOf = (taskId: number) => all<{ id: string }>('SELECT id FROM runs WHERE task_id = ? ORDER BY started_at, rowid', taskId).map((r) => r.id);
   const setLimitsSlots = (slots: number) => run("UPDATE connections SET config = json_set(config, '$.slots', ?) WHERE id = ?", slots, ids.env);
   const follow = (taskId: number, agent: AgentName, prompt: string | null = null, browser = false) => startTaskRun({ task: getTask(taskId)!, agent, prompt, browser });
@@ -5497,6 +5557,104 @@ describe('tasks', () => {
     });
     expect(taskView(taskId)).toMatchObject({ branchUrl: `https://github.com/me/app/tree/${task.branch}`, closed: false, body: BODY, runs: [{ id }], latest: { id } });
     expect(one('SELECT repo, agent, ticket FROM spend WHERE run_id = ?', id)).toEqual({ repo: 'me/app', agent: 'task', ticket: null });
+  });
+
+  describe('pull request', () => {
+    const pr = (state: 'open' | 'closed' | 'merged') => async () => ({ number: 7, url: 'https://github.com/me/app/pull/7', state, headSha: 'x', mergeable: 'clean' as const, decision: null });
+    const push = { before: '', after: 'def5678', ahead: 1 };
+
+    it('opens one pull request when a run pushes commits, and shows its link', async () => {
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create({ openPr: true });
+      await settle(runsOf(taskId)[0]);
+      const task = getTask(taskId)!;
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(1);
+      const [, opened] = fake.vcs.openPullRequest.mock.calls[0];
+      expect(opened).toMatchObject({ branch: task.branch, title: TITLE });
+      expect(opened.body).toContain('Fixed the host count.');
+      expect(opened.body).toContain('**Tests:** npm test: 3 passed');
+      expect(opened.body).toContain("Workshop doesn't review or merge it");
+      expect(task).toMatchObject({ pr_number: 7, pr_url: 'https://github.com/me/app/pull/7' });
+      expect(taskView(taskId)).toMatchObject({ openPullRequest: true, pullRequestUrl: 'https://github.com/me/app/pull/7' });
+      expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+      expect(fake.tickets.comment).not.toHaveBeenCalled();
+      expect(fake.vcs.requestReview).not.toHaveBeenCalled();
+    });
+
+    it('updates its body on a later push instead of opening another', async () => {
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create({ openPr: true });
+      await settle(runsOf(taskId)[0]);
+      fake.vcs.pullRequestState = pr('open');
+      fake.env = new FakeEnv(pushed({ before: 'def5678', after: 'aaa1111', ahead: 2 }, done({ summary: 'Also fixed the slot count.' })));
+      await settle(await follow(taskId, 'implement'));
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(1);
+      expect(fake.vcs.updatePullRequest).toHaveBeenCalledWith(expect.anything(), 7, expect.stringContaining('Also fixed the slot count.'));
+    });
+
+    it('opens a new one when the stored one was merged', async () => {
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create({ openPr: true });
+      await settle(runsOf(taskId)[0]);
+      fake.vcs.pullRequestState = pr('merged');
+      fake.vcs.openPullRequest.mockResolvedValueOnce({ number: 9, url: 'https://github.com/me/app/pull/9' });
+      fake.env = new FakeEnv(pushed({ before: 'def5678', after: 'aaa1111', ahead: 2 }));
+      await settle(await follow(taskId, 'implement'));
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(2);
+      expect(fake.vcs.updatePullRequest).not.toHaveBeenCalled();
+      expect(getTask(taskId)).toMatchObject({ pr_number: 9, pr_url: 'https://github.com/me/app/pull/9' });
+    });
+
+    it('opens none when nothing was pushed', async () => {
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      await settle(runsOf(await create({ openPr: true }))[0]);
+      fake.env = new FakeEnv(pushed({ before: 'abc', after: 'abc', ahead: 3 }));
+      const taskId = await create({ openPr: true });
+      await settle(runsOf(taskId)[0]);
+      expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+      expect(getTask(taskId)!.pr_url).toBeNull();
+    });
+
+    it('opens none with the option off', async () => {
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create();
+      await settle(runsOf(taskId)[0]);
+      expect(fake.vcs.openPullRequest).not.toHaveBeenCalled();
+      expect(taskView(taskId)).toMatchObject({ openPullRequest: false, pullRequestUrl: null });
+    });
+
+    it('retries a temporary GitHub error without pushing again or opening two', async () => {
+      failOnce(fake.vcs.openPullRequest, Object.assign(new Error(''), { status: 502 }));
+      const env = new FakeEnv(pushed(push));
+      fake.env = env;
+      const taskId = await create({ openPr: true });
+      const id = runsOf(taskId)[0];
+      expect((await deferred(id)).status).toBe('publishing');
+      fake.vcs.openPullRequest.mockImplementation(async () => ({ number: 7, url: 'https://github.com/me/app/pull/7' }));
+      due(id);
+      reattachRuns();
+      expect(await settle(id)).toMatchObject({ status: 'succeeded' });
+      expect(env.started.filter((x: StepSpec) => x.cmd[0] === 'publish')).toHaveLength(1);
+      expect(fake.vcs.openPullRequest).toHaveBeenCalledTimes(2);
+      expect(getTask(taskId)!.pr_number).toBe(7);
+    });
+
+    it('keeps the run succeeded and warns when the pull request is refused', async () => {
+      failOnce(fake.vcs.openPullRequest, Object.assign(new Error('Resource not accessible'), { status: 403 }));
+      fake.env = new FakeEnv(pushed(push));
+      const taskId = await create({ openPr: true });
+      const id = runsOf(taskId)[0];
+      expect(await settle(id)).toMatchObject({ status: 'succeeded', error: null });
+      expect(readLog(id).some((l) => l.text.includes("couldn't open the pull request") && l.text.includes('Resource not accessible'))).toBe(true);
+      expect(getTask(taskId)!.pr_url).toBeNull();
+    });
+
+    it('builds the body with a link back to the task only when the public URL is known', () => {
+      expect(taskPrBody({ id: 4 }, { summary: 'Did it.' }, null)).toBe("Did it.\n\n---\n_Opened by Workshop for task 4. Workshop doesn't review or merge it._");
+      expect(taskPrBody({ id: 4 }, { summary: 'Did it.', tests: 'ok' }, 'https://w.example/')).toBe(
+        "Did it.\n\n**Tests:** ok\n\n---\n_Opened by Workshop for [task 4](https://w.example/tasks/4). Workshop doesn't review or merge it._",
+      );
+    });
   });
 
   it("gives a follow-up the earlier runs' reports and questions, with that agent's settings, on the same branch", async () => {
@@ -5664,7 +5822,7 @@ describe('tasks', () => {
     });
 
     it('refuses an unknown repository and agents that are not for tasks', async () => {
-      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, skills: [] })).rejects.toThrow('Repository not found.');
+      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false, skills: [] })).rejects.toThrow('Repository not found.');
       await expect(create({ agent: 'classifier' })).rejects.toThrow('Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.');
     });
 
@@ -5700,7 +5858,7 @@ describe('tasks', () => {
     const configure = (cfg: object) => run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, ...cfg }), ids.env);
     /** A run holding the host's standard slot, so a standard run has to borrow the large one. */
     const occupyStandard = () => {
-      const other = createTask({ repoId: 1, title: 'Occupant', body: 'Busy.', skills: [] });
+      const other = createTask({ repoId: 1, title: 'Occupant', body: 'Busy.', openPr: false, skills: [] });
       run("INSERT INTO runs (id, task_id, repo_id, agent, attempt, environment_id, size, slot, model, billing, status, started_at) VALUES ('busy-standard', ?, 1, 'task', 1, ?, 'standard', 'standard', 'm', 'subscription', 'running', 0)", other.id, ids.env);
     };
     const original = () => getTicket(1)!.labels;
@@ -5874,7 +6032,7 @@ describe('tasks', () => {
 
   it('resumes after a usage limit while Workshop is paused', async () => {
     saveSettings({ mode: 'paused' });
-    const task = createTask({ repoId: 1, title: TITLE, body: BODY, skills: [] });
+    const task = createTask({ repoId: 1, title: TITLE, body: BODY, openPr: false, skills: [] });
     run(
       `INSERT INTO runs (id, ticket_id, task_id, repo_id, agent, attempt, environment_id, model_connection_id, model, billing, status, step, volume, resets_at, pause_reason, started_at)
        VALUES ('task-paused', NULL, ?, 1, 'task', 1, ?, ?, 'claude-opus-5-5', 'subscription', 'paused', 'run', 'v', ?, 'limit', 0)`,
@@ -5890,7 +6048,7 @@ describe('tasks', () => {
   });
 
   it('cleanup past retention deletes a ticket run but keeps a task run without its log', async () => {
-    const task = createTask({ repoId: 1, title: TITLE, body: BODY, skills: [] });
+    const task = createTask({ repoId: 1, title: TITLE, body: BODY, openPr: false, skills: [] });
     const old = Date.now() - 400 * 86400_000;
     run(`INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at) VALUES ('old-ticket', 1, 1, 'implement', 1, 'm', 'subscription', 'succeeded', ?, ?)`, old, old);
     run(`INSERT INTO runs (id, task_id, repo_id, agent, attempt, model, billing, status, started_at, ended_at, result) VALUES ('old-task', ?, 1, 'task', 1, 'm', 'subscription', 'succeeded', ?, ?, ?)`, task.id, old, old, JSON.stringify({ outcome: 'done', summary: 'Answer.' }));
@@ -6115,7 +6273,7 @@ describe('outside pull requests', () => {
     listing(pull());
     approve(null);
     await syncRepo(repo());
-    expect(fake.vcs.approvedBy).toHaveBeenCalledWith(expect.anything(), 40, 'aaa', getSettings().authors);
+    expect(fake.vcs.approvedBy).toHaveBeenCalledWith(expect.anything(), 40, ['aaa'], getSettings().authors);
     expect(row()).toBeUndefined();
     expect(fake.tickets.setLabels).not.toHaveBeenCalled();
   });
@@ -6168,6 +6326,15 @@ describe('outside pull requests', () => {
     expect(fake.vcs.approvedBy).not.toHaveBeenCalled();
   });
 
+  it("never imports a task's pull request", async () => {
+    listing(pull({ headRef: 'workshop/task-3-plan-x', headRepo: null, author: 'me' }));
+    approve('me');
+    await syncRepo(repo());
+    expect(row()).toBeUndefined();
+    expect(fake.vcs.approvedBy).not.toHaveBeenCalled();
+    expect(fake.tickets.setLabels).not.toHaveBeenCalled();
+  });
+
   it("reads reviews again only when the pull request changed", async () => {
     listing(pull());
     approve('me');
@@ -6184,32 +6351,191 @@ describe('outside pull requests', () => {
     expect(one<any>('SELECT pr_status FROM tickets WHERE id = 1').pr_status).toBeNull();
   });
 
-  describe('guard until outside pull requests are merged through the API', () => {
-    const insert = (prStatus: string | null) =>
+  describe('merging outside pull requests', () => {
+    const insert = (prStatus: string | null = null, over: { head_repo?: string | null; maintainer_can_modify?: number } = {}) =>
       run(
-        `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, pr_status, head_repo, approved_sha, approved_by)
-         VALUES (1, 40, 'Fix a typo', '', 'u', 'friend', 'open', ?, '2026-10-13T00:00:00Z', 'pr', 'fix-typo', 40, ?, 'friend/app', 'aaa', 'me')`,
+        `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, pr_status, head_repo, maintainer_can_modify, approved_sha, reviewed_sha, approved_by)
+         VALUES (1, 40, 'Fix a typo', '', 'u', 'friend', 'open', ?, '2026-10-13T00:00:00Z', 'pr', 'fix-typo', 40, ?, ?, ?, 'aaa', 'aaa', 'me')`,
         JSON.stringify([MERGE]),
         prStatus,
+        over.head_repo === undefined ? 'friend/app' : over.head_repo,
+        over.maintainer_can_modify ?? 0,
       );
-    const blocked = "Workshop doesn't merge pull requests from other people yet";
+    const state = (over: object = {}) => {
+      fake.vcs.pullRequestState = vi.fn(async () => ({ number: 40, url: 'u', state: 'open', headSha: 'aaa', mergeable: 'clean', decision: null, ...over }));
+    };
+    const id = () => one<any>('SELECT id FROM tickets WHERE number = 40')?.id;
+    const blocked = "Workshop's Merge agent doesn't resolve conflicts on pull requests from other people yet";
+    beforeEach(() => {
+      saveSettings({ mode: 'always' });
+      state();
+      fake.vcs.approvedBy = vi.fn(async () => 'me');
+      fake.vcs.isOwnUpdate = vi.fn(async () => false);
+      fake.vcs.merge = vi.fn(async () => ({ merged: true }));
+      fake.vcs.updateBranch = vi.fn(async () => {});
+      fake.vcs.requestReview = vi.fn(async () => {});
+      fake.vcs.commentOnPullRequest = vi.fn(async () => {});
+      fake.vcs.deleteBranch = vi.fn(async () => {});
+      fake.tickets.close = vi.fn(async () => {});
+      fake.tickets.comment = vi.fn(async () => {});
+      fake.tickets.setLabels.mockClear();
+    });
+    afterEach(() => run("UPDATE repos SET merge_without_review = 0"));
+    const untouched = () => {
+      expect(fake.vcs.deleteBranch).not.toHaveBeenCalled();
+      expect(fake.tickets.close).not.toHaveBeenCalled();
+      expect(fake.tickets.comment).not.toHaveBeenCalled();
+    };
 
-    it.each([[null], ['conflict'], ['approved']])('neither merges nor starts an agent (pr_status %s)', async (status) => {
-      for (const selection of ['all', 'nominated']) {
-        run('UPDATE repos SET selection = ?', selection);
-        insert(status);
-        const id = one<any>('SELECT id FROM tickets WHERE number = 40').id;
-        fake.vcs.merge = vi.fn(async () => ({ merged: true }));
-        fake.vcs.updateBranch = vi.fn(async () => {});
-        await mergeApproved(false);
-        expect(fake.vcs.merge).not.toHaveBeenCalled();
-        expect(fake.vcs.updateBranch).not.toHaveBeenCalled();
-        expect(buildQueue().find((c) => c.ticket.id === id)).toMatchObject({ blockedBy: blocked });
-        expect(() => launchNow(id)).toThrow(`Can't start an agent yet: ${blocked}.`);
+    it.each([['all'], ['nominated']])('merges a clean one pinned to the approved commit and leaves the branch alone (%s)', async (selection) => {
+      run('UPDATE repos SET selection = ?', selection);
+      insert();
+      await mergeApproved(false);
+      expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 40, 'aaa');
+      expect(row()).toMatchObject({ state: 'closed', pr_status: 'merged' });
+      expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], expect.arrayContaining([MERGE]));
+      untouched();
+      // A merged row survives the next sync.
+      listing();
+      await syncRepo(repo());
+      expect(row()).toMatchObject({ pr_status: 'merged' });
+    });
+
+    it('does nothing more for a pull request merged elsewhere, and leaves the branch alone', async () => {
+      insert();
+      state({ state: 'merged' });
+      await mergeApproved(false);
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(row()).toMatchObject({ state: 'closed', pr_status: 'merged' });
+      untouched();
+    });
+
+    it("doesn't merge a head that moved since approval", async () => {
+      insert();
+      state({ headSha: 'bbb' });
+      await mergeApproved(false);
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(row()).toBeUndefined();
+      expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+    });
+
+    it("trusts Workshop's own update of the approved commit", async () => {
+      insert();
+      state({ headSha: 'bbb' });
+      fake.vcs.isOwnUpdate = vi.fn(async () => true);
+      await mergeApproved(false);
+      expect(fake.vcs.isOwnUpdate).toHaveBeenCalledWith(expect.anything(), 'bbb', 'aaa');
+      expect(fake.vcs.approvedBy).toHaveBeenCalledWith(expect.anything(), 40, ['aaa', 'bbb'], getSettings().authors);
+      expect(fake.vcs.merge).toHaveBeenCalledWith(expect.anything(), 40, 'bbb');
+      expect(row()).toMatchObject({ approved_sha: 'bbb', reviewed_sha: 'aaa' });
+    });
+
+    it.each([[null, 0], ['friend/app', 1]])('updates a branch that is behind when it can (head repo %s, maintainer edits %s)', async (head_repo, edits) => {
+      insert(null, { head_repo, maintainer_can_modify: edits });
+      state({ mergeable: 'behind' });
+      await mergeApproved(false);
+      expect(fake.vcs.updateBranch).toHaveBeenCalledWith(expect.anything(), 40, 'aaa');
+      expect(fake.vcs.commentOnPullRequest).not.toHaveBeenCalled();
+      expect(row()).toMatchObject({ pr_status: 'behind' });
+    });
+
+    it('asks a fork without maintainer edits to update, once', async () => {
+      insert();
+      state({ mergeable: 'behind' });
+      await mergeApproved(false);
+      await mergeApproved(false);
+      expect(fake.vcs.updateBranch).not.toHaveBeenCalled();
+      expect(fake.vcs.commentOnPullRequest).toHaveBeenCalledTimes(1);
+      expect(row()).toMatchObject({ update_requested_sha: 'aaa' });
+    });
+
+    it('asks once when the update is refused', async () => {
+      insert(null, { maintainer_can_modify: 1 });
+      state({ mergeable: 'behind' });
+      fake.vcs.updateBranch = vi.fn(async () => {
+        throw new Error('Resource not accessible by integration');
+      });
+      await mergeApproved(false);
+      expect(fake.vcs.commentOnPullRequest).toHaveBeenCalledTimes(1);
+    });
+
+    it("doesn't ask the contributor for a review, or move back, when blocked", async () => {
+      insert();
+      state({ mergeable: 'blocked', decision: null });
+      await mergeApproved(false);
+      expect(fake.vcs.requestReview).not.toHaveBeenCalled();
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(JSON.parse(row().labels)).toEqual([MERGE]);
+    });
+
+    it.each([[0], [1]])('drops the row when changes were requested (merge without review %s)', async (without) => {
+      run('UPDATE repos SET merge_without_review = ?', without);
+      insert();
+      fake.vcs.approvedBy = vi.fn(async () => null);
+      await mergeApproved(false);
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(row()).toBeUndefined();
+      expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+    });
+
+    it('waits on a conflict and starts no agent', async () => {
+      insert();
+      state({ mergeable: 'conflict' });
+      await mergeApproved(false);
+      expect(row()).toMatchObject({ pr_status: 'conflict' });
+      expect(fake.vcs.merge).not.toHaveBeenCalled();
+      expect(buildQueue().find((c) => c.ticket.id === id())).toMatchObject({ blockedBy: blocked });
+      expect(() => launchNow(id())).toThrow(`Can't start an agent yet: ${blocked}.`);
+      allocate(getSettings(), Date.now());
+      expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
+    });
+
+    it('drops the row without touching issues when the pull request was closed', async () => {
+      insert();
+      state({ state: 'closed' });
+      await mergeApproved(false);
+      expect(row()).toBeUndefined();
+      expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 40, [], [MERGE]);
+      untouched();
+      insert();
+      await cleanUpClosedIssue(getTicket(id())!);
+      expect(row()).toBeUndefined();
+      expect(fake.vcs.closePullRequest).not.toHaveBeenCalled();
+      untouched();
+    });
+
+    it('keeps a head Workshop updated through sync, and drops an unknown one', async () => {
+      listing(pull());
+      approve('me');
+      await syncRepo(repo());
+      listing(pull({ headSha: 'bbb', labels: [MERGE], updatedAt: '2026-10-13T02:00:00Z' }));
+      fake.vcs.isOwnUpdate = vi.fn(async () => true);
+      await syncRepo(repo());
+      expect(row()).toMatchObject({ approved_sha: 'bbb', reviewed_sha: 'aaa' });
+      expect(fake.vcs.approvedBy).toHaveBeenLastCalledWith(expect.anything(), 40, ['aaa', 'bbb'], getSettings().authors);
+      listing(pull({ headSha: 'ccc', labels: [MERGE], updatedAt: '2026-10-13T03:00:00Z' }));
+      fake.vcs.isOwnUpdate = vi.fn(async () => false);
+      await syncRepo(repo());
+      expect(row()).toBeUndefined();
+    });
+
+    it("waits its turn in the repository's merge lane", () => {
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, pr_status, updated_at) VALUES (1, 41, 'T', '', 'u', 'me', 'open', ?, 'conflict', '2026-10-12T00:00:00Z')", JSON.stringify([MERGE, label.size('s')]));
+      const first = one<any>('SELECT id FROM tickets WHERE number = 41').id;
+      insert('conflict');
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model, billing, status, started_at) VALUES ('lane', ?, 1, 'merge', 'normal', 1, 1, 'm', 'subscription', 'running', ?)", first, Date.now());
+      try {
+        const queued = () => buildQueue().find((c) => c.ticket.id === id())!;
+        expect(queued().blockedBy).toBe('Waits for #41 to merge first, so its conflicts are resolved once');
         allocate(getSettings(), Date.now());
-        expect(all('SELECT * FROM runs WHERE ticket_id = ?', id)).toEqual([]);
-        expect(ticketView(getTicket(id)!, getRepo(1)!)).toMatchObject({ kind: 'pr', headRepo: 'friend/app', approvedSha: 'aaa', next: expect.not.stringContaining('Not nominated') });
-        run('DELETE FROM tickets WHERE id = ?', id);
+        expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
+        run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = 'lane'", Date.now() - 31 * 60_000);
+        expect(queued().blockedBy).toBe(blocked);
+        allocate(getSettings(), Date.now());
+        expect(all('SELECT * FROM runs WHERE ticket_id = ?', id())).toEqual([]);
+      } finally {
+        run("DELETE FROM runs WHERE id = 'lane'");
+        run('DELETE FROM tickets WHERE number = 41');
       }
     });
   });

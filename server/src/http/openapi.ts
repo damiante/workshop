@@ -17,7 +17,7 @@ const enumOf = (...values: string[]): Schema => ({ type: 'string', enum: values 
 const schemas: Record<string, Schema> = {
   Error: object({ error: str }),
   Ok: object({ ok: bool }),
-  Mode: enumOf('paused', 'scheduled', 'always'),
+  Mode: enumOf('paused', 'always'),
   TicketOrder: enumOf('updated-asc', 'updated-desc', 'created-asc', 'created-desc'),
   Billing: enumOf('subscription', 'api'),
   Stage: enumOf('design', 'design-review', 'implement', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'),
@@ -28,11 +28,6 @@ const schemas: Record<string, Schema> = {
     mode: ref('Mode'),
     ticketOrder: ref('TicketOrder'),
     timezone: str,
-    days: array(int),
-    start: str,
-    end: str,
-    apiRunCapUsd: num,
-    apiDailyCapUsd: num,
     pollMinutes: int,
     authors: array(str),
     retentionDays: int,
@@ -70,11 +65,12 @@ const schemas: Record<string, Schema> = {
     limits: ref('Limits'),
     burndown: ref('Burndown'),
   }),
+  ApiCaps: object({ perRunUsd: num, dailyUsd: num }),
+  ApiCapView: object({ connectionId: int, connectionName: str, caps: ref('ApiCaps'), spentTodayUsd: num }),
   Usage: object({
     allowance: array(ref('AllowanceView')),
     apiSpendTodayUsd: num,
-    apiRunCapUsd: num,
-    apiDailyCapUsd: num,
+    apiCaps: array(ref('ApiCapView')),
   }),
   SpendTotals: object({ runs: int, inputTokens: int, outputTokens: int, costUsd: num }),
   LifetimeSpend: object({
@@ -236,6 +232,8 @@ const schemas: Record<string, Schema> = {
     branch: { ...str, description: 'The branch every agent on the task shares, workshop/task-<id>-<title>.' },
     branchUrl: { ...nullable(str), description: 'Set once Workshop pushed the branch with commits on it.' },
     skills: { ...array(str), description: 'The names of the shipped skills every run on the task loads.' },
+    openPullRequest: { ...bool, description: 'Workshop opens or updates a pull request when a run pushes commits.' },
+    pullRequestUrl: { ...nullable(str), description: 'The pull request Workshop opened for the branch, if any.' },
     createdAt: int,
     updatedAt: int,
     runs: { ...int, description: 'How many agents have run on the task.' },
@@ -249,6 +247,8 @@ const schemas: Record<string, Schema> = {
     branch: str,
     branchUrl: nullable(str),
     skills: array(str),
+    openPullRequest: bool,
+    pullRequestUrl: nullable(str),
     createdAt: int,
     updatedAt: int,
     latest: nullable(ref('RunView')),
@@ -347,7 +347,6 @@ const schemas: Record<string, Schema> = {
   }),
   Overview: object({
     mode: ref('Mode'),
-    withinHours: bool,
     allowance: array(ref('AllowanceView')),
     running: array(ref('RunView')),
     publishWaiting: array(ref('RunView')),
@@ -360,7 +359,6 @@ const schemas: Record<string, Schema> = {
   }),
   StatusSummary: object({
     mode: ref('Mode'),
-    withinHours: bool,
     allowance: array(ref('AllowanceView')),
     openAlerts: int,
   }),
@@ -430,14 +428,23 @@ function operation(method: string, op: Op) {
 
 const paths: Record<string, Record<string, Op>> = {
   '/overview': { get: { summary: 'Status: mode, running agents, the front of the queue, hosts, allowance and open alerts.', ok: ref('Overview') } },
-  '/status': { get: { summary: 'Mode, operating hours, Claude allowance and the number of open alerts: what the top bar and sidebar show.', ok: ref('StatusSummary') } },
-  '/usage': { get: { summary: 'Claude allowance and limits per subscription, and today\'s API spend against the caps.', ok: ref('Usage') } },
+  '/status': { get: { summary: 'Mode, Claude allowance and the number of open alerts: what the top bar and sidebar show.', ok: ref('StatusSummary') } },
+  '/usage': { get: { summary: 'Claude allowance and limits per subscription, and today\'s API spend against each API key\'s limits.', ok: ref('Usage') } },
   '/usage/limits/{connectionId}': {
     put: {
       summary: "Changes a Claude subscription's 5-hour and weekly limits (percentages, 0 to 100) and whether its weekly limit follows the burndown. Send only the ones to change.",
       params: ['connectionId'],
       body: { type: 'object', properties: { ...(schemas.Limits as { properties: Record<string, Schema> }).properties, burndown: bool } },
       ok: ref('AllowanceView'),
+      errors: [400, 403, 404],
+    },
+  },
+  '/usage/api-caps/{connectionId}': {
+    put: {
+      summary: "Changes the limits on an API key's runs: per run and per day, in US dollars. Send only the ones to change.",
+      params: ['connectionId'],
+      body: { type: 'object', properties: (schemas.ApiCaps as { properties: Record<string, Schema> }).properties },
+      ok: ref('ApiCapView'),
       errors: [400, 403, 404],
     },
   },
@@ -546,7 +553,7 @@ const paths: Record<string, Record<string, Op>> = {
   '/tickets/{id}/bypass-limits': {
     put: {
       summary:
-        'Lets this ticket\'s agents start, run and resume past your subscription usage limits for its whole lifecycle, or removes that. Send { "bypassLimits": true | false }. Limits Claude reports, the API daily cap, mode and hours still apply. Cleared when the ticket closes.',
+        'Lets this ticket\'s agents start, run and resume past your subscription usage limits for its whole lifecycle, or removes that. Send { "bypassLimits": true | false }. Limits Claude reports, the API key\'s daily limit, mode and hours still apply. Cleared when the ticket closes.',
       params: ['id'],
       body: object({ bypassLimits: bool }),
       ok: ref('TicketView'),
@@ -581,8 +588,8 @@ const paths: Record<string, Record<string, Op>> = {
     get: { summary: 'Every repository a task can use, the agents you can start on one, and every task: open ones first, then the most recently changed.', ok: ref('TasksView') },
     post: {
       summary:
-        "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; no pull request is opened. Takes optional skills, which every run on the task loads; an unknown skill name is refused (400) with the available names. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) rather than queuing it, with nothing stored. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
-      body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool, skills: { ...array(str), description: 'Names of shipped skills (see GET /tasks) that every run on the task loads. An unknown name is refused (400).' } }, ['repoId', 'body']),
+        "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; it opens a pull request only when openPullRequest is set. Takes optional skills, which every run on the task loads; an unknown skill name is refused (400) with the available names. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) rather than queuing it, with nothing stored. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
+      body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool, openPullRequest: bool, skills: { ...array(str), description: 'Names of shipped skills (see GET /tasks) that every run on the task loads. An unknown name is refused (400).' } }, ['repoId', 'body']),
       status: '202',
       ok: ref('TaskView'),
       errors: [400, 403, 404, 409],
@@ -607,6 +614,15 @@ const paths: Record<string, Record<string, Op>> = {
       body: object({ closed: bool }),
       ok: ref('TaskView'),
       errors: [400, 403, 404, 409],
+    },
+  },
+  '/tasks/{id}/open-pull-request': {
+    put: {
+      summary: "Turns the task's pull request on or off. When it's on, a run that pushes new commits opens a pull request for the branch, or updates the one Workshop opened. Turning it on doesn't open one for commits already pushed.",
+      params: ['id'],
+      body: object({ openPullRequest: bool }),
+      ok: ref('TaskView'),
+      errors: [400, 403, 404],
     },
   },
   '/ticket-totals': { get: { summary: 'One line per ticket agents have worked on, finished ones included: what its runs added up to and its final diff. Newest work first.', ok: array(ref('TicketTotals')) } },

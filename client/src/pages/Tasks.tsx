@@ -32,6 +32,15 @@ export function BrowserBox({ checked, onChange }: { checked: boolean; onChange: 
   );
 }
 
+export function PullRequestBox({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+  return (
+    <label className="row" style={{ gap: 6, flexWrap: 'nowrap', alignItems: 'baseline' }}>
+      <input type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+      <span>Open a pull request when an agent pushes commits</span>
+    </label>
+  );
+}
+
 function TaskTable({ tasks, now }: { tasks: TaskSummary[]; now: number }) {
   return (
     <div className="table-wrap">
@@ -90,6 +99,7 @@ export function Tasks() {
   const [agent, setAgent] = useState<AgentName>('task');
   const [browser, setBrowser] = useState(false);
   const [skills, setSkills] = useState<string[]>([]);
+  const [openPr, setOpenPr] = useState(false);
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   if (!data) return <ErrorNote error={error} />;
@@ -101,7 +111,7 @@ export function Tasks() {
     setStarting(true);
     setProblem(null);
     localStorage.setItem(REPO_KEY, repoId);
-    api<TaskView>('/tasks', { body: { repoId: Number(repoId), title: title.trim() || undefined, body, agent, browser, skills: skills.filter((s) => data.skills.some((k) => k.name === s)) } })
+    api<TaskView>('/tasks', { body: { repoId: Number(repoId), title: title.trim() || undefined, body, agent, browser, openPullRequest: openPr, skills: skills.filter((s) => data.skills.some((k) => k.name === s)) } })
       .then((task) => navigate(`/tasks/${task.id}`), (err: Error) => setProblem(err.message))
       .finally(() => setStarting(false));
   };
@@ -149,6 +159,7 @@ export function Tasks() {
                 ))}
               </fieldset>
             )}
+            <PullRequestBox checked={openPr} onChange={setOpenPr} />
             <ErrorNote error={problem} />
             <div className="row">
               <button type="submit" className="primary" disabled={starting || !body.trim()}>
@@ -157,7 +168,7 @@ export function Tasks() {
             </div>
             <p className="small muted">
               Starts now on a free agent host with that agent's model and limits (<Link to="/agents">Agents</Link> page). Agents on a task share a new branch, which Workshop pushes
-              when it has commits; no pull request is opened. Workshop keeps the description and instructions with the task, where read-only API tokens can see them, so don't
+              when it has commits, and opens a pull request for if you ask it to. Workshop doesn't review or merge that pull request. Workshop keeps the description and instructions with the task, where read-only API tokens can see them, so don't
               paste long-lived secrets.
             </p>
           </form>

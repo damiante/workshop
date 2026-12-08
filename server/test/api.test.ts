@@ -9,7 +9,7 @@ import { initCrypto, totp } from '../src/crypto.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { all, initDb, MIGRATIONS, one, run } from '../src/db.ts';
 import { mediaDir } from '../src/media.ts';
-import { createConnection } from '../src/providers/index.ts';
+import { createConnection, getConnection } from '../src/providers/index.ts';
 import { publish } from '../src/events.ts';
 import { appendLog, readLog } from '../src/runs.ts';
 import { getSettings, saveSettings } from '../src/settings.ts';
@@ -80,9 +80,16 @@ describe('authenticated API', () => {
     const bad = await request(app).put('/api/settings').set('cookie', cookie).send({ timezone: 'Mars/Olympus' });
     expect(bad.status).toBe(400);
     expect(bad.body.error).toMatch(/isn't a time zone/);
-    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ start: '25:00' })).status).toBe(400);
-    const ok = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'scheduled', start: '22:00', end: '07:00', authors: ['@Damiante'] });
-    expect(ok.body).toMatchObject({ mode: 'scheduled', start: '22:00', end: '07:00', authors: ['Damiante'] });
+    const scheduled = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'scheduled' });
+    expect(scheduled.status).toBe(400);
+    expect(scheduled.body.error).toBe('Unknown operation mode.');
+    const hours = await request(app).put('/api/settings').set('cookie', cookie).send({ start: '22:00' });
+    expect(hours.status).toBe(400);
+    expect(hours.body.error).toBe('Operating hours are set per agent host now: PUT /api/hosts/:id/schedule.');
+    const ok = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'always', authors: ['@Damiante'] });
+    expect(ok.body).toMatchObject({ mode: 'always', authors: ['Damiante'] });
+    const got = (await request(app).get('/api/settings').set('cookie', cookie)).body;
+    for (const key of ['days', 'start', 'end']) expect(got).not.toHaveProperty(key);
   });
 
   it('validates and saves the ticket order', async () => {
@@ -477,6 +484,112 @@ describe('usage limits per subscription', () => {
     expect(migrate(null)).toEqual({ conn: { five_hour_max: 70, weekly_max: 80 }, settings: null });
     expect(migrate({ mode: 'paused' })).toEqual({ conn: { five_hour_max: 70, weekly_max: 80 }, settings: { mode: 'paused' } });
   });
+
+  it('migrates the global hours onto every agent host', () => {
+    const at = MIGRATIONS.findIndex((m) => m.includes("'$.mode', 'always'"));
+    const own = { days: [3], start: '08:00', end: '09:00', timezone: 'UTC' };
+    const migrate = (settings: object | null) => {
+      const db = new DatabaseSync(':memory:');
+      for (const m of MIGRATIONS.slice(0, at)) db.exec(m);
+      const add = db.prepare("INSERT INTO connections (kind, provider, name, config, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0)");
+      add.run('environment', 'docker', 'bare', '{}');
+      add.run('environment', 'docker', 'own', JSON.stringify({ schedule: own }));
+      add.run('model', 'anthropic', 'model', '{}');
+      if (settings) db.prepare("INSERT INTO settings (key, value) VALUES ('settings', ?)").run(JSON.stringify(settings));
+      db.exec(MIGRATIONS[at]);
+      const configs = Object.fromEntries((db.prepare('SELECT name, config FROM connections').all() as { name: string; config: string }[]).map((c) => [c.name, JSON.parse(c.config)]));
+      const stored = db.prepare("SELECT value FROM settings WHERE key = 'settings'").get() as { value: string } | undefined;
+      db.close();
+      return { configs, settings: stored ? JSON.parse(stored.value) : null };
+    };
+    const hours = { days: [1, 2], start: '22:00', end: '06:00' };
+    expect(migrate({ mode: 'scheduled', ...hours })).toEqual({
+      configs: { bare: { schedule: { ...hours, timezone: null } }, own: { schedule: own }, model: {} },
+      settings: { mode: 'always' },
+    });
+    expect(migrate({ mode: 'scheduled' }).configs.bare).toEqual({ schedule: { days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', timezone: null } });
+    expect(migrate({ mode: 'always', ...hours })).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: { mode: 'always' } });
+    expect(migrate({ mode: 'paused', ...hours })).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: { mode: 'paused' } });
+    expect(migrate(null)).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: null });
+  });
+});
+
+describe('API billing limits per key', () => {
+  let key: number;
+  let sub: number;
+  beforeAll(() => {
+    key = createConnection('model', 'anthropic', 'Key', {}, { apiKey: 'sk-ant-api-x' });
+    sub = createConnection('model', 'anthropic', 'Sub', {}, { oauthToken: 'sk-ant-oat01-y' });
+  });
+  afterAll(() => {
+    run('DELETE FROM connections WHERE id IN (?, ?)', key, sub);
+  });
+  const put = (id: number, body: object) => request(app).put(`/api/usage/api-caps/${id}`).set('cookie', cookie).send(body);
+
+  it('lists the limits only for connections with an API key', async () => {
+    const res = await request(app).get('/api/usage').set('cookie', cookie);
+    expect(res.body.apiCaps).toEqual([{ connectionId: key, connectionName: 'Key', caps: { perRunUsd: 5, dailyUsd: 20 }, spentTodayUsd: 0 }]);
+    expect(res.body).not.toHaveProperty('apiRunCapUsd');
+  });
+
+  it('saves the limits you send and keeps the rest', async () => {
+    const res = await put(key, { perRunUsd: 2.5 });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ connectionId: key, caps: { perRunUsd: 2.5, dailyUsd: 20 } });
+    expect((await put(key, { dailyUsd: 50 })).body.caps).toEqual({ perRunUsd: 2.5, dailyUsd: 50 });
+    expect(getConnection(key)!.apiCaps).toEqual({ perRunUsd: 2.5, dailyUsd: 50 });
+  });
+
+  it('checks the ranges', async () => {
+    for (const body of [{ perRunUsd: -1 }, { perRunUsd: 1001 }, { dailyUsd: 10001 }, { dailyUsd: 'lots' }]) {
+      const res = await put(key, body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/Limit per (run|day) must be/);
+    }
+  });
+
+  it('only sets limits on connections with an API key', async () => {
+    const host = createConnection('environment', 'docker', 'box', { mode: 'socket', slots: 1 }, {});
+    try {
+      for (const id of [host, sub, 9999]) {
+        const res = await put(id, { dailyUsd: 5 });
+        expect(res.status).toBe(404);
+        expect(res.body.error).toBe("That isn't a Claude connection with an API key.");
+      }
+    } finally {
+      run('DELETE FROM connections WHERE id = ?', host);
+    }
+  });
+
+  it('refuses a read-only token', async () => {
+    const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'caps', scope: 'read' })).body.token;
+    expect((await request(app).put(`/api/usage/api-caps/${key}`).set('authorization', `Bearer ${token}`).send({ dailyUsd: 1 })).status).toBe(403);
+  });
+
+  it('points old scripts that set the global caps to the new route', async () => {
+    for (const body of [{ apiRunCapUsd: 3 }, { apiDailyCapUsd: 9 }]) {
+      const res = await request(app).put('/api/settings').set('cookie', cookie).send(body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('API billing limits are set per connection now: PUT /api/usage/api-caps/:connectionId.');
+    }
+  });
+
+  it('migrates the global caps onto every connection', () => {
+    const at = MIGRATIONS.findIndex((m) => m.includes('ADD COLUMN api_run_cap_usd'));
+    const migrate = (settings: object | null) => {
+      const db = new DatabaseSync(':memory:');
+      for (const m of MIGRATIONS.slice(0, at)) db.exec(m);
+      db.exec("INSERT INTO connections (kind, provider, name, config, created_at, updated_at) VALUES ('model', 'anthropic', 'c', '{}', 0, 0)");
+      if (settings) db.prepare("INSERT INTO settings (key, value) VALUES ('settings', ?)").run(JSON.stringify(settings));
+      db.exec(MIGRATIONS[at]);
+      const conn = db.prepare('SELECT api_run_cap_usd, api_daily_cap_usd FROM connections').get();
+      const stored = db.prepare("SELECT value FROM settings WHERE key = 'settings'").get() as { value: string } | undefined;
+      db.close();
+      return { conn: { ...conn }, settings: stored ? JSON.parse(stored.value) : null };
+    };
+    expect(migrate({ mode: 'always', apiRunCapUsd: 3, apiDailyCapUsd: 12 })).toEqual({ conn: { api_run_cap_usd: 3, api_daily_cap_usd: 12 }, settings: { mode: 'always' } });
+    expect(migrate(null)).toEqual({ conn: { api_run_cap_usd: 5, api_daily_cap_usd: 20 }, settings: null });
+  });
 });
 
 describe('code reviewer migration', () => {
@@ -507,8 +620,10 @@ describe('usage and launch', () => {
     const res = await request(app).get('/api/usage').set('cookie', cookie);
     expect(res.body).toMatchObject({ allowance: [], apiSpendTodayUsd: 0 });
     expect(res.body).not.toHaveProperty('thresholds');
+    expect(res.body.apiCaps).toEqual([]);
     const s = (await request(app).get('/api/settings').set('cookie', cookie)).body;
-    expect(res.body).toMatchObject({ apiRunCapUsd: s.apiRunCapUsd, apiDailyCapUsd: s.apiDailyCapUsd });
+    expect(s).not.toHaveProperty('apiRunCapUsd');
+    expect(s).not.toHaveProperty('apiDailyCapUsd');
   });
 
   const progressShape = {
@@ -953,6 +1068,7 @@ describe('tasks', () => {
     [{ repoId: 1, body: 'Do it', title: 'x'.repeat(201) }, 'Keep the title under 200 characters.'],
     [{ repoId: 1, body: 'Do it', title: 3 }, 'title must be text.'],
     [{ repoId: 1, body: 'Do it', browser: 'yes' }, 'Say whether the agent gets a browser: browser must be true or false.'],
+    [{ repoId: 1, body: 'Do it', openPullRequest: 'yes' }, 'Say whether to open a pull request: openPullRequest must be true or false.'],
     [{ repoId: 1, body: 'Do it', agent: 'nobody' }, 'Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.'],
     [{ repoId: 1, body: 'Do it', agent: 'classifier' }, 'Choose one of these agents'],
   ])('refuses to create %j', async (body, message) => {
@@ -1003,12 +1119,30 @@ describe('tasks', () => {
     expect(again.body.closed).toBe(true);
   });
 
+  it('turns a task\'s pull request on and off', async () => {
+    const put = (id: number, body: object) => request(app).put(`/api/tasks/${id}/open-pull-request`).set('cookie', cookie).send(body);
+    const bad = await put(closedTask, { openPullRequest: 'yes' });
+    expect([bad.status, bad.body.error]).toEqual([400, 'Say whether to open a pull request: openPullRequest must be true or false.']);
+    expect((await put(99_999, { openPullRequest: true })).status).toBe(404);
+    const on = await put(closedTask, { openPullRequest: true });
+    expect([on.status, on.body.openPullRequest, on.body.pullRequestUrl]).toEqual([200, true, null]);
+    expect(one<{ open_pr: number }>('SELECT open_pr FROM tasks WHERE id = ?', closedTask)!.open_pr).toBe(1);
+    expect((await put(closedTask, { openPullRequest: false })).body.openPullRequest).toBe(false);
+  });
+
+  it('accepts openPullRequest on create (the flag is stored in the pipeline tests)', async () => {
+    // The gate refuses (no model), so the body got past validation.
+    const res = await post({ repoId: repo, body: 'Do it', openPullRequest: true });
+    expect(res.status).toBe(409);
+  });
+
   it('keeps a read-only token to reading', async () => {
     const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'tasks', scope: 'read' })).body.token;
     const auth = { authorization: `Bearer ${token}` };
     expect((await request(app).post('/api/tasks').set(auth).send({ repoId: repo, body: 'Do it' })).status).toBe(403);
     expect((await request(app).post(`/api/tasks/${task}/runs`).set(auth).send({ agent: 'task' })).status).toBe(403);
     expect((await request(app).put(`/api/tasks/${task}/closed`).set(auth).send({ closed: true })).status).toBe(403);
+    expect((await request(app).put(`/api/tasks/${task}/open-pull-request`).set(auth).send({ openPullRequest: true })).status).toBe(403);
     expect((await request(app).get('/api/tasks').set(auth)).status).toBe(200);
     expect((await request(app).get(`/api/tasks/${task}`).set(auth)).status).toBe(200);
   });

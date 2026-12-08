@@ -543,12 +543,12 @@ export class GitHubApp implements VcsHost, TicketSource {
     }));
   }
 
-  async approvedBy(repo: RepoRef, number: number, headSha: string, reviewers: string[]): Promise<string | null> {
+  async approvedBy(repo: RepoRef, number: number, commits: string[], reviewers: string[]): Promise<string | null> {
     const kit = await this.kit(repo);
     const reviews = await kit.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews', { ...split(repo), pull_number: number, per_page: 100 });
     const allowed = new Set(reviewers.map((r) => r.toLowerCase()));
     // A comment review never counts here, under either sign-in: on someone else's pull request you can request changes properly.
-    const latest = reviews.filter((r) => r.commit_id === headSha && allowed.has(r.user?.login.toLowerCase() ?? '') && (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED')).at(-1);
+    const latest = reviews.filter((r) => commits.includes(r.commit_id ?? '') && allowed.has(r.user?.login.toLowerCase() ?? '') && (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED')).at(-1);
     return latest?.state === 'APPROVED' ? latest.user!.login : null;
   }
 
@@ -575,15 +575,36 @@ export class GitHubApp implements VcsHost, TicketSource {
     });
   }
 
-  async updateBranch(repo: RepoRef, number: number) {
+  async updateBranch(repo: RepoRef, number: number, expectedHeadSha?: string) {
     const kit = await this.kit(repo);
-    await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', { ...split(repo), pull_number: number });
+    await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', {
+      ...split(repo),
+      pull_number: number,
+      ...(expectedHeadSha ? { expected_head_sha: expectedHeadSha } : {}),
+    });
   }
 
-  async merge(repo: RepoRef, number: number) {
+  async isOwnUpdate(repo: RepoRef, sha: string, from: string) {
     const kit = await this.kit(repo);
     try {
-      const { data } = await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', { ...split(repo), pull_number: number, merge_method: 'squash' });
+      const { data } = await kit.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...split(repo), ref: sha });
+      return (
+        data.parents.length === 2 &&
+        data.parents[0].sha === from &&
+        data.committer?.login === 'web-flow' &&
+        data.commit.verification?.verified === true &&
+        data.author?.login.toLowerCase() === this.selfLogin().toLowerCase()
+      );
+    } catch (err) {
+      if ([404, 422].includes(status(err) ?? 0)) return false;
+      throw err;
+    }
+  }
+
+  async merge(repo: RepoRef, number: number, sha?: string) {
+    const kit = await this.kit(repo);
+    try {
+      const { data } = await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', { ...split(repo), pull_number: number, merge_method: 'squash', ...(sha ? { sha } : {}) });
       return { merged: data.merged, message: data.message };
     } catch (err) {
       if ([405, 409, 422].includes(status(err) ?? 0)) return { merged: false, message: (err as Error).message };

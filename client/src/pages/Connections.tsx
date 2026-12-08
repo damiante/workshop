@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
-import type { ConnectionKind, ConnectionView, FieldDef, Installation, ProviderInfo, RepoAuthors, RepoView, ReworkOn, TestResult } from '../../../server/src/api-types.ts';
+import { DAYS, ZONES, draftOf, scheduleBody, scheduleSummary, type ScheduleDraft } from '../host-schedule.ts';
+import type { AllowanceView, ApiCapView, ConnectionKind, ConnectionView, FieldDef, HostView, Installation, Limits, ProviderInfo, RepoAuthors, RepoView, ReworkOn, TestResult, Usage } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
+import { money } from '../format.ts';
 import { repoChanges, type RepoDraft } from '../repo-settings.ts';
 
 const SECTIONS: { kind: ConnectionKind; title: string; blurb: string }[] = [
@@ -172,8 +174,190 @@ function Installations({ connection }: { connection: ConnectionView }) {
   );
 }
 
-export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInfo; onEdit: () => void; extra?: ReactNode; rank?: number; onMove?: (by: -1 | 1) => Promise<unknown>; last?: boolean }) {
-  const { c, provider, onEdit, extra, rank, onMove, last } = props;
+function HostScheduleForm({ host, onDone }: { host: HostView; onDone: () => void }) {
+  const [draft, setDraft] = useState<ScheduleDraft>(() => draftOf(host.schedule));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const set = (patch: Partial<ScheduleDraft>) => setDraft({ ...draft, ...patch });
+  const toggleDay = (d: number) => set({ days: draft.days.includes(d) ? draft.days.filter((x) => x !== d) : [...draft.days, d].sort() });
+  const run = (request: Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    request.then(onDone, (e: Error) => { setError(e.message); setBusy(false); });
+  };
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    run(api(`/hosts/${host.id}/schedule`, { method: 'PUT', body: scheduleBody(draft) }));
+  };
+  return (
+    <form className="stack" onSubmit={save}>
+      <div className="row" role="group" aria-label="Days">
+        {DAYS.map((name, d) => (
+          <label key={name} className="row" style={{ gap: 4 }}>
+            <input type="checkbox" checked={draft.days.includes(d)} onChange={() => toggleDay(d)} />
+            {name}
+          </label>
+        ))}
+      </div>
+      <div className="fields">
+        <label className="field">
+          <span>Start</span>
+          <input type="time" value={draft.start} onChange={(e) => set({ start: e.target.value })} required />
+        </label>
+        <label className="field">
+          <span>End</span>
+          <input type="time" value={draft.end} onChange={(e) => set({ end: e.target.value })} required />
+          <span className="help">An end before the start runs overnight.</span>
+        </label>
+        <label className="field">
+          <span>Time zone</span>
+          <input list={`zones-${host.id}`} value={draft.timezone} placeholder="Instance time zone" onChange={(e) => set({ timezone: e.target.value })} />
+          <datalist id={`zones-${host.id}`}>
+            {ZONES.map((z) => (
+              <option key={z} value={z} />
+            ))}
+          </datalist>
+          <span className="help">Leave empty to use the time zone in Settings.</span>
+        </label>
+      </div>
+      <ErrorNote error={error} />
+      <div className="row">
+        <button className="primary" type="submit" disabled={busy}>Save schedule</button>
+        {host.schedule && (
+          <button type="button" disabled={busy} onClick={() => run(api(`/hosts/${host.id}/schedule`, { method: 'DELETE' }))}>
+            Remove schedule
+          </button>
+        )}
+        <button type="button" disabled={busy} onClick={onDone}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
+function LimitField({ label, help, value, max = 100, step = 1, onChange }: { label: string; help: string; value: number; max?: number; step?: number; onChange: (n: number) => void }) {
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <input type="number" min={0} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} required />
+      <span className="help">{help}</span>
+    </label>
+  );
+}
+
+/** One subscription's usage limits, and whether its weekly limit follows the burndown. */
+function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
+  const [draft, setDraft] = useState<(Limits & { burndown: boolean }) | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const current = draft ?? { ...a.limits, burndown: a.burndown.enabled };
+  const { ceiling, target } = a.burndown;
+  const edit = (patch: Partial<Limits & { burndown: boolean }>) => {
+    setDraft({ ...current, ...patch });
+    setSaved(false);
+  };
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await api(`/usage/limits/${a.connectionId}`, { method: 'PUT', body: current });
+      setDraft(null);
+      setSaved(true);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <form className="stack" style={{ gap: 8 }} onSubmit={save}>
+      <strong className="small">Subscription limits</strong>
+      <div className="fields">
+        <LimitField
+          label="5-hour limit (%)"
+          help="No new agents start on this subscription above this, and its running agents pause after their current step until usage drops back under it. Claude's own warning at 90% also holds them, so higher values have no effect."
+          value={current.fiveHour}
+          onChange={(n) => edit({ fiveHour: n })}
+        />
+        <LimitField
+          label="Weekly limit (%)"
+          help="No new agents start on this subscription above this, and its running agents pause after their current step until usage drops back under it."
+          value={current.weekly}
+          onChange={(n) => edit({ weekly: n })}
+        />
+      </div>
+      <div className="stack" style={{ gap: 4 }}>
+        <label className="row" style={{ gap: 6 }}>
+          <input type="checkbox" checked={current.burndown} onChange={(e) => edit({ burndown: e.target.checked })} />
+          Follow the weekly burndown
+        </label>
+        <span className="small muted">
+          Workshop raises this subscription's weekly limit through the week, so usage reaches about {target}% when it resets. Your weekly limit above still caps it: set it to 100% to let the
+          burndown decide. {ceiling === null ? 'Needs a reading from this week.' : `Now ${Math.round(ceiling)}%.`}
+          {current.burndown && current.weekly < target && ` Your weekly limit of ${current.weekly}% stops it first.`}
+        </span>
+      </div>
+      <ErrorNote error={error} />
+      <div className="row">
+        <button disabled={!draft || saving}>{saving ? 'Saving…' : 'Save limits'}</button>
+        {saved && <span className="small muted">Saved.</span>}
+      </div>
+    </form>
+  );
+}
+
+/** One API key's spend limits: per run, and per day. */
+function ApiLimits({ caps: v }: { caps: ApiCapView }) {
+  const [draft, setDraft] = useState<ApiCapView['caps'] | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const current = draft ?? v.caps;
+  const edit = (patch: Partial<ApiCapView['caps']>) => {
+    setDraft({ ...current, ...patch });
+    setSaved(false);
+  };
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setError(null);
+    try {
+      await api(`/usage/api-caps/${v.connectionId}`, { method: 'PUT', body: current });
+      setDraft(null);
+      setSaved(true);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <form className="stack" style={{ gap: 8 }} onSubmit={save}>
+      <strong className="small">API billing limits</strong>
+      <div className="fields">
+        <LimitField label="Limit per run (USD)" help="A run on this key stops when it has spent this much." value={current.perRunUsd} max={1000} step={0.5} onChange={(n) => edit({ perRunUsd: n })} />
+        <LimitField
+          label="Limit per day (USD)"
+          help="API-billed agents stop starting on this key once today's runs reach this. The next key in your order takes over."
+          value={current.dailyUsd}
+          max={10000}
+          onChange={(n) => edit({ dailyUsd: n })}
+        />
+      </div>
+      <span className="small muted">Spent today: {money(v.spentTodayUsd)}.</span>
+      <ErrorNote error={error} />
+      <div className="row">
+        <button disabled={!draft || saving}>{saving ? 'Saving…' : 'Save limits'}</button>
+        {saved && <span className="small muted">Saved.</span>}
+      </div>
+    </form>
+  );
+}
+
+export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInfo; onEdit: () => void; extra?: ReactNode; rank?: number; onMove?: (by: -1 | 1) => Promise<unknown>; last?: boolean; host?: HostView }) {
+  const { c, provider, onEdit, extra, rank, onMove, last, host } = props;
+  const [editingSchedule, setEditingSchedule] = useState(false);
   const [test, setTest] = useState<TestResult | null>(null);
   const [busy, setBusy] = useState(false);
   const check = () => {
@@ -219,6 +403,15 @@ export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInf
       </div>
       {isHost && <span className="small muted">Host ID <code>{c.id}</code></span>}
       {isHost && !available && <span className="small muted">Switched off: no new agents start here. Running agents carry on.</span>}
+      {isHost && host && !host.schedule && <span className="small muted">No schedule: new agents can start any time.</span>}
+      {isHost && host?.schedule && (
+        <>
+          <Status tone={host.inSchedule ? 'ok' : 'idle'}>{host.inSchedule ? 'Inside its schedule' : 'Outside its schedule'}</Status>
+          <span className="small muted">
+            New agents start {scheduleSummary(host.schedule)}.{!host.inSchedule && ' No new agents start here until it opens. Running agents carry on.'}
+          </span>
+        </>
+      )}
       {c.kind === 'model' && c.paused && (
         <span className="small muted">Paused: subscription agents use your other subscriptions, and running ones move over after their current step. API-billed agents still use its API key. Its settings are kept.</span>
       )}
@@ -226,6 +419,7 @@ export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInf
       {credentials && <span className="small muted">{credentials}</span>}
       {c.status === 'error' && c.error && <span className="small error-text">{c.error}</span>}
       {test && <span className={`small ${test.ok ? '' : 'error-text'}`}>{test.message}</span>}
+      {isHost && host && editingSchedule && <HostScheduleForm host={host} onDone={() => setEditingSchedule(false)} />}
       {extra}
       <div className="row">
         <button onClick={check} disabled={busy}>
@@ -235,6 +429,9 @@ export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInf
           <button onClick={toggle} disabled={toggling}>
             {available ? 'Switch off' : 'Switch on'}
           </button>
+        )}
+        {isHost && host && (
+          <button onClick={() => setEditingSchedule(!editingSchedule)}>{host.schedule ? 'Edit schedule' : 'Set schedule'}</button>
         )}
         {canPause && (
           <button onClick={pause} disabled={toggling}>
@@ -533,10 +730,25 @@ function Repos() {
   );
 }
 
+/** The limits that apply to a Claude connection: a subscription's, an API key's, or both. */
+function ModelLimits({ usage, id }: { usage: Usage; id: number }) {
+  const allowance = usage.allowance.find((a) => a.connectionId === id);
+  const caps = usage.apiCaps.find((a) => a.connectionId === id);
+  if (!allowance && !caps) return null;
+  return (
+    <>
+      {allowance && <UsageLimits allowance={allowance} />}
+      {caps && <ApiLimits caps={caps} />}
+    </>
+  );
+}
+
 export function Connections() {
   const { data: providers } = useApi<ProviderInfo[]>('/providers');
   const { data: connections, error } = useApi<ConnectionView[]>('/connections', ['connections']);
+  const { data: hosts } = useApi<HostView[]>('/hosts', ['connections']);
   const [params, setParams] = useSearchParams();
+  const usage = useApi<Usage>('/usage', ['allowance', 'connections']);
   const [editing, setEditing] = useState<{ provider: ProviderInfo; connection?: ConnectionView } | null>(null);
   if (!providers || !connections) return <ErrorNote error={error} />;
 
@@ -583,10 +795,17 @@ export function Connections() {
                   <ConnectionItem
                     key={c.id}
                     c={c}
+                    {...(c.kind === 'environment' ? { host: hosts?.find((h) => h.id === c.id) } : {})}
                     {...(section.kind === 'model' && items.length > 1 ? { rank: i, last: i === items.length - 1, onMove: (by: -1 | 1) => move(items, i, by) } : {})}
                     provider={providerFor(c.provider)}
                     onEdit={() => setEditing({ provider: providerFor(c.provider), connection: c })}
-                    extra={c.provider === 'github' && c.config.auth !== 'token' ? <Installations connection={c} /> : undefined}
+                    extra={
+                      c.provider === 'github' && c.config.auth !== 'token' ? (
+                        <Installations connection={c} />
+                      ) : c.kind === 'model' && usage.data ? (
+                        <ModelLimits usage={usage.data} id={c.id} />
+                      ) : undefined
+                    }
                   />
                 ))}
               </ul>

@@ -1,6 +1,6 @@
 # Workshop
 
-Workshop works through your GitHub issues while you're away, using the Claude allowance you'd otherwise leave unused. It picks up issues from the repositories you choose and runs Claude Code agents in Docker containers on machines you control. The agents classify, design, adversarially review, implement, review the code and merge, and the result is pull requests for you to review. A web UI shows what's running and what's waiting on you, and stays inside the allowance limits and operating hours you set.
+Workshop works through your GitHub issues while you're away, using the Claude allowance you'd otherwise leave unused. It picks up issues from the repositories you choose and runs Claude Code agents in Docker containers on machines you control. The agents classify, design, adversarially review, implement, review the code and merge, and the result is pull requests for you to review. A web UI shows what's running and what's waiting on you, and stays inside the allowance limits and agent host schedules you set.
 
 - **[How it works](#how-it-works)**: the pipeline and its labels
 - **[Install](#install)**: Docker Compose, first sign-in
@@ -32,7 +32,7 @@ Every few minutes Workshop reads open issues opened by you (or anyone else you l
    - Everything else goes into the pull request for you to decide on. Workshop then opens the pull request and asks for your review.
 6. **Your review.**
    - Approve, and Workshop merges the pull request (through GitHub, no tokens needed), closes the issue and deletes the branch. Only real merge conflicts need the Merge agent.
-   - Approve a pull request someone else opened (from a branch or a fork) and Workshop tracks it at the merge step. It doesn't merge these yet. A new push, requested changes or closing drops the approval.
+   - Approve a pull request someone else opened (from a branch or a fork) and Workshop tracks it at the merge step. Workshop merges it through the API like its own pull requests. Conflicts wait for now. A new push, requested changes or closing drops the approval.
    - Request changes, and the Classifier sizes just those changes and the pipeline runs again on the same branch.
 
 Any agent can stop and ask you a question as a comment on the issue. You answer, remove the `workshop/needs-info` label, and the same stage picks up where it left off.
@@ -42,7 +42,7 @@ State lives in `workshop/` labels on the issue, so you can steer a ticket on Git
 Agents work as Workshop's own GitHub App bot, so you review their pull requests normally and GitHub notifies you about questions and review requests. (Workshop can sign in as you with a personal access token instead: see [Set up](#1-github).)
 
 Before starting an agent, Workshop checks:
-- the operation mode and operating hours;
+- the operation mode, and the time zone;
 - your Claude allowance (by default, nothing new starts above 70% of the 5-hour window or 80% of the weekly one);
 - that an agent host is reachable and has a free slot;
 - that no other agent is working on the same ticket.
@@ -64,7 +64,7 @@ docker compose up -d
 
 Open `http://<host>:8080`. On first sign-in, enter the password, then scan the QR code with an authenticator app (1Password, Google Authenticator, Aegis…) and enter the code it shows. From then on, signing in takes both. Sign in straight after the first start: until an authenticator is enrolled, the password alone can enrol one.
 
-Workshop starts **paused**. Nothing runs until you switch the top bar to Scheduled or Always on.
+Workshop starts **paused**. Nothing runs until you switch the top bar to Always on.
 
 **Before exposing it to the internet**, put it behind a TLS reverse proxy (Caddy, Traefik, nginx). The proxy must pass the original `Host` header (or set `X-Forwarded-Host`): Workshop refuses changes whose origin doesn't match the address you're using. With nginx that means `proxy_set_header Host $host;`. A VPN such as Tailscale, or Cloudflare Access, in front of it adds a second layer. Workshop holds credentials for your code and your agent hosts. See [Security](#security).
 
@@ -140,10 +140,10 @@ Once the App is installed, the **Repositories** list shows every repository it c
 ### 5. Settings
 
 - **Ticket authors:** Workshop only works on issues opened by these GitHub users, and leaves other people's comments out of what agents read. Keep this to yourself on public repositories. Each repository can also work on tickets from selected people or anyone ("Whose tickets" under Connections); your ticket authors always count.
-- **Operating hours and time zone**, used when the top bar is set to Scheduled. An end time before the start time runs overnight.
-- **Allowance limits** (5-hour and weekly percentages, per Claude subscription) and **API caps**. Claude warns at 90% of a window, and Workshop also holds new agents then, so limits above 90% have no effect.
+- **Time zone**, used for agent host schedules that don't set their own, the API daily cap and usage charts. Hours themselves are set per agent host.
+- **Allowance limits** (5-hour and weekly percentages) and **API caps** (per run and per day in dollars) are set per connection on the Connections page, not here. Claude warns at 90% of a window, and Workshop also holds new agents then, so limits above 90% have no effect.
 
-Then switch the top bar from **Paused** to **Scheduled** or **Always on**. To move one ticket along while Workshop is paused, use **Run next stage** or **Run until it needs you** on its card on the Tickets page.
+Then switch the top bar from **Paused** to **Always on**. To move one ticket along while Workshop is paused, use **Run next stage** or **Run until it needs you** on its card on the Tickets page.
 
 Scripts can do the same, launch agents and read usage over HTTP with an API token from Settings: see [docs/api.md](docs/api.md).
 
@@ -166,7 +166,7 @@ Scripts can do the same, launch agents and read usage over HTTP with an API toke
 |---|---|---|---|
 | `WORKSHOP_PASSWORD` | yes | | Sign-in password, at least 12 characters |
 | `WORKSHOP_SECRET_KEY` | yes | | Encrypts stored credentials. Keep a copy: if it changes, Workshop refuses to start rather than lose them |
-| `TZ` | | `UTC` | Default time zone for operating hours |
+| `TZ` | | `UTC` | Default time zone for host schedules, the API daily cap and usage charts |
 | `PORT` | | `3000` | Port inside the container |
 | `DATA_DIR` | | `/data` | Database, run logs and the per-ticket media store |
 | `WORKSHOP_PUBLIC_URL` | | | Workshop's address as you open it, e.g. `https://workshop.example.com`. Used for screenshot links in pull requests; without it the PR says to open the ticket in Workshop |

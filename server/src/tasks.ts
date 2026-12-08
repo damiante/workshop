@@ -18,6 +18,10 @@ export interface TaskRow {
   pushed: number;
   /** JSON list of the names of the skills the task loads. */
   skills: string;
+  /** Open or update a pull request for the branch when a run pushes commits (0 or 1). */
+  open_pr: number;
+  pr_number: number | null;
+  pr_url: string | null;
   closed_at: number | null;
   created_at: number;
   updated_at: number;
@@ -51,9 +55,9 @@ export function touchTask(id: number | null) {
   publish('tasks');
 }
 
-export function createTask(p: { repoId: number; title: string; body: string; skills: string[] }): TaskRow {
+export function createTask(p: { repoId: number; title: string; body: string; openPr: boolean; skills: string[] }): TaskRow {
   const now = Date.now();
-  const { lastInsertRowid } = run('INSERT INTO tasks (repo_id, title, body, branch, skills, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)', p.repoId, p.title, p.body, '', JSON.stringify(p.skills), now, now);
+  const { lastInsertRowid } = run('INSERT INTO tasks (repo_id, title, body, branch, open_pr, skills, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', p.repoId, p.title, p.body, '', p.openPr ? 1 : 0, JSON.stringify(p.skills), now, now);
   const id = Number(lastInsertRowid);
   run('UPDATE tasks SET branch = ? WHERE id = ?', taskBranch(id, p.title), id);
   publish('tasks');
@@ -75,6 +79,19 @@ export function setTaskClosed(id: number, closed: boolean) {
   publish('tasks');
 }
 
+export function setTaskOpenPr(id: number, on: boolean) {
+  check(getTask(id), 'Task not found.', 404);
+  run('UPDATE tasks SET open_pr = ?, updated_at = ? WHERE id = ?', on ? 1 : 0, Date.now(), id);
+  publish('tasks');
+}
+
+/** The pull request's body: the run's summary and tests, and a link back to the task when Workshop's public URL is known. */
+export function taskPrBody(task: Pick<TaskRow, 'id'>, result: { summary: string; tests?: string }, publicUrl: string | null): string {
+  const label = `task ${task.id}`;
+  const link = publicUrl ? `[${label}](${publicUrl.replace(/\/+$/, '')}/tasks/${task.id})` : label;
+  return `${result.summary}${result.tests ? `\n\n**Tests:** ${result.tests}` : ''}\n\n---\n_Opened by Workshop for ${link}. Workshop doesn't review or merge it._`;
+}
+
 type TaskListRow = TaskRow & { full_name: string; repo_url: string };
 
 const TASK_SQL = 'SELECT tasks.*, repos.full_name, repos.url AS repo_url FROM tasks JOIN repos ON repos.id = tasks.repo_id';
@@ -88,6 +105,8 @@ function summary(t: TaskListRow, latest: ViewRow | undefined): Omit<TaskSummary,
     branch: t.branch,
     skills: taskSkills(t),
     branchUrl: t.pushed ? `${t.repo_url}/tree/${t.branch}` : null,
+    openPullRequest: Boolean(t.open_pr),
+    pullRequestUrl: t.pr_url,
     createdAt: t.created_at,
     updatedAt: t.updated_at,
     latest: latest ? toView(latest) : null,

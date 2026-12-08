@@ -424,6 +424,39 @@ export const MIGRATIONS = [
     SELECT 'task', model, effort, billing, 200, 120 FROM agent_classes WHERE name = 'implement';
   `,
   `
+  -- API billing caps per Claude connection (were global settings).
+  ALTER TABLE connections ADD COLUMN api_run_cap_usd REAL NOT NULL DEFAULT 5;
+  ALTER TABLE connections ADD COLUMN api_daily_cap_usd REAL NOT NULL DEFAULT 20;
+  UPDATE connections SET
+    api_run_cap_usd = COALESCE((SELECT json_extract(value, '$.apiRunCapUsd') FROM settings WHERE key = 'settings'), 5),
+    api_daily_cap_usd = COALESCE((SELECT json_extract(value, '$.apiDailyCapUsd') FROM settings WHERE key = 'settings'), 20);
+  UPDATE settings SET value = json_remove(value, '$.apiRunCapUsd', '$.apiDailyCapUsd') WHERE key = 'settings';
+  `,
+  `
+  -- The global Scheduled mode is gone (#194): its hours move onto every agent host without a schedule of its own,
+  -- in the instance's time zone, and the instance runs Always on.
+  UPDATE connections SET config = json_set(config, '$.schedule', json_object(
+      'days', json(COALESCE((SELECT value -> '$.days' FROM settings WHERE key = 'settings'), '[0,1,2,3,4,5,6]')),
+      'start', COALESCE((SELECT value ->> '$.start' FROM settings WHERE key = 'settings'), '00:00'),
+      'end', COALESCE((SELECT value ->> '$.end' FROM settings WHERE key = 'settings'), '00:00'),
+      'timezone', NULL))
+    WHERE kind = 'environment' AND json_type(config, '$.schedule') IS NULL
+      AND (SELECT value ->> '$.mode' FROM settings WHERE key = 'settings') = 'scheduled';
+  UPDATE settings SET value = json_set(value, '$.mode', 'always') WHERE key = 'settings' AND value ->> '$.mode' = 'scheduled';
+  UPDATE settings SET value = json_remove(value, '$.days', '$.start', '$.end') WHERE key = 'settings';
+  `,
+  `
+  -- Tasks can open a pull request for their branch (#169).
+  ALTER TABLE tasks ADD COLUMN open_pr INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE tasks ADD COLUMN pr_number INTEGER;
+  ALTER TABLE tasks ADD COLUMN pr_url TEXT;
+  `,
+  `
+  -- Merging pull requests from other people (#189).
+  ALTER TABLE tickets ADD COLUMN reviewed_sha TEXT;          -- the commit your approval was for; approved_sha moves past it only by Workshop's own update
+  ALTER TABLE tickets ADD COLUMN update_requested_sha TEXT;  -- approved_sha when Workshop asked the contributor to update their branch
+  `,
+  `
   ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'; -- JSON names of the shipped skills every run on the task loads
   `,
 ];

@@ -89,7 +89,7 @@ function setupSteps(connections: ConnectionView[], repos: RepoView[], settings: 
   if (!has('model')) steps.push({ text: 'Add Claude', to: '/connections' });
   if (has('vcs') && !repos.some((r) => r.enabled)) steps.push({ text: 'Choose the repositories Workshop works on', to: '/connections' });
   if (settings && !settings.authors.length) steps.push({ text: 'Add your GitHub username to ticket authors', to: '/settings' });
-  if (!steps.length && overview.mode === 'paused') steps.push({ text: 'Workshop is paused. Switch it to Scheduled or Always on in the top bar when you’re ready.', to: '/settings' });
+  if (!steps.length && overview.mode === 'paused') steps.push({ text: 'Workshop is paused. Switch it to Always on in the top bar when you’re ready.', to: '/settings' });
   return steps;
 }
 
