@@ -261,6 +261,19 @@ const schemas: Record<string, Schema> = {
   TaskRepo: object({ id: int, fullName: str }),
   SkillInfo: object({ name: str, description: str }),
   TasksView: object({ repos: array(ref('TaskRepo')), agents: array(ref('TaskAgent')), tasks: array(ref('TaskSummary')), skills: { ...array(ref('SkillInfo')), description: 'The skills Workshop ships, which a new task can load.' } }),
+  OutsidePullView: object({
+    number: int,
+    title: str,
+    url: str,
+    author: str,
+    headRepo: { ...nullable(str), description: "The fork's full name; null for a branch in this repository." },
+    headRef: str,
+    headSha: str,
+    draft: bool,
+    ticketId: { ...nullable(int), description: 'The Workshop ticket while the current head is approved, in Workshop or on GitHub.' },
+    approvedInWorkshop: { ...nullable(bool), description: 'Approved in Workshop (true), on GitHub (false), or not approved (null).' },
+    approvedBy: { ...nullable(str), description: 'The GitHub reviewer, when approved on GitHub.' },
+  }),
   TicketRef: object({ ref: str, ticketId: nullable(int) }),
   TicketView: object({
     id: int,
@@ -272,6 +285,8 @@ const schemas: Record<string, Schema> = {
     kind: { ...enumOf('issue', 'pr'), description: "'pr' for a pull request from someone else that you approved." },
     headRepo: { ...nullable(str), description: "The fork's full name; null for a branch in the same repository and for an issue." },
     approvedSha: { ...nullable(str), description: 'The commit you approved, for a pull request.' },
+    approvedBy: { ...nullable(str), description: 'Who approved this pull request on GitHub; null when you approved it in Workshop, and for an issue.' },
+    approvedInWorkshop: { ...bool, description: 'You approved this pull request in Workshop; unapprove withdraws it.' },
     state: enumOf('open', 'closed'),
     labels: array(str),
     size: nullable(ref('Size')),
@@ -560,6 +575,32 @@ const paths: Record<string, Record<string, Op>> = {
       body: object({ bypassLimits: bool }),
       ok: ref('TicketView'),
       errors: [400, 403, 404, 409],
+    },
+  },
+  '/repos/{id}/pull-requests': {
+    get: {
+      summary: "Open pull requests on a repository from other people (a fork, or a branch that isn't Workshop's own), read live from GitHub, with whether the current head is approved. Nothing is stored.",
+      params: ['id'],
+      ok: array(ref('OutsidePullView')),
+      errors: [400, 404, 502],
+    },
+  },
+  '/repos/{id}/pull-requests/{number}/approve': {
+    post: {
+      summary:
+        "Approves a pull request from someone else so Workshop merges it, pinned to the commit you saw. Send { \"sha\": \"<head commit>\" }. Session only: an API token can't approve code (403). Refused (409) for a closed, merged or draft pull request, one Workshop opened, a deleted fork, or a head that moved since the sha you sent. Approving the same commit again is a no-op.",
+      params: ['id', 'number'],
+      body: object({ sha: str }),
+      ok: ref('TicketView'),
+      errors: [400, 403, 404, 409, 502],
+    },
+  },
+  '/repos/{id}/pull-requests/{number}/unapprove': {
+    post: {
+      summary: "Withdraws an approval made in Workshop and takes Workshop's labels off the pull request. An approval made on GitHub is refused (409): request changes there. Refused (409) while an agent works on it.",
+      params: ['id', 'number'],
+      ok: object({ ok: bool }),
+      errors: [400, 403, 404, 409, 502],
     },
   },
   '/tickets/{id}': { get: { summary: "A ticket with every agent run on it, oldest first, and its media: the ticket's lifecycle in Workshop.", params: ['id'], ok: ref('TicketLifecycle'), errors: [400, 404] } },

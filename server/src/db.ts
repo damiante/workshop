@@ -466,6 +466,10 @@ export const MIGRATIONS = [
   `
   ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'; -- JSON names of the shipped skills every run on the task loads
   `,
+  // Pull requests from other people you approved in Workshop rather than with a GitHub review (#190).
+  `
+  ALTER TABLE tickets ADD COLUMN approved_here INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export let db: DatabaseSync;

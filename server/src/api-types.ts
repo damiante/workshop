@@ -165,6 +165,10 @@ export interface TicketView {
   headRepo: string | null;
   /** The commit you approved, for a pull request; null otherwise. */
   approvedSha: string | null;
+  /** Who approved this pull request on GitHub; null when you approved it in Workshop, and for an issue. */
+  approvedBy: string | null;
+  /** You approved this pull request in Workshop; Stop merging withdraws it. */
+  approvedInWorkshop: boolean;
   state: 'open' | 'closed';
   labels: string[];
   size: Size | null;
@@ -822,6 +826,25 @@ export interface SyncProgress {
   lastFinishedAt: number | null;
   /** The sync failures of the last pass, if any. */
   lastError: string | null;
+}
+
+/** An open pull request from someone else on a repository (GET /repos/{id}/pull-requests). */
+export interface OutsidePullView {
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  /** The fork's full name; null for a branch in this repository. */
+  headRepo: string | null;
+  headRef: string;
+  headSha: string;
+  draft: boolean;
+  /** The Workshop ticket while the current head is approved, in Workshop or on GitHub; null when it isn't. */
+  ticketId: number | null;
+  /** Approved in Workshop (true), on GitHub (false), or not approved (null). */
+  approvedInWorkshop: boolean | null;
+  /** The GitHub reviewer, when approved on GitHub. */
+  approvedBy: string | null;
 }
 
 /** A ticket in a batch to load. A dep is another ticket's `id`, or "#123" for an issue already on GitHub. */

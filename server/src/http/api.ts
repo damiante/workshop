@@ -4,7 +4,7 @@ import path from 'node:path';
 import { Router, type Request } from 'express';
 import { acceptDefault, agentViews, updateAgent } from '../agents.ts';
 import { allowanceOf, allowanceViews, apiCapViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
-import type { AgentClassView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
+import type { AgentClassView, OutsidePullView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
@@ -17,7 +17,7 @@ import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
 import { lifetimeSpend, USAGE_RANGES, usageHistory } from '../spend.ts';
 import { listSkills } from '../skills.ts';
 import { getTask, setTaskClosed, setTaskOpenPr, taskTitle, taskView, taskViews } from '../tasks.ts';
-import { activeRunId, dependencyGraphs, editLabels, getRepo, getTicket, isAllowedTicket, labelsOf, listTicketViews, needsYouViews, setBypassLimits, setDismissed, setPrioritised, setPush, ticketInScope, ticketView } from '../tickets.ts';
+import { activeRunId, dependencyGraphs, dropOutsidePull, editLabels, getRepo, getTicket, isAllowedTicket, isOutsidePull, labelsOf, listTicketViews, needsYouViews, outsidePullView, repoRef, setBypassLimits, setDismissed, setPrioritised, setPush, storeOutsidePull, ticketInScope, ticketView, vcsFor, type TicketRow } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
 import { CONTENT_TYPES, extType, validName } from '../workflow/media.ts';
 import { AGENT_NAMES, TASK_AGENTS } from '../workflow/prompts.ts';
@@ -528,6 +528,81 @@ function ticketParam(idParam: string) {
   check(t, 'Ticket not found.', 404);
   return t;
 }
+
+function outsideParams(req: Request) {
+  const { id, number } = req.params as { id: string; number?: string };
+  check(/^[1-9]\d*$/.test(id), 'Repository ids are whole numbers.');
+  const repo = getRepo(Number(id));
+  check(repo, 'Repository not found.', 404);
+  if (number === undefined) return { repo, number: 0 };
+  check(/^[1-9]\d*$/.test(number), 'Pull request numbers are whole numbers.');
+  return { repo, number: Number(number) };
+}
+
+const pullRow = (repoId: number, number: number) => one<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND number = ? AND kind = 'pr'", repoId, number);
+
+apiRouter.get('/repos/:id/pull-requests', async (req, res) => {
+  const { repo } = outsideParams(req);
+  let pulls;
+  try {
+    pulls = await vcsFor(repo).listPullRequests(repoRef(repo));
+  } catch (err) {
+    throw new HttpError(502, `Workshop couldn't list the pull requests: ${(err as Error).message}`);
+  }
+  const rows = new Map(all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND kind = 'pr'", repo.id).map((r) => [r.number, r]));
+  const body: OutsidePullView[] = pulls
+    .filter(isOutsidePull)
+    .sort((a, b) => b.number - a.number)
+    .map((p) => outsidePullView(p, rows.get(p.number)));
+  res.json(body);
+});
+
+apiRouter.post('/repos/:id/pull-requests/:number/approve', async (req, res) => {
+  check(!res.locals.token, "API tokens can't approve code. Sign in to Workshop to approve a pull request.", 403);
+  const { repo, number } = outsideParams(req);
+  const sha = (req.body ?? {}).sha;
+  check(typeof sha === 'string' && /^[0-9a-f]{40}$/i.test(sha), "Say which commit you're approving (sha).");
+  check(repo.enabled, 'Turn the repository on first.', 409);
+  let pull;
+  try {
+    pull = await vcsFor(repo).pullRequest(repoRef(repo), number);
+  } catch (err) {
+    throw new HttpError(502, `Workshop couldn't read the pull request: ${(err as Error).message}`);
+  }
+  check(pull, `Pull request #${number} wasn't found in ${repo.full_name}.`, 404);
+  check(pull.state !== 'merged', `Pull request #${number} is already merged.`, 409);
+  check(pull.state !== 'closed', `Pull request #${number} is closed.`, 409);
+  check(!pull.draft, `Pull request #${number} is a draft. Approve it once it's ready for review.`, 409);
+  check(!pull.headRef.startsWith('workshop/'), 'Workshop opened this pull request itself. It follows it through its ticket.', 409);
+  check(pull.headRepo !== undefined, "The fork this pull request came from was deleted, so Workshop can't merge it.", 409);
+  check(sha.toLowerCase() === pull.headSha.toLowerCase(), `Pull request #${number} has new commits since you looked. Review them, then approve again.`, 409);
+  const existing = pullRow(repo.id, number);
+  if (existing?.approved_sha === pull.headSha) return void res.json(ticketView(existing, repo));
+  const row = storeOutsidePull(repo, pull, { by: null, here: true, repin: true });
+  publish('tickets');
+  try {
+    await editLabels(row, [label.stage('merge')], []);
+  } catch (err) {
+    throw new HttpError(502, `Workshop recorded your approval but couldn't add the label on GitHub: ${(err as Error).message.replace(/\.$/, '')}. It tries again on the next sync.`);
+  }
+  kick();
+  res.json(ticketView(row, repo));
+});
+
+apiRouter.post('/repos/:id/pull-requests/:number/unapprove', async (req, res) => {
+  const { repo, number } = outsideParams(req);
+  const row = pullRow(repo.id, number);
+  check(row, `Workshop isn't following pull request #${number}.`, 404);
+  check(row.approved_here === 1, `${row.approved_by ?? 'Someone'} approved this pull request on GitHub. Request changes there to stop Workshop merging it.`, 409);
+  check(!activeRunId(row.id), 'An agent is working on this pull request. Stop its run first.', 409);
+  try {
+    await dropOutsidePull(repo, number, labelsOf(row), row);
+  } catch (err) {
+    throw new HttpError(502, `Couldn't remove the label on GitHub: ${(err as Error).message}`);
+  }
+  publish('tickets');
+  res.json({ ok: true });
+});
 
 apiRouter.get('/tickets/:id', (req, res) => {
   const t = ticketParam(req.params.id);

@@ -20,7 +20,7 @@ import { sweepExpiredTokens } from '../src/http/tokens.ts';
 
 // The ticket source is faked, so label edits can be recorded or made to fail, and the code host's branch rules.
 const fakeTickets = vi.hoisted(() => ({ setLabels: null as any, createTicket: null as any }));
-const fakeVcs = vi.hoisted(() => ({ mergeRules: null as any, contributors: null as any, findUser: null as any }));
+const fakeVcs = vi.hoisted(() => ({ mergeRules: null as any, contributors: null as any, findUser: null as any, listPullRequests: null as any, pullRequest: null as any }));
 vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   ticketsOf: () => fakeTickets,
@@ -762,6 +762,179 @@ describe('Set up agent image', () => {
     const again = await post();
     expect(again.status).toBe(409);
     expect(again.body.error).toBe('Ticket #21 already asks for an agent image.');
+  });
+});
+
+describe('pull requests from other people', () => {
+  const SHA = 'a'.repeat(40);
+  const MERGE = 'workshop/stage:merge';
+  let repoId = 0;
+  const pull = (over: object = {}) => ({
+    number: 40,
+    title: 'Fix a typo',
+    body: 'Typo.',
+    author: 'friend',
+    url: 'https://github.com/me/prs/pull/40',
+    labels: [] as string[],
+    updatedAt: '2026-10-13T01:00:00Z',
+    headRef: 'fix-typo',
+    headRepo: 'friend/prs' as string | null | undefined,
+    headSha: SHA,
+    maintainerCanModify: true,
+    draft: false,
+    state: 'open',
+    ...over,
+  });
+  const serve = (p: object | null) => {
+    fakeVcs.pullRequest = vi.fn(async () => p);
+  };
+  const approve = (body: object = { sha: SHA }, number = 40) => request(app).post(`/api/repos/${repoId}/pull-requests/${number}/approve`).set('cookie', cookie).send(body);
+  const unapprove = (number = 40) => request(app).post(`/api/repos/${repoId}/pull-requests/${number}/unapprove`).set('cookie', cookie).send({});
+  const rows = () => all<any>("SELECT * FROM tickets WHERE repo_id = ? AND kind = 'pr'", repoId);
+
+  beforeAll(() => {
+    const conn = one<{ id: number }>("SELECT id FROM connections WHERE kind = 'vcs'")!.id;
+    const tickets = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('tickets', 'github', 'Issues prs', '{}', '', 'ok', 0, 0)").lastInsertRowid);
+    repoId = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (?, ?, 'me/prs', 'main', 'u', 1)", conn, tickets).lastInsertRowid);
+  });
+  beforeEach(() => {
+    run("DELETE FROM tickets WHERE kind = 'pr'");
+    fakeTickets.setLabels = vi.fn().mockResolvedValue(undefined);
+    serve(pull());
+  });
+
+  it('approves the commit you saw: the row, the label and the view', async () => {
+    const res = await approve();
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ kind: 'pr', number: 40, approvedSha: SHA, approvedInWorkshop: true, approvedBy: null, headRepo: 'friend/prs', author: 'friend' });
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ approved_sha: SHA, approved_here: 1, approved_by: null, branch: 'fix-typo', head_repo: 'friend/prs', pr_number: 40 });
+    expect(fakeTickets.setLabels).toHaveBeenCalledTimes(1);
+    expect(fakeTickets.setLabels).toHaveBeenCalledWith(expect.anything(), 40, [MERGE], []);
+  });
+
+  it('answers the same approval again without a second label edit', async () => {
+    await approve();
+    const again = await approve({ sha: SHA.toUpperCase() });
+    expect(again.status).toBe(200);
+    expect(rows()).toHaveLength(1);
+    expect(fakeTickets.setLabels).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['closed', { state: 'closed' }, 409, 'Pull request #40 is closed.'],
+    ['merged', { state: 'merged' }, 409, 'Pull request #40 is already merged.'],
+    ['a draft', { draft: true }, 409, "Pull request #40 is a draft. Approve it once it's ready for review."],
+    ["Workshop's own", { headRef: 'workshop/3-x', headRepo: null }, 409, 'Workshop opened this pull request itself. It follows it through its ticket.'],
+    ['from a deleted fork', { headRepo: undefined }, 409, "The fork this pull request came from was deleted, so Workshop can't merge it."],
+    ['moved on', { headSha: 'b'.repeat(40) }, 409, 'Pull request #40 has new commits since you looked. Review them, then approve again.'],
+  ])('refuses a pull request that is %s', async (_name, over, status, error) => {
+    serve(pull(over));
+    const res = await approve();
+    expect(res.status).toBe(status);
+    expect(res.body.error).toBe(error);
+    expect(rows()).toEqual([]);
+    expect(fakeTickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it('refuses a missing sha, an unknown pull request and a repository that is off', async () => {
+    for (const body of [{}, { sha: 'abc' }]) expect((await approve(body)).status).toBe(400);
+    serve(null);
+    const gone = await approve();
+    expect(gone.status).toBe(404);
+    expect(gone.body.error).toBe("Pull request #40 wasn't found in me/prs.");
+    serve(pull());
+    run('UPDATE repos SET enabled = 0 WHERE id = ?', repoId);
+    const off = await approve();
+    run('UPDATE repos SET enabled = 1 WHERE id = ?', repoId);
+    expect(off.body.error).toBe('Turn the repository on first.');
+    expect(rows()).toEqual([]);
+    expect(fakeTickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it("doesn't let an API token approve code", async () => {
+    const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'Approver', scope: 'write' })).body.token;
+    const res = await request(app).post(`/api/repos/${repoId}/pull-requests/40/approve`).set('authorization', `Bearer ${token}`).send({ sha: SHA });
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe("API tokens can't approve code. Sign in to Workshop to approve a pull request.");
+    expect(rows()).toEqual([]);
+    expect(fakeTickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it('keeps the approval and says so when the label edit fails', async () => {
+    fakeTickets.setLabels = vi.fn().mockRejectedValue(new Error('rate limited'));
+    const res = await approve();
+    expect(res.status).toBe(502);
+    expect(res.body.error).toMatch(/recorded your approval but couldn't add the label on GitHub: rate limited/);
+    expect(rows()).toHaveLength(1);
+  });
+
+  it('unapproves: the row goes and the merge label comes off', async () => {
+    await approve();
+    fakeTickets.setLabels.mockClear();
+    const res = await unapprove();
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true });
+    expect(rows()).toEqual([]);
+    expect(fakeTickets.setLabels).toHaveBeenCalledWith(expect.anything(), 40, [], [MERGE]);
+  });
+
+  it('refuses to unapprove what is not followed, a GitHub approval, or a pull request an agent works on', async () => {
+    const none = await unapprove();
+    expect(none.status).toBe(404);
+    expect(none.body.error).toBe("Workshop isn't following pull request #40.");
+    run(
+      `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, head_repo, approved_sha, approved_by, approved_here)
+       VALUES (?, 40, 'T', '', 'u', 'friend', 'open', ?, 'x', 'pr', 'fix-typo', 40, 'friend/prs', ?, 'me', 0)`,
+      repoId,
+      JSON.stringify([MERGE]),
+      SHA,
+    );
+    const github = await unapprove();
+    expect(github.status).toBe(409);
+    expect(github.body.error).toBe('me approved this pull request on GitHub. Request changes there to stop Workshop merging it.');
+    const id = rows()[0].id;
+    run('UPDATE tickets SET approved_here = 1 WHERE id = ?', id);
+    run("INSERT INTO runs (id, repo_id, ticket_id, agent, mode, attempt, model, billing, status, started_at) VALUES ('pr-run', ?, ?, 'merge', 'normal', 1, 'm', 'subscription', 'running', 1)", repoId, id);
+    const busy = await unapprove();
+    run("DELETE FROM runs WHERE id = 'pr-run'");
+    expect(busy.status).toBe(409);
+    expect(busy.body.error).toBe('An agent is working on this pull request. Stop its run first.');
+    expect(rows()).toHaveLength(1);
+    expect(fakeTickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it("lists other people's open pull requests with their approval, in the documented shape", async () => {
+    await approve();
+    fakeVcs.listPullRequests = vi.fn(async () => [
+      pull(),
+      pull({ number: 41, headRef: 'topic', headRepo: null, headSha: 'c'.repeat(40), draft: true }),
+      pull({ number: 42, headRef: 'workshop/9-x', headRepo: null }),
+      pull({ number: 43, headRepo: undefined }),
+    ]);
+    const res = await request(app).get(`/api/repos/${repoId}/pull-requests`).set('cookie', cookie);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: any) => p.number)).toEqual([41, 40]);
+    expect(res.body[1]).toMatchObject({ number: 40, author: 'friend', headRepo: 'friend/prs', approvedInWorkshop: true, approvedBy: null, ticketId: rows()[0].id });
+    expect(res.body[0]).toMatchObject({ draft: true, headRepo: null, approvedInWorkshop: null, ticketId: null });
+    const schema = OPENAPI.components.schemas.OutsidePullView as { properties: object };
+    for (const p of res.body) expect(Object.keys(p).sort()).toEqual(Object.keys(schema.properties).sort());
+    expect(rows()).toHaveLength(1); // nothing is stored for the unapproved ones
+  });
+
+  it('shows a moved head as not approved', async () => {
+    await approve();
+    fakeVcs.listPullRequests = vi.fn(async () => [pull({ headSha: 'b'.repeat(40) })]);
+    const res = await request(app).get(`/api/repos/${repoId}/pull-requests`).set('cookie', cookie);
+    expect(res.body[0]).toMatchObject({ approvedInWorkshop: null, ticketId: null });
+  });
+
+  it('says so when GitHub cannot list them', async () => {
+    fakeVcs.listPullRequests = vi.fn().mockRejectedValue(new Error('bad credentials'));
+    const res = await request(app).get(`/api/repos/${repoId}/pull-requests`).set('cookie', cookie);
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe("Workshop couldn't list the pull requests: bad credentials");
+    expect((await request(app).get('/api/repos/99999/pull-requests').set('cookie', cookie)).status).toBe(404);
   });
 });
 
