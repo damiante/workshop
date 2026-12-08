@@ -14,6 +14,28 @@ export const isExistingIssue = (dep: string): boolean => /^#\d+$/.test(dep);
 /** GitHub writes to load a batch: one to start, then per ticket a create, a link per dep and a release. */
 export const writesFor = (order: BatchTicket[]): number => 1 + order.reduce((n, t) => n + 2 + t.deps.length, 0);
 
+export const PER_HOUR = 450; // GitHub's secondary limit on content creation is about 500 an hour
+export const PER_MINUTE = 70; // ...and about 80 a minute
+
+/** When the next write may go, given the times of writes in the last hour (oldest first). `now` when there's room. */
+export function nextWriteAt(sent: number[], now: number): number {
+  const hour = sent.filter((t) => t > now - 3600_000);
+  if (hour.length >= PER_HOUR) return hour[hour.length - PER_HOUR] + 3600_000;
+  const minute = hour.filter((t) => t > now - 60_000);
+  if (minute.length >= PER_MINUTE) return minute[minute.length - PER_MINUTE] + 60_000;
+  return now;
+}
+
+/** How long to wait before retrying a GitHub rate-limit refusal: retry-after, else x-ratelimit-reset, else backoff by attempt. */
+export function limitWaitMs(headers: Record<string, unknown>, now: number, attempt: number): number {
+  const retryAfter = Number(headers['retry-after']);
+  const reset = Number(headers['x-ratelimit-reset']);
+  let ms = Math.min(60_000 * 2 ** attempt, 15 * 60_000);
+  if (headers['retry-after'] !== undefined && Number.isFinite(retryAfter)) ms = retryAfter * 1000;
+  else if (headers['x-ratelimit-reset'] !== undefined && Number.isFinite(reset)) ms = Math.max(0, reset * 1000 - now);
+  return ms + 1000;
+}
+
 /** Validates a batch and orders it by depth (then input order), so every ticket loads after what blocks it. */
 export function planBatch(tickets: BatchTicket[]): BatchPlan {
   const errors: string[] = [];

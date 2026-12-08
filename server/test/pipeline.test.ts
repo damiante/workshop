@@ -26,7 +26,8 @@ const { initCrypto } = await import('../src/crypto.ts');
 const { all, initDb, one, run } = await import('../src/db.ts');
 const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setApiCaps, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
 const { bus, publish } = await import('../src/events.ts');
-const { activity, appendLog, getRun, readLog, runView } = await import('../src/runs.ts');
+const { activity, appendLog, getRun, readLog, runView, saveBatch } = await import('../src/runs.ts');
+const { startLoad, resumeLoads, resetLoads } = await import('../src/batches.ts');
 const { createTask, getTask, setTaskClosed, taskPrBody, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
@@ -5607,6 +5608,141 @@ describe('tasks', () => {
     it('stores nothing without a folder, or for an empty one', async () => {
       expect(stored((await ranWith(null)).id)).toBeNull();
       expect(stored((await ranWith(tar({ '.workshop-tickets/': '' }))).id)).toBeNull();
+    });
+
+    describe('loading onto GitHub', () => {
+      const batch = [
+        { id: 'a', title: 'Ticket a', body: 'Do a', deps: [] as string[] },
+        { id: 'b', title: 'Ticket b', body: 'Do b', deps: ['a', '#3'], labels: ['bug'] },
+        { id: 'c', title: 'Ticket  c ', body: 'Do c', deps: ['b'] },
+      ];
+      let calls: string[];
+      let next: number;
+      const seed = async (tickets = batch, errors: string[] = []) => {
+        const { id } = await ranWith(null);
+        saveBatch(id, { tickets, errors });
+        return id;
+      };
+      const load = (id: string) => stored(id)!.load;
+      beforeEach(() => {
+        resetLoads();
+        calls = [];
+        next = 100;
+        fake.tickets.selfLogin = () => 'bot[bot]';
+        fake.tickets.ensureLabels = vi.fn(async () => {});
+        fake.tickets.listChanged = vi.fn(async () => []);
+        fake.tickets.createTicket = vi.fn(async (_r: unknown, t: { title: string; labels: string[] }) => {
+          calls.push(`create ${t.title} [${t.labels.join(',')}]`);
+          return { number: next++, url: `https://github.com/me/app/issues/${next - 1}` };
+        });
+        fake.tickets.addBlocker = vi.fn(async (_r: unknown, n: number, blocker: number) => {
+          calls.push(`link ${n} <- ${blocker}`);
+          return { repo: 'me/app', number: blocker, state: 'open', url: '' };
+        });
+        fake.tickets.setLabels = vi.fn(async (_r: unknown, n: number, add: string[], remove: string[]) => {
+          calls.push(`labels ${n} +${add} -${remove}`);
+        });
+      });
+      afterEach(() => vi.useRealTimers());
+
+      it('creates, links and releases each ticket in the stored order', async () => {
+        const id = await seed();
+        await startLoad(id);
+        expect(calls).toEqual([
+          'create Ticket a [workshop/skip]',
+          'labels 100 + -workshop/skip',
+          'create Ticket b [workshop/skip,bug]',
+          'link 101 <- 100',
+          'link 101 <- 3',
+          'labels 101 + -workshop/skip',
+          'create Ticket c [workshop/skip]',
+          'link 102 <- 101',
+          'labels 102 + -workshop/skip',
+        ]);
+        expect(load(id)).toMatchObject({ a: { number: 100, released: true }, b: { number: 101, linked: ['a', '#3'], released: true }, c: { number: 102, linked: ['b'], released: true } });
+        expect(stored(id)).toMatchObject({ status: 'loaded', error: null, waitingUntil: null });
+      });
+
+      it('stops on an error and resumes without duplicates', async () => {
+        const id = await seed();
+        const add = fake.tickets.addBlocker;
+        fake.tickets.addBlocker = vi.fn(async (r: unknown, n: number, b: number) => {
+          if (n === 102) throw Object.assign(new Error("#101 isn't an issue in me/app."), { status: 422 });
+          return add(r, n, b);
+        });
+        await startLoad(id);
+        expect(stored(id)).toMatchObject({ status: 'failed', error: "#101 isn't an issue in me/app." });
+        expect(load(id).a.released && load(id).b.released).toBe(true);
+        expect(load(id).c).toMatchObject({ number: 102 });
+        fake.tickets.addBlocker = add;
+        await startLoad(id);
+        expect(fake.tickets.createTicket).toHaveBeenCalledTimes(3);
+        expect(stored(id)).toMatchObject({ status: 'loaded', error: null });
+        expect(load(id).c).toMatchObject({ linked: ['b'], released: true });
+      });
+
+      it('adopts an issue whose create was interrupted instead of opening another', async () => {
+        const id = await seed();
+        run("UPDATE run_batches SET load = ? WHERE run_id = ?", JSON.stringify({ a: { number: 100, released: true }, b: { creating: Date.now() - 5000 } }), id);
+        fake.tickets.listChanged = vi.fn(async () => [{ number: 101, title: 'Ticket b', body: '', state: 'open', author: 'bot[bot]', labels: ['workshop/skip', 'bug'], url: 'https://github.com/me/app/issues/101', updatedAt: '' }]);
+        await startLoad(id);
+        expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+        expect(calls.filter((c) => c.startsWith('create'))).toEqual(['create Ticket c [workshop/skip]']);
+        expect(load(id).b).toMatchObject({ number: 101, released: true, linked: ['a', '#3'] });
+        expect(load(id).b.creating).toBeUndefined();
+      });
+
+      it('picks up a batch left loading when the server restarts', async () => {
+        const id = await seed();
+        run("UPDATE run_batches SET load_status = 'loading' WHERE run_id = ?", id);
+        resumeLoads();
+        await vi.waitFor(() => expect(stored(id)!.status).toBe('loaded'));
+        expect(fake.tickets.createTicket).toHaveBeenCalledTimes(3);
+      });
+
+      it('waits out a secondary limit and then carries on', async () => {
+        const id = await seed();
+        const make = fake.tickets.createTicket;
+        let limited = false;
+        fake.tickets.createTicket = vi.fn(async (...a: unknown[]) => {
+          if (!limited) {
+            limited = true;
+            throw Object.assign(new Error('You have exceeded a secondary rate limit'), { status: 403, response: { headers: { 'retry-after': '120' } } });
+          }
+          return (make as (...x: unknown[]) => Promise<unknown>)(...a);
+        });
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const done = startLoad(id);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stored(id)).toMatchObject({ status: 'loading' });
+        expect(stored(id)!.waitingUntil).toBeGreaterThan(Date.now());
+        expect(fake.tickets.createTicket).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(121_000);
+        await done;
+        expect(stored(id)).toMatchObject({ status: 'loaded', waitingUntil: null });
+        expect(fake.tickets.createTicket).toHaveBeenCalledTimes(4);
+        expect(load(id).a.number).toBe(100);
+      });
+
+      it("doesn't start twice on the same run", async () => {
+        const id = await seed();
+        await Promise.all([startLoad(id), startLoad(id)]);
+        expect(fake.tickets.createTicket).toHaveBeenCalledTimes(3);
+      });
+
+      it('fails readably when the batch is gone', async () => {
+        const id = await seed();
+        run('UPDATE run_batches SET tickets = ? WHERE run_id = ?', JSON.stringify([{ id: 'x', title: 'X', body: 'x', deps: ['nope'] }]), id);
+        await startLoad(id);
+        expect(stored(id)).toMatchObject({ status: 'failed' });
+      });
+
+      it("keeps a loading batch when the run's batch is stored again", async () => {
+        const id = await seed();
+        await startLoad(id);
+        saveBatch(id, { tickets: [], errors: [] });
+        expect(stored(id)!.tickets).toHaveLength(3);
+      });
     });
   });
 

@@ -1,4 +1,5 @@
 import { getAgent } from '../agents.ts';
+import { resumeLoads } from '../batches.ts';
 import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
 import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostSchedule, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
@@ -79,6 +80,7 @@ function serial(pass: () => Promise<void> | void): () => Promise<void> {
 
 export function startScheduler() {
   onRunSettled(kick);
+  resumeLoads();
   setInterval(() => void tick(), TICK_MS);
   void tick();
 }

@@ -472,13 +472,19 @@ export const MIGRATIONS = [
     run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
     tickets TEXT NOT NULL,     -- JSON BatchTicket[]: load order when valid, file order otherwise
     errors TEXT,               -- JSON string[]; null when the batch is valid
-    load TEXT NOT NULL DEFAULT '{}', -- JSON { [ticket id]: BatchTicketLoad }, filled when it's loaded (#168 part 3)
+    load TEXT NOT NULL DEFAULT '{}', -- JSON { [ticket id]: BatchTicketLoad }, filled in as it's loaded (#205)
     created_at INTEGER NOT NULL
   );
   `,
   // Pull requests from other people you approved in Workshop rather than with a GitHub review (#190).
   `
   ALTER TABLE tickets ADD COLUMN approved_here INTEGER NOT NULL DEFAULT 0;
+  `,
+  `
+  -- Loading a ticket batch onto GitHub (#205).
+  ALTER TABLE run_batches ADD COLUMN load_status TEXT NOT NULL DEFAULT 'idle'; -- idle | loading | loaded | failed
+  ALTER TABLE run_batches ADD COLUMN load_error TEXT;                          -- why the last load stopped
+  ALTER TABLE run_batches ADD COLUMN load_wait_until INTEGER;                  -- set while waiting for GitHub's limits
   `,
 ];
 
