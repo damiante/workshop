@@ -31,6 +31,7 @@ export interface RemotePullRequest {
   headRepo: string | null | undefined;
   headSha: string;
   maintainerCanModify: boolean;
+  draft: boolean;
 }
 
 export interface RemoteTicket {
@@ -184,6 +185,8 @@ export interface VcsHost {
   pullRequestState(repo: RepoRef, number: number, reviewers: string[]): Promise<PullRequestState>;
   /** Open pull requests, every page. */
   listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]>;
+  /** One pull request in any state; null when there's no such pull request. */
+  pullRequest(repo: RepoRef, number: number): Promise<(RemotePullRequest & { state: 'open' | 'closed' | 'merged' }) | null>;
   /** Who approved: the latest approving or changes-requested review of any of `commits` by one of `reviewers`, when that's an approval. A comment review never counts. */
   approvedBy(repo: RepoRef, number: number, commits: string[], reviewers: string[]): Promise<string | null>;
   reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]>;

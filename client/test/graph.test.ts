@@ -12,7 +12,7 @@ const view = (over: Partial<TicketView> = {}): TicketView => ({
   author: 'me',
   kind: 'issue',
   headRepo: null,
-  approvedSha: null,
+  approvedSha: null, approvedBy: null, approvedInWorkshop: false,
   state: 'open',
   labels: [],
   size: null,

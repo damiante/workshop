@@ -198,7 +198,7 @@ async function advanceOutside(t: TicketRow, number: number, pr: PullRequestState
     return 'waiting';
   }
   // pr.decision counts a comment review from you as changes under a token; here only a real review of these commits counts.
-  if (!(await vcs.approvedBy(ref, number, reviewedCommits(t), getSettings().authors))) {
+  if (!t.approved_here && !(await vcs.approvedBy(ref, number, reviewedCommits(t), getSettings().authors))) {
     await dropOutsidePull(t);
     return 'waiting';
   }

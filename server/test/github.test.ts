@@ -342,7 +342,7 @@ describe('GitHub createTicket', () => {
 
 describe('GitHub outside pull requests', () => {
   const pulls = [
-    { number: 1, node_id: 'n1', title: 'Fork', body: null, user: { login: 'friend' }, html_url: 'u1', labels: [{ name: 'bug' }], updated_at: 't', created_at: 'c', head: { ref: 'fix', sha: 'aaa', repo: { full_name: 'friend/app' } }, maintainer_can_modify: true },
+    { number: 1, node_id: 'n1', title: 'Fork', body: null, user: { login: 'friend' }, html_url: 'u1', labels: [{ name: 'bug' }], updated_at: 't', created_at: 'c', head: { ref: 'fix', sha: 'aaa', repo: { full_name: 'friend/app' } }, maintainer_can_modify: true, draft: true },
     { number: 2, title: 'Same repo', body: 'b', user: { login: 'mate' }, html_url: 'u2', labels: [], updated_at: 't', head: { ref: 'topic', sha: 'bbb', repo: { full_name: 'Me/App' } }, maintainer_can_modify: false },
     { number: 3, title: 'Gone', body: '', user: null, html_url: 'u3', labels: [], updated_at: 't', head: { ref: 'old', sha: 'ccc', repo: null } },
   ];
@@ -362,8 +362,24 @@ describe('GitHub outside pull requests', () => {
     const list = await app.listPullRequests(repo);
     expect(paginate).toHaveBeenCalledWith('GET /repos/{owner}/{repo}/pulls', expect.objectContaining({ state: 'open', per_page: 100 }));
     expect(list.map((p) => p.headRepo)).toEqual(['friend/app', null, undefined]);
-    expect(list[0]).toMatchObject({ number: 1, headRef: 'fix', headSha: 'aaa', author: 'friend', labels: ['bug'], maintainerCanModify: true, body: '' });
+    expect(list[0]).toMatchObject({ number: 1, headRef: 'fix', headSha: 'aaa', author: 'friend', labels: ['bug'], maintainerCanModify: true, body: '', draft: true });
+    expect(list[1].draft).toBe(false);
     expect(list[2].author).toBe('ghost');
+  });
+
+  it('reads one pull request in any state, and null when there is none', async () => {
+    const one = (data: object) => {
+      const { app } = gh([]);
+      vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(async () => ({ data })), paginate: vi.fn() });
+      return app;
+    };
+    const open = await one({ ...pulls[0], state: 'open', merged: false }).pullRequest(repo, 1);
+    expect(open).toMatchObject({ number: 1, state: 'open', draft: true, headRepo: 'friend/app', headSha: 'aaa' });
+    expect((await one({ ...pulls[1], state: 'closed', merged: true }).pullRequest(repo, 2))?.state).toBe('merged');
+    expect((await one({ ...pulls[1], state: 'closed', merged: false }).pullRequest(repo, 2))?.state).toBe('closed');
+    const app = gh([]).app;
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(async () => Promise.reject(Object.assign(new Error('Not Found'), { status: 404 }))), paginate: vi.fn() });
+    await expect(app.pullRequest(repo, 9)).resolves.toBeNull();
   });
 
   it('names the approver of the current commit only', async () => {

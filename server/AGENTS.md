@@ -15,7 +15,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 | `src/events.ts` | Topic bus plus SSE helper. `publish('runs')` makes browsers refetch run views. An agent's activity text alone publishes `activity`, which only the views showing it listen to. SSE streams send a visible `ping` event every 15 s |
 | `src/alerts.ts` | `raiseAlert` (de-duplicated by kind and ref) and `clearAlert` |
 | `src/agents.ts` | Agent-class settings, defaults, suggested models |
-| `src/tickets.ts` | Ticket and repo rows, views, `editLabels` (remote first, then local mirror) |
+| `src/tickets.ts` | Ticket and repo rows, views, `editLabels` (remote first, then local mirror), and the outside pull request rows (`storeOutsidePull`, `dropOutsidePull`, shared by the sync and the approve routes) |
 | `src/runs.ts` | Run rows and views, run log files (`DATA_DIR/runs/<id>.jsonl`), live activity |
 | `src/skills.ts` | The skills Workshop ships (`skills/`): listing and the files to write into a run |
 | `src/tasks.ts` | Task rows and views, create, close and reopen |
