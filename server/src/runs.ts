@@ -128,6 +128,7 @@ export function toView(r: ViewRow): RunView {
     billing: r.billing,
     status: r.status,
     queueReason: r.queue_reason,
+    browser: r.browser === 1,
     step: r.step,
     summary: r.summary,
     activity: activity.get(r.id) ?? null,

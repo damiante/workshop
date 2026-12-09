@@ -4,6 +4,7 @@ import type { AgentName, Finding, RunView, TaskView } from '../../../server/src/
 import { api, useApi, useNow } from '../api.ts';
 import { Markdown } from '../components/Markdown.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
+import { replyBody, replyTarget } from '../reply.ts';
 import { AGENT_LABEL, clock, duration, isActive, taskState } from '../format.ts';
 import { AgentSelect, BrowserBox, PullRequestBox } from './Tasks.tsx';
 
@@ -98,6 +99,36 @@ function RunBlock({ run, n, now }: { run: RunView; n: number; now: number }) {
   );
 }
 
+export function ReplyBox({ taskId, run }: { taskId: string | number; run: RunView }) {
+  const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const send = (e: FormEvent) => {
+    e.preventDefault();
+    setSending(true);
+    setProblem(null);
+    // A run that queues comes back as status 'queued'; the runs list then shows it as waiting.
+    api<RunView>(`/tasks/${taskId}/runs`, { body: replyBody(run, text) })
+      .then(() => setText(''), (err: Error) => setProblem(err.message))
+      .finally(() => setSending(false));
+  };
+  return (
+    <form className="panel-body stack" onSubmit={send}>
+      <label className="field">
+        <span>Reply to {AGENT_LABEL[run.agent]}</span>
+        <textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} maxLength={20_000} placeholder="Answer the questions above, or say what to do next" />
+      </label>
+      <ErrorNote error={problem} />
+      <div className="row">
+        <button type="submit" className="primary" disabled={sending || !text.trim()}>
+          {sending ? 'Sending…' : 'Reply'}
+        </button>
+        <span className="small muted">Starts the same agent{run.browser ? ', with a browser,' : ''} with your reply as its instructions.</span>
+      </div>
+    </form>
+  );
+}
+
 function StartAgent({ task, agents }: { task: TaskView; agents: AgentName[] }) {
   const [agent, setAgent] = useState<AgentName | null>(null);
   const [prompt, setPrompt] = useState('');
@@ -145,6 +176,7 @@ export function Task() {
   if (!data) return null;
   const t = data;
   const state = taskState(t);
+  const replyTo = replyTarget(t);
   const working = Boolean(t.latest && isActive(t.latest) && t.latest.status !== 'queued');
   const setClosed = (closed: boolean) => {
     setBusy(true);
@@ -214,6 +246,7 @@ export function Task() {
         ) : (
           <p className="empty">No agent has worked on this task yet.</p>
         )}
+        {replyTo && <ReplyBox taskId={t.id} run={replyTo} />}
       </Panel>
       <Panel title="Start another agent">
         <StartAgent task={t} agents={t.agents} />
