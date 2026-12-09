@@ -29,7 +29,7 @@ const { bus, publish } = await import('../src/events.ts');
 const { activity, appendLog, getRun, readLog, runView } = await import('../src/runs.ts');
 const { createTask, getTask, setTaskClosed, taskPrBody, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
-const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
+const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, RESULT_TASKS_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { advanceMerge } = await import('../src/scheduler/merge.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
@@ -1072,6 +1072,28 @@ describe('runner', () => {
       const r = await settle(id);
       expect(r).toMatchObject({ status: 'succeeded', summary: 'Done.' });
       expect(readLog(id).map((e) => e.text)).not.toContain(STOPPED);
+    });
+
+    it('stops a container whose background task never finishes, a few minutes after the agent last spoke', async () => {
+      const { stream, say } = live();
+      const id = go();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await say(tasks('server'), DONE); // a server the agent left running
+        await vi.advanceTimersByTimeAsync(RESULT_TASKS_GRACE_MS - 1000);
+        expect(stream.killed).toBe(false);
+        // Something wakes the agent: the wait starts again from what it says.
+        await say(toolUse('b'), toolResult('b'), DONE);
+        await vi.advanceTimersByTimeAsync(RESULT_TASKS_GRACE_MS - 1000);
+        expect(stream.killed).toBe(false);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(stream.killed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await settle(id)).toMatchObject({ status: 'succeeded', summary: 'Done.' });
+      expect(readLog(id).map((e) => e.text)).toContain('Workshop stopped the container: the agent had returned its result, and a background command it left running never finished.');
+      expect(all("SELECT id FROM alerts WHERE kind = 'container-killed'")).toHaveLength(0);
     });
 
     it('stops the container once the background task list empties after the result', async () => {

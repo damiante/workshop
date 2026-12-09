@@ -85,6 +85,12 @@ export const PAUSE_GRACE_MS = 10 * 60_000;
  * `claude -p` can linger after its result, and the result is all Workshop needs, so it then stops the container.
  */
 export const RESULT_GRACE_MS = 5_000;
+/**
+ * How long it may stay up after the result while a background task is still listed and the agent says nothing more.
+ * A task that finishes can wake the agent for a later result, so this is longer; but a server the agent left running
+ * never finishes, and would otherwise hold the slot until the run's time limit.
+ */
+export const RESULT_TASKS_GRACE_MS = 3 * 60_000;
 const driving = new Set<string>();
 export const isDriving = (id: string) => driving.has(id);
 /** Running agents' "a pause was just requested" callbacks, so a request acts at once when the agent is between turns. */
@@ -537,6 +543,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   let trailing: NodeJS.Timeout | undefined;
   // Stops the container once the result is in, nothing is running in the background, and the rest of the output has had time to flush.
   let lingering: NodeJS.Timeout | undefined;
+  let lingeringFor = 0;
   // A new session records the limits it starts with; a re-attach keeps the ones it has.
   if (!(r.step === 'run' && r.container_id)) {
     setRun(r.id, { max_turns: agent.max_turns, timeout_min: agent.timeout_min });
@@ -551,6 +558,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     (text, replayed) => {
       const before = claude.activity;
       const hadResult = !!claude.result;
+      const lastResult = claude.result;
       const hadSkills = !!claude.skills;
       readClaudeLine(claude, text);
       if (!hadSkills && claude.skills && ctx.task) {
@@ -597,19 +605,35 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
         }
       }
       // Once the result is in and nothing the agent started is still running, stop the container: `claude -p`
-      // would otherwise wait on it. While a task is listed, a later result may replace this one, so wait.
+      // would otherwise wait on it. While a task is listed, a later result may replace this one, so wait longer,
+      // counting from the last thing the agent said: a task that wakes it starts the wait again, and one that
+      // never ends (a server left running) doesn't hold the slot.
       // Also after a re-attach: a container that never exited is still holding the slot. Once a new turn starts
       // after the result, wait for that turn's own result: stopping it mid-way would publish the stale one.
-      if (claude.result && !claude.superseded && !claude.backgroundTasks?.length) {
+      if (claude.superseded) {
+        clearTimeout(lingering);
+        lingering = undefined;
+      } else if (claude.result) {
+        const wait = claude.backgroundTasks?.length ? RESULT_TASKS_GRACE_MS : RESULT_GRACE_MS;
+        const spoke = claude.result !== lastResult || text.startsWith('{"type":"assistant"');
+        if (lingering && (wait !== lingeringFor || (spoke && wait === RESULT_TASKS_GRACE_MS))) {
+          clearTimeout(lingering);
+          lingering = undefined;
+        }
+        lingeringFor = wait;
         lingering ??= setTimeout(() => {
           const id = getRun(r.id)?.container_id;
           if (!id) return;
-          appendLog(r.id, { step: 'workshop', stream: 'stdout', text: 'Workshop stopped the container: the agent had returned its result, but Claude Code was still running.' });
+          appendLog(r.id, {
+            step: 'workshop',
+            stream: 'stdout',
+            text:
+              wait === RESULT_TASKS_GRACE_MS
+                ? 'Workshop stopped the container: the agent had returned its result, and a background command it left running never finished.'
+                : 'Workshop stopped the container: the agent had returned its result, but Claude Code was still running.',
+          });
           void ctx.env.kill(id).catch(() => {});
-        }, RESULT_GRACE_MS);
-      } else if (lingering) {
-        clearTimeout(lingering);
-        lingering = undefined;
+        }, wait);
       }
     },
     timeoutMin * 60_000,
