@@ -1,6 +1,6 @@
 // Every external tool sits behind one of these interfaces. Adding GitLab, Jira or another runtime
 // means a new folder under providers/ implementing the relevant interface, plus its ProviderInfo.
-import type { Billing } from '../api-types.ts';
+import type { AgentName, Billing } from '../api-types.ts';
 
 export interface RepoRef {
   fullName: string;
@@ -13,6 +13,25 @@ export interface LabelDef {
   name: string;
   color: string;
   description: string;
+}
+
+/** An open pull request, as listed. */
+export interface RemotePullRequest {
+  number: number;
+  nodeId?: string;
+  title: string;
+  body: string;
+  author: string;
+  url: string;
+  labels: string[];
+  updatedAt: string;
+  createdAt?: string;
+  headRef: string;
+  /** The fork's full name; null for a branch in the same repository; undefined when the fork was deleted. */
+  headRepo: string | null | undefined;
+  headSha: string;
+  maintainerCanModify: boolean;
+  draft: boolean;
 }
 
 export interface RemoteTicket {
@@ -125,6 +144,13 @@ export interface MergeRules {
   unknown: string[];
 }
 
+/** Where an outside pull request's head lives. */
+export interface OutsidePull {
+  /** The fork's full name; null for a branch in the base repository. */
+  headRepo: string | null;
+  maintainerCanModify: boolean;
+}
+
 export interface BranchState {
   ahead: number;
   behind: number;
@@ -136,8 +162,16 @@ export interface VcsHost {
   listRepos(): Promise<RepoRef[]>;
   /** When the host's API rate limit, last reported as hit, resets; null when it isn't limited now. */
   rateLimitedUntil?(): number | null;
+  /** Logins of people (not bots) who have committed to the repository, most commits first, at most 100. */
+  contributors(repo: RepoRef): Promise<string[]>;
+  /** The user's login as the host spells it, or null when no such user exists. */
+  findUser(repo: RepoRef, login: string): Promise<string | null>;
   createBranch(repo: RepoRef, branch: string, ticket: { number: number; nodeId?: string }): Promise<void>;
   gitAccess(repo: RepoRef, write: boolean): Promise<GitAccess>;
+  /** Why Workshop can't push to this pull request's head branch, phrased to follow "because"; null when it can. A reason means Workshop carries the pull request on a branch of its own instead. */
+  pullRequestPushBlock(pr: OutsidePull): string | null;
+  /** Write access whose url points at the repository the pull request's head lives in. Throws when `pullRequestPushBlock` gives a reason. */
+  gitAccessForPullRequest(repo: RepoRef, pr: OutsidePull): Promise<GitAccess>;
   fileUrl(repo: RepoRef, branch: string, path: string): string;
   /** The files directly inside folder `path` on `ref`, by name (subfolders are skipped). Null when the folder doesn't exist. */
   readFolder(repo: RepoRef, ref: string, path: string): Promise<Record<string, Buffer> | null>;
@@ -149,13 +183,24 @@ export interface VcsHost {
   /** Missing branches are ignored. */
   deleteBranch(repo: RepoRef, branch: string): Promise<void>;
   pullRequestState(repo: RepoRef, number: number, reviewers: string[]): Promise<PullRequestState>;
+  /** Open pull requests, every page. */
+  listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]>;
+  /** One pull request in any state; null when there's no such pull request. */
+  pullRequest(repo: RepoRef, number: number): Promise<(RemotePullRequest & { state: 'open' | 'closed' | 'merged' }) | null>;
+  /** Who approved: the latest approving or changes-requested review of any of `commits` by one of `reviewers`, when that's an approval. A comment review never counts. */
+  approvedBy(repo: RepoRef, number: number, commits: string[], reviewers: string[]): Promise<string | null>;
   reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]>;
   requestReview(repo: RepoRef, number: number, login: string): Promise<void>;
-  /** Merge the base branch into the PR branch server-side (no conflicts). */
-  updateBranch(repo: RepoRef, number: number): Promise<void>;
-  merge(repo: RepoRef, number: number): Promise<{ merged: boolean; message?: string }>;
+  /** Merge the base branch into the PR branch server-side (no conflicts). With `expectedHeadSha`, refused when the head has moved. */
+  updateBranch(repo: RepoRef, number: number, expectedHeadSha?: string): Promise<void>;
+  /** Squash-merge by default; `'merge'` makes a merge commit. With `sha`, refused (merged: false) when the head isn't that commit. */
+  merge(repo: RepoRef, number: number, sha?: string, method?: 'squash' | 'merge'): Promise<{ merged: boolean; message?: string; sha?: string; url?: string }>;
+  /** Whether `sha` is GitHub's update of a pull request from `from`, made by Workshop: a merge with `from` as first parent, signed by GitHub, authored by Workshop's account. */
+  isOwnUpdate(repo: RepoRef, sha: string, from: string): Promise<boolean>;
   /** How `branch` stands against the default branch, with the first line of each of its own commits, oldest first. */
   branchState(repo: RepoRef, branch: string): Promise<BranchState>;
+  /** Files and lines changed on `head` since it left `base`. Optional: not every host can say. */
+  diffStats?(repo: RepoRef, base: string, head: string): Promise<{ files: number; additions: number; deletions: number }>;
   /** Merge the default branch into `branch` server-side. */
   mergeDefaultInto(repo: RepoRef, branch: string): Promise<'merged' | 'conflict'>;
   /** Put `branch`'s files on the default branch as one commit. Refused (`ok: false`) unless `branch` holds everything on the default branch. */
@@ -175,11 +220,15 @@ export interface HostSpecs {
 
 export interface StepSpec {
   image: string;
+  /** Replaces the image's entrypoint, for a step that isn't one of the agent image's own. */
+  entrypoint?: string[];
   cmd: string[];
   env: Record<string, string>;
   /** Files written into the container before it starts (path → content). Names ending in "/" are folders. */
   files?: Record<string, string | Buffer>;
   volume?: string;
+  /** Other volumes on the host, by name, and where each is mounted. */
+  mounts?: { volume: string; target: string }[];
   labels: Record<string, string>;
   cpus?: number;
   memoryMb?: number;
@@ -231,9 +280,25 @@ export interface ModelInfo {
 }
 
 /** An AI model provider and the agent runtime that uses it (Claude Code first). */
+/** What a provider changes about a step when its agent isn't Claude Code, which the agent image's entrypoint runs. */
+export interface StepOverride {
+  entrypoint: string[];
+  cmd: string[];
+  env: Record<string, string>;
+  mounts: { volume: string; target: string }[];
+}
+
 export interface ModelProvider {
   models(): ModelInfo[];
   billing(): Billing[];
   /** Environment for the agent container; credentials for exactly one billing mode. */
   launchEnv(billing: Billing): Record<string, string>;
+  /** Its own way to run the agent (`run`) or read the plan's usage (`probe`); without it, the image's entrypoint does both. */
+  step?(kind: 'run' | 'probe'): StepOverride;
+  /** How many runs may use the connection at once, when it has a limit of its own. */
+  limit?(): number;
+  /** The agents whose runs it takes whenever it is free, whatever model they are set to. */
+  roles?(): AgentName[];
+  /** The model such a run uses, given the agent's own. */
+  model?(own?: string | null): string;
 }

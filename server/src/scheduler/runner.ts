@@ -8,13 +8,16 @@ import { all, run } from '../db.ts';
 import { publish } from '../events.ts';
 import { hitUsageLimit, readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { limitsFor, type DockerConfig } from '../providers/docker/index.ts';
+import { listSkills, skillFiles } from '../skills.ts';
 import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
 import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
 import { collectAgentMedia, deleteMedia, fetchTicketImages, listMedia, mediaFiles, warn, type IssueImage } from '../media.ts';
-import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, type RunRow } from '../runs.ts';
+import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, saveBatch, taskResultOf, type RunRow } from '../runs.ts';
 import { getSettings } from '../settings.ts';
+import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
+import { getTask, taskDocPath, taskPrBody, taskSkills, touchTask, type TaskRow } from '../tasks.ts';
 import {
   addLinks,
   branchOf,
@@ -39,19 +42,21 @@ import {
   sourceFor,
   splitDepth,
   vcsFor,
+  type Carry,
   type Raised,
   type RepoRow,
   type TicketRow,
 } from '../tickets.ts';
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
-import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt } from '../workflow/prompts.ts';
-import { BLOCKING_AGENTS, isLarge, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
+import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
+import { BLOCKING_AGENTS, isLarge, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
+import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
 import { check } from '../http/util.ts';
 import { ALLOWANCE_MAX_AGE_MS, formatTime, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
-import { advanceMerge } from './merge.ts';
+import { advanceMerge, carryBranch } from './merge.ts';
 import { checkRaiseRate, MAX_RAISED_BODY, MAX_RAISED_TITLE, sameTitle, score, storeCreated } from './raise.ts';
 
 export { checkRaiseRate };
@@ -66,9 +71,9 @@ class HostUnreachable extends Error {}
 /** The agent used up its turns or its time without finishing. */
 class LimitReached extends Error {}
 
-/** Whether the Classifier may break this ticket into smaller ones, and whether it has to. */
+/** Whether the Classifier may break this ticket into smaller ones, and whether it has to. Never, with the setting off. */
 function splitRule(t: TicketRow, mode: 'normal' | 'delta'): SplitRule {
-  const allowed = mode === 'normal' && !t.pr_number && splitDepth(t) < MAX_SPLIT_DEPTH;
+  const allowed = getSettings().splitTickets && mode === 'normal' && !t.pr_number && splitDepth(t) < MAX_SPLIT_DEPTH;
   return { allowed, required: allowed && labelsOf(t).includes(label.tooBig) };
 }
 
@@ -80,6 +85,12 @@ export const PAUSE_GRACE_MS = 10 * 60_000;
  * `claude -p` can linger after its result, and the result is all Workshop needs, so it then stops the container.
  */
 export const RESULT_GRACE_MS = 5_000;
+/**
+ * How long it may stay up after the result while a background task is still listed and the agent says nothing more.
+ * A task that finishes can wake the agent for a later result, so this is longer; but a server the agent left running
+ * never finishes, and would otherwise hold the slot until the run's time limit.
+ */
+export const RESULT_TASKS_GRACE_MS = 3 * 60_000;
 const driving = new Set<string>();
 export const isDriving = (id: string) => driving.has(id);
 /** Running agents' "a pause was just requested" callbacks, so a request acts at once when the agent is between turns. */
@@ -102,8 +113,13 @@ function setRun(id: string, fields: Partial<Record<keyof RunRow, string | number
 
 interface Ctx {
   run: RunRow;
-  ticket: TicketRow;
+  /** Null for a task run. */
+  ticket: TicketRow | null;
+  /** Null for a ticket run. */
+  task: TaskRow | null;
   repo: RepoRow;
+  /** What alerts call the run: owner/repo#12, or "Task 3 in owner/repo". */
+  what: string;
   env: Environment;
   host: { name: string; cfg: DockerConfig };
   image: string;
@@ -111,21 +127,33 @@ interface Ctx {
 }
 
 function context(r: RunRow): Ctx {
-  const ticket = getTicket(r.ticket_id);
-  if (!ticket) throw new Error('The ticket no longer exists in Workshop.');
-  const repo = getRepo(ticket.repo_id)!;
+  const ticket = r.ticket_id === null ? null : getTicket(r.ticket_id);
+  if (ticket === undefined) throw new Error('The ticket no longer exists in Workshop.');
+  const task = r.task_id === null ? null : getTask(r.task_id);
+  if (task === undefined) throw new Error('The task no longer exists in Workshop.');
+  const repo = getRepo(r.repo_id);
+  if (!repo) throw new Error('The repository no longer exists in Workshop.');
   const conn = getConnection(r.environment_id);
   if (!conn) throw new Error('The agent host for this run was removed.');
+  const images = { repo: repo.image || null, base: config.agentImage, browser: config.agentBrowserImage };
+  const ui = ticket ? Boolean(ticket.ui) : Boolean(r.browser);
+  const subject: Record<string, string> = ticket ? { 'workshop.ticket': `${repo.full_name}#${ticket.number}` } : { 'workshop.task': `${repo.full_name} task ${task!.id}` };
   return {
     run: r,
     ticket,
+    task,
     repo,
+    what: ticket ? `${repo.full_name}#${ticket.number}` : `Task ${task!.id} in ${repo.full_name}`,
     env: environmentOf(conn),
     host: { name: conn.name, cfg: conn.config as unknown as DockerConfig },
-    image: r.image ?? imageFor(r.agent, parseLabels(labelsOf(ticket)), { repo: repo.image || null, base: config.agentImage, browser: config.agentBrowserImage }, Boolean(ticket.ui)),
-    labels: { 'workshop.instance': config.instance, 'workshop.run': r.id, 'workshop.ticket': `${repo.full_name}#${ticket.number}`, 'workshop.agent': r.agent },
+    // On a task the browser flag alone picks the browser image, whatever the agent.
+    image: r.image ?? (ticket ? imageFor(r.agent, parseLabels(labelsOf(ticket)), images, ui) : imageFor('task', parseLabels([]), images, ui)),
+    labels: { 'workshop.instance': config.instance, 'workshop.run': r.id, ...subject, 'workshop.agent': r.agent },
   };
 }
+
+/** The branch the run works on: the ticket's, or the one its task's runs share. */
+const branchFor = (ctx: Ctx) => (ctx.ticket ? branchOf(ctx.ticket) : ctx.task!.branch);
 
 const builds = new Map<string, Promise<void>>();
 
@@ -237,8 +265,11 @@ async function prepareSpec(ctx: Ctx) {
     env: {
       REPO_URL: access.url,
       CLEAN_URL: access.cleanUrl,
-      BRANCH: branchOf(ctx.ticket),
+      BRANCH: branchFor(ctx),
       BASE_BRANCH: ctx.repo.default_branch,
+      // Reviewers judge the change as it was made, not a merge of the base into it.
+      ...(ctx.ticket?.kind === 'pr' ? { HEAD_REF: `refs/pull/${ctx.ticket.pr_number}/head`, APPROVED_SHA: ctx.ticket.approved_sha ?? '' } : {}),
+      MERGE_BASE: ctx.run.agent === 'code-review' || ctx.run.agent === 'design-review' ? '' : '1',
       GIT_NAME: access.name,
       GIT_EMAIL: access.email,
     },
@@ -255,15 +286,38 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     SESSION_ID: r.id,
     EFFORT: agent.effort ?? '',
     MAX_TURNS: String(r.max_turns ?? agent.max_turns),
-    MAX_BUDGET_USD: r.billing === 'api' ? String(getSettings().apiRunCapUsd) : '',
+    MAX_BUDGET_USD: r.billing === 'api' ? String(model.apiCaps.perRunUsd) : '',
     RESUME: r.resumes > 0 ? '1' : '',
   };
-  const blockers = mayRaiseBlockers(ctx.repo, ctx.ticket, r.agent);
-  const files: Record<string, string | Buffer> = {
-    '.workshop/': '',
-    '.workshop/schema.json': JSON.stringify(schemaFor(r.agent, { noticed: mayRaise(ctx.repo, ctx.ticket, r.agent), blockers })),
-  };
-  if (r.resumes === 0) {
+  // A task run has no ticket to raise from, and its own result schema.
+  const blockers = ctx.ticket ? mayRaiseBlockers(ctx.repo, ctx.ticket, r.agent) : false;
+  const schema = ctx.task ? taskSchemaFor(r.agent) : schemaFor(r.agent, { noticed: ctx.ticket ? mayRaise(ctx.repo, ctx.ticket, r.agent) : false, blockers });
+  const files: Record<string, string | Buffer> = { '.workshop/': '', '.workshop/schema.json': JSON.stringify(schema) };
+  if (r.resumes === 0 && ctx.task) {
+    // A task run: the task, its earlier runs' instructions and outcomes, and the owner's instructions. No ticket or media.
+    const task = ctx.task;
+    const branch = branchFor(ctx);
+    const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
+    const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL], true);
+    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent) })}\n\n${environment}`;
+    const earlier = all<RunRow>('SELECT * FROM runs WHERE task_id = ? AND id != ? AND ended_at IS NOT NULL ORDER BY started_at, rowid', task.id, r.id);
+    files['.workshop/prompt.md'] = taskRunPrompt({
+      agent: r.agent,
+      repo: ctx.repo.full_name,
+      base: ctx.repo.default_branch,
+      branch,
+      docPath: taskDocPath(task),
+      task: { id: task.id, title: task.title, body: task.body },
+      history: earlier.map((h) => ({ agent: h.agent, prompt: h.prompt, status: h.status, error: h.error, result: taskResultOf(h), endedAt: h.ended_at })),
+      prompt: r.prompt,
+    });
+    // The skills the task loads, written where Claude Code looks for them. A resumed run's volume has them already.
+    const shipped = new Set(listSkills().map((s) => s.name));
+    for (const name of taskSkills(task)) {
+      if (shipped.has(name)) Object.assign(files, skillFiles(name));
+      else warn(r.id, `Workshop no longer ships the skill "${name}", so this run doesn't have it.`);
+    }
+  } else if (r.resumes === 0 && ctx.ticket) {
     const t = ctx.ticket;
     const repo = repoRef(ctx.repo);
     const source = sourceFor(ctx.repo);
@@ -275,10 +329,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       warn(r.id, `Workshop skipped the images in the issue: ${(err as Error).message}`);
     }
     const comments = await source.comments(repo, t.number);
-    // Comments stay with the authors you allow, even where tickets come from anyone: a comment is an instruction to
-    // the agent. The one exception there is the ticket's own author, who asked for the work.
-    const asker = ctx.repo.any_author ? t.author.toLowerCase() : null;
-    const included = comments.filter((c) => isAllowedAuthor(c.author) || c.author === source.selfLogin() || c.author.toLowerCase() === asker);
+    const included = comments.filter((c) => isAllowedAuthor(c.author, ctx.repo) || c.author === source.selfLogin());
     await fetchTicketImages(r.id, t.id, included.flatMap((c) => (c.images ?? []).map((ref): IssueImage => ({ source: 'comment', ref }))));
     const review = t.pr_number && r.agent !== 'merge' ? await vcsFor(ctx.repo).reviewFeedback(repo, t.pr_number, getSettings().authors) : [];
     await fetchTicketImages(r.id, t.id, review.flatMap((c) => (c.images ?? []).map((ref): IssueImage => ({ source: 'comment', ref }))));
@@ -322,6 +373,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       raiseBlockers: blockers && r.agent === 'classifier',
       ui: Boolean(t.ui),
       media: stored.map((m) => ({ name: m.name, source: m.source, runId: m.run_id, caption: m.caption })),
+      outside: t.kind === 'pr',
       rescue: r.agent === 'merge' && parseLabels(labels).stage === 'reconcile' && rescue ? { branch: rescue.branch, agent: rescue.agent, summary: rescue.result.summary } : undefined,
       rework: reworkOf(t) ?? undefined,
       reworkOn: ctx.repo.rework_on,
@@ -329,23 +381,43 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     });
     Object.assign(files, mediaFiles(t.id));
   }
-  return { cmd: ['run'], env, files };
+  // An agent that isn't Claude Code (Codex) runs through its provider's own command, on the same files.
+  const own = modelsOf(model).step?.('run');
+  return own ? { ...own, env: { ...env, ...own.env }, files } : { cmd: ['run'], env, files };
 }
 
 async function publishSpec(ctx: Ctx) {
-  const access = await vcsFor(ctx.repo).gitAccess(repoRef(ctx.repo), true);
+  // Someone else's pull request: push where its head lives, and only on top of the commit the owner approved.
+  // Read fresh, because approved_sha may have moved since the run started.
+  const outside = ctx.ticket?.kind === 'pr' ? getTicket(ctx.ticket.id) : null;
+  const vcs = vcsFor(ctx.repo);
+  // Where Workshop can't push to the head, the merge commit goes to a carry branch in the base repository.
+  const carry = outside ? carryBranch(outside, ctx.repo) : null;
+  const access = carry
+    ? await vcs.gitAccess(repoRef(ctx.repo), true)
+    : outside
+    ? await vcs.gitAccessForPullRequest(repoRef(ctx.repo), { headRepo: outside.head_repo, maintainerCanModify: outside.maintainer_can_modify === 1 })
+    : await vcs.gitAccess(repoRef(ctx.repo), true);
   return {
     cmd: ['publish'],
-    env: { PUSH_URL: access.url, BRANCH: branchOf(ctx.ticket), BASE_BRANCH: ctx.repo.default_branch, GIT_NAME: access.name, GIT_EMAIL: access.email },
+    env: {
+      PUSH_URL: access.url,
+      BRANCH: branchFor(ctx),
+      BASE_BRANCH: ctx.repo.default_branch,
+      ...(outside ? { APPROVED_SHA: outside.approved_sha ?? '' } : {}),
+      ...(carry ? { CARRY_BRANCH: carry, HEAD_REF: `refs/pull/${outside!.pr_number}/head` } : {}),
+      GIT_NAME: access.name,
+      GIT_EMAIL: access.email,
+    },
   };
 }
 
-function describeError(res: NonNullable<ClaudeRun['result']>, maxTurns: number): string {
+function describeError(res: NonNullable<ClaudeRun['result']>, maxTurns: number, runCapUsd: number | undefined): string {
   switch (res.subtype) {
     case 'error_max_turns':
       return `Reached the ${maxTurns}-turn limit.`;
     case 'error_max_budget_usd':
-      return `Reached the $${getSettings().apiRunCapUsd} per-run API budget.`;
+      return runCapUsd === undefined ? 'Reached the per-run API budget.' : `Reached the $${runCapUsd} per-run API budget.`;
     case 'error_max_structured_output_retries':
       return "Couldn't produce a valid structured result.";
     default:
@@ -372,7 +444,7 @@ const summarize = (r: AgentResult) => {
 /** Copies the images an agent left in /work/media into the ticket's store. Problems are run warnings, never failures. */
 async function copyBackMedia(ctx: Ctx, parsed: AgentResult) {
   const r = ctx.run;
-  if (!r.volume) return;
+  if (!r.volume || r.ticket_id === null) return;
   try {
     const archive = await ctx.env.readArchive({ image: ctx.image, volume: r.volume, path: '/work/media', labels: ctx.labels, maxBytes: 2 * MAX_TICKET });
     if (!archive) return;
@@ -381,6 +453,20 @@ async function copyBackMedia(ctx: Ctx, parsed: AgentResult) {
     collectAgentMedia(r.id, r.ticket_id, AGENT_INFO[r.agent].label, untar(archive), captions);
   } catch (err) {
     warn(r.id, `Workshop couldn't copy /work/media into the ticket's store: ${(err as Error).message}`);
+  }
+}
+
+/** Reads a task run's ticket batch (/work/repo/.workshop-tickets) and stores it with its errors. Read problems are run warnings. */
+async function copyBackBatch(ctx: Ctx) {
+  const r = ctx.run;
+  if (!r.volume || r.task_id === null) return;
+  try {
+    const archive = await ctx.env.readArchive({ image: ctx.image, volume: r.volume, path: `/work/repo/${BATCH_DIR}`, labels: ctx.labels, maxBytes: MAX_BATCH_BYTES });
+    const batch = archive && readBatch(untar(archive));
+    if (batch) saveBatch(r.id, batch);
+  } catch (err) {
+    if (/larger than/.test((err as Error).message)) saveBatch(r.id, { tickets: [], errors: [`The batch folder is larger than ${MAX_BATCH_BYTES / 1048576} MB`] });
+    else warn(r.id, `Workshop couldn't read ${BATCH_DIR}: ${(err as Error).message}`);
   }
 }
 
@@ -405,7 +491,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   // which other runs and probes keep current.
   const overThreshold = () => {
     if (r.billing !== 'subscription' || claude.result) return null;
-    if (getTicket(r.ticket_id)?.bypass_limits) return null; // you let this ticket past your limits
+    if (ctx.ticket?.bypass_limits) return null; // you let this ticket past your limits
     const s = getSettings();
     const now = Date.now();
     const stored = r.model_connection_id ? allowanceOf(r.model_connection_id) : null;
@@ -457,6 +543,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   let trailing: NodeJS.Timeout | undefined;
   // Stops the container once the result is in, nothing is running in the background, and the rest of the output has had time to flush.
   let lingering: NodeJS.Timeout | undefined;
+  let lingeringFor = 0;
   // A new session records the limits it starts with; a re-attach keeps the ones it has.
   if (!(r.step === 'run' && r.container_id)) {
     setRun(r.id, { max_turns: agent.max_turns, timeout_min: agent.timeout_min });
@@ -471,7 +558,12 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     (text, replayed) => {
       const before = claude.activity;
       const hadResult = !!claude.result;
+      const lastResult = claude.result;
+      const hadSkills = !!claude.skills;
       readClaudeLine(claude, text);
+      if (!hadSkills && claude.skills && ctx.task) {
+        for (const name of taskSkills(ctx.task)) if (!claude.skills.includes(name)) warn(r.id, `Claude Code didn't load the skill "${name}".`);
+      }
       if (switched && claude.boundary) {
         switched = false;
         setRun(r.id, { switched_from: null });
@@ -513,18 +605,35 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
         }
       }
       // Once the result is in and nothing the agent started is still running, stop the container: `claude -p`
-      // would otherwise wait on it. While a task is listed, a later result may replace this one, so wait.
-      // Also after a re-attach: a container that never exited is still holding the slot.
-      if (claude.result && !claude.backgroundTasks?.length) {
+      // would otherwise wait on it. While a task is listed, a later result may replace this one, so wait longer,
+      // counting from the last thing the agent said: a task that wakes it starts the wait again, and one that
+      // never ends (a server left running) doesn't hold the slot.
+      // Also after a re-attach: a container that never exited is still holding the slot. Once a new turn starts
+      // after the result, wait for that turn's own result: stopping it mid-way would publish the stale one.
+      if (claude.superseded) {
+        clearTimeout(lingering);
+        lingering = undefined;
+      } else if (claude.result) {
+        const wait = claude.backgroundTasks?.length ? RESULT_TASKS_GRACE_MS : RESULT_GRACE_MS;
+        const spoke = claude.result !== lastResult || text.startsWith('{"type":"assistant"');
+        if (lingering && (wait !== lingeringFor || (spoke && wait === RESULT_TASKS_GRACE_MS))) {
+          clearTimeout(lingering);
+          lingering = undefined;
+        }
+        lingeringFor = wait;
         lingering ??= setTimeout(() => {
           const id = getRun(r.id)?.container_id;
           if (!id) return;
-          appendLog(r.id, { step: 'workshop', stream: 'stdout', text: 'Workshop stopped the container: the agent had returned its result, but Claude Code was still running.' });
+          appendLog(r.id, {
+            step: 'workshop',
+            stream: 'stdout',
+            text:
+              wait === RESULT_TASKS_GRACE_MS
+                ? 'Workshop stopped the container: the agent had returned its result, and a background command it left running never finished.'
+                : 'Workshop stopped the container: the agent had returned its result, but Claude Code was still running.',
+          });
           void ctx.env.kill(id).catch(() => {});
-        }, RESULT_GRACE_MS);
-      } else if (lingering) {
-        clearTimeout(lingering);
-        lingering = undefined;
+        }, wait);
       }
     },
     timeoutMin * 60_000,
@@ -541,6 +650,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   publish('runs');
   const res = claude.result;
   // A session that was killed or paused prints no result, so its usage comes from the responses counted on the way.
+  addTurns(r.id, res?.turns ?? claude.ownResponses ?? 0);
   if (res) recordSpend(r, res);
   else if (claude.spent?.responses) recordSpend(r, { ...claude.spent, costUsd: estimateCost(r.model, claude.spent.inputTokens + claude.spent.outputTokens) });
   if (getRun(r.id)!.status !== 'running') return false; // stopped while it ran
@@ -551,22 +661,23 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     // Killed between turns, so the session resumes cleanly. A killed segment prints no result; its usage was
     // recorded above from the responses counted on the way (output and cost as estimates).
     setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: pausedFor.resetsAt, pause_reason: pausedFor.kind, pause_requested_at: null });
-    await markRunning(ctx.ticket, false);
+    if (ctx.ticket) await markRunning(ctx.ticket, false);
     return false;
   }
   if (state.oomKilled) {
-    raiseAlert('warning', 'container-killed', `${ctx.labels['workshop.ticket']}: the ${name} agent ran out of memory on ${ctx.host.name}.`, `run:${r.id}`);
+    raiseAlert('warning', 'container-killed', `${ctx.what}: the ${name} agent ran out of memory on ${ctx.host.name}.`, `run:${r.id}`);
     const size = r.size ?? 'standard';
     throw new Error(`Ran out of memory (limit ${limitsFor(ctx.host.cfg, size).memoryGb ?? '?'} GB per ${size} agent on ${ctx.host.name}).`);
   }
   if (hitUsageLimit(claude)) {
     setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: claude.limit?.resetsAt ?? Date.now() + 3600_000, pause_reason: 'limit' });
-    await markRunning(ctx.ticket, false);
+    if (ctx.ticket) await markRunning(ctx.ticket, false);
     return false;
   }
   if (switched && (!res || res.isError)) {
     // The session didn't get going on the subscription it moved to: start the stage again instead of failing.
-    await abortRun(r.id, `Couldn't continue the session on ${getConnection(r.model_connection_id)?.name ?? 'the new subscription'}, so Workshop starts this stage again.`);
+    const to = getConnection(r.model_connection_id)?.name ?? 'the new subscription';
+    await abortRun(r.id, ctx.ticket ? `Couldn't continue the session on ${to}, so Workshop starts this stage again.` : `Couldn't continue the session on ${to}, so Workshop stopped this agent. Start another agent from the task's page.`);
     return false;
   }
   if (claude.apiError === 'authentication_failed') {
@@ -575,14 +686,15 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   if (!res) {
     if (state.timedOut) throw new LimitReached(`Stopped after the ${timeoutMin}-minute time limit.`);
     if (state.exitCode === 137 || state.exitCode === 143) {
-      raiseAlert('warning', 'container-killed', `${ctx.labels['workshop.ticket']}: the ${name} container was killed on ${ctx.host.name} (exit ${state.exitCode}).`, `run:${r.id}`);
+      raiseAlert('warning', 'container-killed', `${ctx.what}: the ${name} container was killed on ${ctx.host.name} (exit ${state.exitCode}).`, `run:${r.id}`);
     }
     throw new Error(`Claude Code exited (code ${state.exitCode}) without a result. See the run log.`);
   }
-  if (res.isError) throw new (res.subtype === 'error_max_turns' ? LimitReached : Error)(describeError(res, maxTurns));
-  const parsed = parseResult(r.agent, res.structured, r.agent === 'classifier' ? splitRule(getTicket(r.ticket_id)!, r.mode) : undefined);
+  if (res.isError) throw new (res.subtype === 'error_max_turns' ? LimitReached : Error)(describeError(res, maxTurns, getConnection(r.model_connection_id)?.apiCaps.perRunUsd));
+  const parsed = parseResult(r.agent, res.structured, r.agent === 'classifier' ? splitRule(ctx.ticket!, r.mode) : undefined);
   if (typeof parsed === 'string') throw new Error(`The agent's result was invalid: ${parsed}`);
   await copyBackMedia(ctx, parsed);
+  await copyBackBatch(ctx);
   setRun(r.id, { status: 'publishing', step: null, container_id: null, result: JSON.stringify(parsed), summary: summarize(parsed), pause_requested_at: null });
   return true;
 }
@@ -594,6 +706,10 @@ interface Pushed {
   ahead?: number;
   /** Set when the branch moved and the agent's commits conflict: the branch they were saved on. */
   rescued?: string;
+  /** An outside pull request: publish pushed nothing, because the branch moved or the work isn't one merge commit on the approved head. */
+  refused?: 'moved' | 'shape';
+  /** An outside pull request Workshop can't push to: the carry branch the merge commit went to. */
+  carried?: string;
 }
 
 /**
@@ -789,7 +905,7 @@ async function openParts(ctx: Ctx, t: TicketRow, parts: Part[]) {
 
 async function publishRun(ctx: Ctx) {
   const r = ctx.run;
-  const t = getTicket(r.ticket_id)!;
+  const t = getTicket(r.ticket_id!)!;
   ctx.ticket = t;
   const repo = repoRef(ctx.repo);
   const vcs = vcsFor(ctx.repo);
@@ -847,9 +963,17 @@ async function publishRun(ctx: Ctx) {
         }
       });
       exitCode = container.exitCode;
+      if (pushed.refused === 'moved') throw new Error(`\`${branch}\` changed on GitHub while the Merge agent was working. Workshop didn't push, because the new commits aren't approved.`);
+      if (pushed.refused === 'shape') throw new Error("The Merge agent's work isn't a single merge commit on the approved head, so Workshop didn't push it to someone else's pull request.");
       if (exitCode === 0 || pushed.rescued) {
         state.pushed = pushed;
         setRun(r.id, { publish_state: JSON.stringify(state) });
+        // How the ticket's branch differs from the default branch after this push, for the Runs page. Against the
+        // default branch rather than the push's own range, so merging the default branch in doesn't count as the
+        // agent's work. Never worth failing a publish over.
+        if (exitCode === 0 && pushed.after && pushed.after !== pushed.before) {
+          await vcs.diffStats?.(repo, ctx.repo.default_branch, pushed.after).then((diff) => setDiff(r.id, diff), (err) => warn(r.id, `Workshop couldn't count what this run changed: ${(err as Error).message}`));
+        }
       }
     }
     if (exitCode !== 0 && pushed.rescued) {
@@ -889,6 +1013,20 @@ async function publishRun(ctx: Ctx) {
       throw new Error(`Couldn't push ${branch}: it changed on GitHub and the agent's commits conflict with it. The work is saved on ${pushed.rescued}.`);
     }
     if (exitCode !== 0) throw new Error(`Pushing ${branch} failed (exit ${exitCode}). See the run log.`);
+    // Workshop's own merge commit on top of the approved commit is approved too; a contributor's push never moves it.
+    if (t.kind === 'pr' && pushed.before && pushed.after && !pushed.carried) run('UPDATE tickets SET approved_sha = ? WHERE id = ? AND approved_sha = ?', pushed.after, t.id, pushed.before);
+  }
+  if (pushed.carried) {
+    const carried = pushed.carried;
+    await step('carry', async () => {
+      const pr = await vcsFor(ctx.repo).openPullRequest(repo, {
+        branch: carried,
+        title: `${t.title} (carries #${t.number})`,
+        body: `Carries #${t.number} by @${t.author}, with its conflicts with \`${ctx.repo.default_branch}\` resolved by Workshop's Merge agent.\n\nWorkshop merges this with a merge commit, so #${t.number}'s commits land as they are and GitHub can mark it merged. Don't push to this branch: Workshop rebuilds it from the approved commit.`,
+      });
+      const stored: Carry = { branch: carried, sha: pushed.after!, pr: pr.number, url: pr.url };
+      run('UPDATE tickets SET carry = ? WHERE id = ?', JSON.stringify(stored), t.id);
+    });
   }
   if (plan.handOff) {
     await step('handoff', async () => {
@@ -950,7 +1088,7 @@ async function publishRun(ctx: Ctx) {
     const parts = plan.split;
     await step('split', () => openParts(ctx, t, parts));
     const opened = partsOf(getTicket(t.id)!);
-    partsLine = `${opened.map((p) => `- [ ] #${p.number}`).join('\n')}\n\nWorkshop works on those and leaves this ticket alone. Close it when they're done.`;
+    partsLine = `${opened.map((p) => `- [ ] #${p.number}`).join('\n')}\n\nWorkshop works on those and leaves this ticket alone, then closes it when they are all closed.`;
   }
   if (plan.createBranch) {
     await step('branch', async () => {
@@ -985,9 +1123,83 @@ async function publishRun(ctx: Ctx) {
   setRun(r.id, { status: 'succeeded', step: null, container_id: null, ended_at: Date.now(), error: null, publish_retry_at: null });
   if (r.volume) await ctx.env.removeVolume(r.volume).then(() => setRun(r.id, { volume: null }), () => {});
   if (plan.merge) {
+    // The conflict is resolved, so the next merge pass checks the pull request again even if this check fails.
+    if (r.agent === 'merge') run("UPDATE tickets SET pr_status = NULL WHERE id = ? AND pr_status = 'conflict'", t.id);
     // The scheduler retries merges every tick, so a failure here isn't a failed run.
     await advanceMerge(getTicket(t.id)!).catch((err) => console.warn(`[merge] ${err.message}`));
   }
+}
+
+/**
+ * A task run's publish: pushes the task's branch if it has commits, then opens or updates its pull request when the task asks
+ * for one, with no ticket updates (the Code reviewer pushes nothing). The agent's outcome decides the status: `failed` pushes too, then ends the run failed.
+ */
+async function publishTask(ctx: Ctx) {
+  const r = ctx.run;
+  const branch = branchFor(ctx);
+  const result = JSON.parse(r.result!) as WorkResult;
+  const saved = r.publish_state ? (JSON.parse(r.publish_state) as { pushed?: Pushed; pr?: boolean }) : {};
+  let pushed: Pushed = saved.pushed ?? {};
+  if (!saved.pushed && publishes(r.agent)) {
+    const container = await runContainer(
+      ctx,
+      'publish',
+      async () => {
+        const spec = await publishSpec(ctx);
+        return { ...spec, env: { ...spec.env, SKIP_EMPTY: '1' } };
+      },
+      (text) => {
+        try {
+          pushed = JSON.parse(text);
+        } catch {
+          // git's own output
+        }
+      },
+    );
+    if (container.exitCode !== 0) throw new Error(`Pushing ${branch} failed (exit ${container.exitCode}). See the run log.`);
+    if (pushed.after && !pushed.ahead) {
+      // An older agent image ignores SKIP_EMPTY and pushes a branch with nothing on it.
+      await vcsFor(ctx.repo)
+        .deleteBranch(repoRef(ctx.repo), branch)
+        .catch((err) => warn(r.id, `Workshop couldn't delete ${branch}, which has no new commits: ${(err as Error).message}`));
+    }
+    if (pushed.ahead) run('UPDATE tasks SET pushed = 1 WHERE id = ?', ctx.task!.id);
+    // How the branch differs from the default branch after this push, for the Runs page. Never worth failing a publish over.
+    if (pushed.ahead && pushed.after && pushed.after !== pushed.before) {
+      await vcsFor(ctx.repo)
+        .diffStats?.(repoRef(ctx.repo), ctx.repo.default_branch, pushed.after)
+        .then((diff) => setDiff(r.id, diff), (err) => warn(r.id, `Workshop couldn't count what this run changed: ${(err as Error).message}`));
+    }
+    setRun(r.id, { publish_state: JSON.stringify({ pushed }) });
+  }
+  if (!saved.pr && ctx.task!.open_pr && pushed.ahead && pushed.after && pushed.after !== pushed.before) {
+    try {
+      await openTaskPullRequest(ctx, result);
+      setRun(r.id, { publish_state: JSON.stringify({ pushed, pr: true }) });
+    } catch (err) {
+      if (isTransient(err)) throw err;
+      warn(r.id, `Workshop couldn't open the pull request for ${branch}: ${(err as Error).message}`);
+    }
+  }
+  const failed = result.outcome === 'failed';
+  setRun(r.id, { status: failed ? 'failed' : 'succeeded', step: null, container_id: null, ended_at: Date.now(), error: failed ? result.summary : null, publish_retry_at: null });
+  touchTask(r.task_id);
+  if (r.volume) await ctx.env.removeVolume(r.volume).then(() => setRun(r.id, { volume: null }), () => {});
+}
+
+/** Opens the task's pull request, or updates the body of the one it opened. A closed or merged one is replaced. */
+async function openTaskPullRequest(ctx: Ctx, result: WorkResult) {
+  const task = getTask(ctx.task!.id)!;
+  const vcs = vcsFor(ctx.repo);
+  const ref = repoRef(ctx.repo);
+  const body = taskPrBody(task, result, config.publicUrl);
+  if (task.pr_number && (await vcs.pullRequestState(ref, task.pr_number, [])).state === 'open') {
+    await vcs.updatePullRequest(ref, task.pr_number, body);
+  } else {
+    const pr = await vcs.openPullRequest(ref, { branch: task.branch, title: task.title, body });
+    run('UPDATE tasks SET pr_number = ?, pr_url = ? WHERE id = ?', pr.number, pr.url, task.id);
+  }
+  touchTask(task.id);
 }
 
 export async function drive(runId: string) {
@@ -996,11 +1208,11 @@ export async function drive(runId: string) {
   let lost = false;
   try {
     const r = getRun(runId);
-    if (!r || !ACTIVE_STATUSES.includes(r.status) || r.status === 'paused') return;
+    if (!r || !ACTIVE_STATUSES.includes(r.status) || r.status === 'paused' || r.status === 'queued') return;
     clearAlert('run-detached', `run:${runId}`);
     const ctx = context(r);
     if (r.status === 'starting') {
-      await markRunning(ctx.ticket, true);
+      if (ctx.ticket) await markRunning(ctx.ticket, true);
       if (!r.image) {
         ctx.image = await chooseImage(ctx);
         setRun(runId, { image: ctx.image });
@@ -1021,7 +1233,7 @@ export async function drive(runId: string) {
     if (latest.status === 'publishing') {
       ctx.run = latest;
       try {
-        await publishRun(ctx);
+        await (ctx.ticket ? publishRun(ctx) : publishTask(ctx));
       } catch (err) {
         if (err instanceof HostUnreachable || !isTransient(err)) throw err;
         await deferPublish(getRun(runId)!, err);
@@ -1057,12 +1269,12 @@ async function deferPublish(r: RunRow, err: unknown) {
   const since = r.publish_failing_since ?? now;
   const detail = errorText(err);
   if (now - since >= PUBLISH_GIVE_UP_MS) {
-    const t = getTicket(r.ticket_id)!;
-    const repo = getRepo(t.repo_id)!;
+    const t = r.ticket_id === null ? null : getTicket(r.ticket_id);
+    const repo = getRepo(r.repo_id)!;
     raiseAlert(
       'error',
       'publish-failed',
-      `${repo.full_name}#${t.number}: Workshop couldn't publish the ${AGENT_INFO[r.agent].label} agent's work because GitHub kept failing for 6 hours. Last error: ${detail}`,
+      `${t ? `${repo.full_name}#${t.number}` : `Task ${r.task_id} in ${repo.full_name}`}: Workshop couldn't publish the ${AGENT_INFO[r.agent].label} agent's work because GitHub kept failing for 6 hours. Last error: ${detail}`,
       `run:${r.id}`,
     );
     await fail(r.id, `GitHub kept failing for 6 hours, so Workshop stopped trying to publish. Last error: ${detail}`);
@@ -1070,7 +1282,7 @@ async function deferPublish(r: RunRow, err: unknown) {
   }
   const minutes = publishRetryMinutes(r.publish_retries);
   // At a rate limit, try again just after GitHub says it resets, not on the usual schedule.
-  const resets = isRateLimited(err) ? vcsFor(getRepo(getTicket(r.ticket_id)!.repo_id)!).rateLimitedUntil?.() : null;
+  const resets = isRateLimited(err) ? vcsFor(getRepo(r.repo_id)!).rateLimitedUntil?.() : null;
   const at = resets ? resets + 30_000 : now + minutes * 60_000;
   const when = resets ? `after GitHub's rate limit resets at ${formatTime(at, getSettings().timezone, now)}` : `in ${minutes} minute${minutes === 1 ? '' : 's'}`;
   const text = `GitHub didn't answer (${detail}). Workshop tries publishing again ${when}.`;
@@ -1079,7 +1291,13 @@ async function deferPublish(r: RunRow, err: unknown) {
 }
 
 export function launch(p: {
-  ticketId: number;
+  /** Exactly one of ticketId and taskId is set. */
+  ticketId: number | null;
+  taskId?: number | null;
+  repoId: number;
+  /** A task run's instructions. */
+  prompt?: string | null;
+  browser?: boolean;
   agent: AgentName;
   mode: 'normal' | 'delta';
   attempt: number;
@@ -1095,10 +1313,14 @@ export function launch(p: {
   const id = crypto.randomUUID();
   try {
     run(
-      `INSERT INTO runs (id, ticket_id, agent, mode, attempt, environment_id, size, slot, model_connection_id, model, billing, status, volume, started_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)`,
+      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, environment_id, size, slot, model_connection_id, model, billing, status, volume, started_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)`,
       id,
       p.ticketId,
+      p.taskId ?? null,
+      p.repoId,
+      p.prompt ?? null,
+      Number(p.browser ?? false),
       p.agent,
       p.mode,
       p.attempt,
@@ -1112,13 +1334,80 @@ export function launch(p: {
       Date.now(),
     );
   } catch (err) {
-    if (String(err).includes('UNIQUE')) return null; // another agent already has this ticket
+    if (String(err).includes('UNIQUE')) return null; // another agent already has this ticket or task
+    throw err;
+  }
+  started(id, p.ticketId, p.taskId ?? null);
+  return id;
+}
+
+/** What follows a run row that is ready to drive: tell browsers, touch the task, drive it. */
+function started(id: string, ticketId: number | null, taskId: number | null) {
+  publish('runs');
+  if (ticketId !== null) publish('tickets');
+  touchTask(taskId);
+  void drive(id);
+}
+
+/**
+ * Stores a task run that can't start yet (no free host slot, or a limit that resets). It holds no host, and the
+ * allocation pass starts it with startQueued. Null when the task already has an active or queued run.
+ */
+export function queueRun(p: {
+  taskId: number;
+  repoId: number;
+  prompt: string | null;
+  browser: boolean;
+  agent: AgentName;
+  size: AgentSize;
+  model: string;
+  billing: Billing;
+  reason: string;
+}): string | null {
+  const id = crypto.randomUUID();
+  try {
+    run(
+      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, size, model, billing, status, queue_reason, started_at)
+       VALUES (?, NULL, ?, ?, ?, ?, ?, 'normal', 1, ?, ?, ?, 'queued', ?, ?)`,
+      id,
+      p.taskId,
+      p.repoId,
+      p.prompt,
+      Number(p.browser),
+      p.agent,
+      p.size,
+      p.model,
+      p.billing,
+      p.reason,
+      Date.now(),
+    );
+  } catch (err) {
+    if (String(err).includes('UNIQUE')) return null;
     throw err;
   }
   publish('runs');
-  publish('tickets');
-  void drive(id);
+  touchTask(p.taskId);
   return id;
+}
+
+/** Starts a queued run on the host and connection chosen now. False when it was cancelled meanwhile. */
+export function startQueued(runId: string, p: { environmentId: number; size: AgentSize; slot: AgentSize; modelConnectionId: number; model: string; billing: Billing }): boolean {
+  const { changes } = run(
+    "UPDATE runs SET status = 'starting', environment_id = ?, size = ?, slot = ?, model_connection_id = ?, model = ?, billing = ?, volume = ?, queue_reason = NULL, started_at = ? WHERE id = ? AND status = 'queued'",
+    p.environmentId,
+    p.size,
+    p.slot,
+    p.modelConnectionId,
+    p.model,
+    p.billing,
+    `workshop-run-${runId}`,
+    Date.now(),
+    runId,
+  );
+  if (!changes) return false;
+  appendLog(runId, { step: 'workshop', stream: 'stdout', text: 'Started after waiting in the queue.' });
+  started(runId, null, getRun(runId)!.task_id);
+  return true;
 }
 
 /**
@@ -1139,6 +1428,7 @@ export function resume(runId: string, slot?: AgentSize) {
 export function requestPause(runId: string) {
   const r = getRun(runId);
   check(r, 'Run not found.', 404);
+  check(r.status !== 'queued', "This agent hasn't started yet. Cancel it instead.", 409);
   check(r.status !== 'publishing', "The agent has finished and is publishing its work, so it can't be paused.", 409);
   check(ACTIVE_STATUSES.includes(r.status), 'This run has already ended.', 409);
   if (r.status === 'paused') {
@@ -1221,7 +1511,8 @@ export async function fail(runId: string, message: string, limitReached = false)
   if (!r || !ACTIVE_STATUSES.includes(r.status)) return;
   setRun(runId, { status: 'failed', error: message, step: null, container_id: null, ended_at: Date.now() });
   activity.delete(runId);
-  const t = getTicket(r.ticket_id);
+  touchTask(r.task_id);
+  const t = r.ticket_id === null ? undefined : getTicket(r.ticket_id);
   if (!t) return;
   if (limitReached && (await sendBackToSplit(r, t, message))) return;
   const failures = t.failures + 1;
@@ -1247,13 +1538,14 @@ export async function fail(runId: string, message: string, limitReached = false)
 export async function stopRun(runId: string, reason: string, hold: boolean) {
   const r = getRun(runId);
   if (!r || !ACTIVE_STATUSES.includes(r.status)) return;
-  setRun(runId, { status: 'cancelled', error: reason, ended_at: Date.now() });
+  setRun(runId, { status: 'cancelled', error: reason, queue_reason: null, ended_at: Date.now() });
   activity.delete(runId);
+  touchTask(r.task_id);
   const conn = getConnection(r.environment_id);
   if (conn && r.container_id) await environmentOf(conn).kill(r.container_id).catch(() => {});
   // A paused run or one waiting to publish isn't being driven, so nothing else tells the scheduler.
   settled();
-  const t = getTicket(r.ticket_id);
+  const t = r.ticket_id === null ? undefined : getTicket(r.ticket_id);
   if (!t) return;
   await markRunning(t, false);
   if (!hold) return;

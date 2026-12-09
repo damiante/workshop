@@ -8,8 +8,9 @@ import { ErrorNote, Panel, Progress, Status } from '../components/ui.tsx';
 import { AGENT_LABEL, clock, duration, money, runStatus, tokens } from '../format.ts';
 import { LiveStream } from '../live.ts';
 import { addEntry, emptyTranscript, type Item, type Transcript } from '../transcript.ts';
+import { diffText } from './TicketTotals.tsx';
 
-const ACTIVE = ['starting', 'running', 'publishing', 'paused'];
+const ACTIVE = ['queued', 'starting', 'running', 'publishing', 'paused'];
 
 function ItemView({ item }: { item: Item }) {
   switch (item.kind) {
@@ -195,8 +196,15 @@ export function RunView() {
       )
       .finally(() => setBusy(false));
   };
+  const task = run.task;
+  const queued = run.status === 'queued';
   const stop = () => {
-    if (!confirm('Stop this run? The ticket gets the workshop/failed label, so it won’t start again until you remove it.')) return;
+    const question = queued
+      ? 'Cancel this agent? It hasn’t started yet. The task stays open.'
+      : task
+      ? 'Stop this agent? Its work is discarded unless it was already pushed. The task stays open.'
+      : 'Stop this run? The ticket gets the workshop/failed label, so it won’t start again until you remove it.';
+    if (!confirm(question)) return;
     act('stop');
   };
   const working = run.status === 'starting' || run.status === 'running';
@@ -206,18 +214,36 @@ export function RunView() {
     <div className="stack">
       <div className="spread">
         <div className="stack" style={{ gap: 4 }}>
-          <h1>
-            {AGENT_LABEL[run.agent]} on {run.ticket}
-          </h1>
-          <a href={run.ticketUrl} target="_blank" rel="noreferrer">
-            {run.ticketTitle}
-          </a>
+          {task ? (
+            <>
+              <h1>
+                {AGENT_LABEL[run.agent]} on Task {task.id}
+              </h1>
+              <Link to={`/tasks/${task.id}`}>{task.title}</Link>
+            </>
+          ) : (
+            <>
+              <h1>
+                {AGENT_LABEL[run.agent]} on {run.ticket}
+              </h1>
+              <a href={run.ticketUrl ?? undefined} target="_blank" rel="noreferrer">
+                {run.ticketTitle}
+              </a>
+            </>
+          )}
         </div>
         <div className="row">
-          <Link className="button" to={`/tickets/${run.ticketId}`}>
-            Ticket lifecycle
-          </Link>
-          {run.mediaCount > 0 && (
+          {task && (
+            <Link className="button" to={`/tasks/${task.id}`}>
+              Task
+            </Link>
+          )}
+          {!task && (
+            <Link className="button" to={`/tickets/${run.ticketId}`}>
+              Ticket lifecycle
+            </Link>
+          )}
+          {!task && run.mediaCount > 0 && (
             <Link className="button" to={`/tickets/${run.ticketId}/media?run=${run.id}`}>
               View screenshots ({run.mediaCount})
             </Link>
@@ -250,7 +276,7 @@ export function RunView() {
           )}
           {active && (
             <button className="danger" onClick={stop}>
-              Stop
+              {queued ? 'Cancel' : 'Stop'}
             </button>
           )}
         </div>
@@ -259,13 +285,18 @@ export function RunView() {
         <Status tone={status.tone}>{status.label}</Status>
         <span>{run.model}</span>
         <span>{run.billing === 'api' ? 'API billing' : 'Subscription'}</span>
-        <span>{run.environment ?? 'Removed host'}</span>
+        {!queued && <span>{run.environment ?? 'Removed host'}</span>}
         <span>
-          Started {clock(run.startedAt)}, {active ? `running ${duration(run.startedAt, now)}` : `took ${duration(run.startedAt, run.endedAt ?? now)}`}
+          {queued
+            ? `Queued ${clock(run.startedAt)}, waiting ${duration(run.startedAt, now)}`
+            : `Started ${clock(run.startedAt)}, ${active ? `running ${duration(run.startedAt, now)}` : `took ${duration(run.startedAt, run.endedAt ?? now)}`}`}
         </span>
+        {queued && run.queueReason && <span>Waiting: {run.queueReason}</span>}
         {run.attempt > 1 && <span>Attempt {run.attempt}</span>}
+        {run.turns !== null && !active && <span>{run.turns} turns</span>}
+        {run.diff && <span title="The ticket's branch against the default branch after this run's push">{diffText(run.diff)}</span>}
         {tokens((run.inputTokens ?? 0) + (run.outputTokens ?? 0) || null) && <span>{tokens((run.inputTokens ?? 0) + (run.outputTokens ?? 0))}</span>}
-        {run.billing === 'api' && money(run.costUsd) && <span>{money(run.costUsd)}</span>}
+        {run.costUsd ? <span>{money(run.costUsd)}{run.billing === 'api' ? '' : ' at API prices'}</span> : null}
         {run.status === 'paused' && run.pauseReason === 'threshold' && <span>Resumes when usage is under your limit{run.resetsAt ? `, by ${clock(run.resetsAt)}` : ''}</span>}
         {run.status === 'paused' && (run.pauseReason ?? 'limit') === 'limit' && run.resetsAt && <span>Resumes after {clock(run.resetsAt)}</span>}
         {run.status === 'paused' && run.pauseReason === 'connection' && <span>Moving to another Claude subscription</span>}
@@ -290,9 +321,21 @@ export function RunView() {
           </div>
         </Panel>
       )}
+      {run.prompt && (
+        <Panel title="Instructions">
+          <p className="prompt panel-body">{run.prompt}</p>
+        </Panel>
+      )}
       <ErrorNote error={actionError} />
-      {run.error && <p className="notice error">{run.error}</p>}
-      {run.summary && <Markdown className="notice ok" text={run.summary} />}
+      {/* A task agent that reports "failed" has its summary stored as the error too: show it once, in red. */}
+      {run.error && run.error === run.summary ? (
+        <Markdown className="notice error" text={run.summary} />
+      ) : (
+        <>
+          {run.error && <p className="notice error">{run.error}</p>}
+          {run.summary && <Markdown className="notice ok" text={run.summary} />}
+        </>
+      )}
       {showProgress && <RunProgress run={run} t={transcript.current} now={now} />}
       {todos.length > 0 && (
         <Panel title="The agent's to-do list">

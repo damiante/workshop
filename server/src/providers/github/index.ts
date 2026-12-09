@@ -2,6 +2,7 @@ import { App, Octokit } from 'octokit';
 import type { Installation, ProviderInfo } from '../../api-types.ts';
 import { imageKey, isGitHubImageUrl } from '../../workflow/media.ts';
 import type {
+  OutsidePull,
   BranchState,
   GitAccess,
   ImageRef,
@@ -9,6 +10,7 @@ import type {
   Mergeability,
   MergeRules,
   PullRequestState,
+  RemotePullRequest,
   RemoteTicket,
   RepoRef,
   ReviewFeedback,
@@ -113,6 +115,38 @@ const split = (repo: RepoRef) => {
   const [owner, name] = repo.fullName.split('/');
   return { owner, repo: name };
 };
+
+interface PullLike {
+  number: number;
+  node_id: string;
+  title: string;
+  body?: string | null;
+  user?: { login: string } | null;
+  html_url: string;
+  labels: { name: string }[];
+  updated_at: string;
+  created_at: string;
+  draft?: boolean;
+  head: { ref: string; sha: string; repo: { full_name: string } | null };
+}
+
+/** A pull request as the pulls API returns it, listed or fetched. */
+const pullOf = (p: PullLike, repo: RepoRef): RemotePullRequest => ({
+  number: p.number,
+  nodeId: p.node_id,
+  title: p.title,
+  body: p.body ?? '',
+  author: p.user?.login ?? 'ghost',
+  url: p.html_url,
+  labels: p.labels.map((l) => l.name),
+  updatedAt: p.updated_at,
+  createdAt: p.created_at,
+  headRef: p.head.ref,
+  headRepo: p.head.repo ? (p.head.repo.full_name.toLowerCase() === repo.fullName.toLowerCase() ? null : p.head.repo.full_name) : undefined,
+  headSha: p.head.sha,
+  maintainerCanModify: Boolean((p as { maintainer_can_modify?: boolean }).maintainer_can_modify),
+  draft: Boolean(p.draft),
+});
 
 const status = (err: unknown) => (err as { status?: number }).status;
 
@@ -232,6 +266,25 @@ export class GitHubApp implements VcsHost, TicketSource {
       }
     }
     return repos;
+  }
+
+  async contributors(repo: RepoRef) {
+    const kit = await this.kit(repo);
+    const { data } = await kit.request('GET /repos/{owner}/{repo}/contributors', { ...split(repo), per_page: 100 });
+    // An empty repository answers 204 with no body.
+    if (!Array.isArray(data)) return [];
+    return data.filter((c) => c.type === 'User' && c.login).map((c) => c.login as string);
+  }
+
+  async findUser(repo: RepoRef, login: string) {
+    const kit = await this.kit(repo);
+    try {
+      const { data } = await kit.request('GET /users/{username}', { username: login });
+      return data.login;
+    } catch (err) {
+      if (status(err) === 404) return null;
+      throw err;
+    }
   }
 
   async listChanged(repo: RepoRef, since: string | null): Promise<RemoteTicket[]> {
@@ -396,6 +449,21 @@ export class GitHubApp implements VcsHost, TicketSource {
     };
   }
 
+  pullRequestPushBlock(pr: OutsidePull): string | null {
+    if (pr.headRepo === null) return null;
+    if (!pr.maintainerCanModify) return "the fork doesn't allow edits from maintainers";
+    if (!this.user) return "the Workshop GitHub App can't push to forks outside its installation";
+    if (this.token?.startsWith('github_pat_')) return "fine-grained personal access tokens can't push to other people's forks; a classic token can";
+    return null;
+  }
+
+  async gitAccessForPullRequest(repo: RepoRef, pr: OutsidePull): Promise<GitAccess> {
+    const block = this.pullRequestPushBlock(pr);
+    if (block) throw new Error(`Workshop can't push to this pull request's fork: ${block}.`);
+    if (pr.headRepo === null) return this.gitAccess(repo, true);
+    return { url: `https://x-access-token:${this.token}@github.com/${pr.headRepo}.git`, cleanUrl: `https://github.com/${pr.headRepo}.git`, ...(await this.commitIdentity(repo)) };
+  }
+
   private async commitIdentity(repo: RepoRef) {
     if (!this.identity && this.user) {
       const { data } = await this.user.request('GET /user');
@@ -503,6 +571,32 @@ export class GitHubApp implements VcsHost, TicketSource {
     return Boolean(this.user) && r.state === 'COMMENTED' && r.user?.login.toLowerCase() === (this.cfg.slug ?? '').toLowerCase();
   }
 
+  async listPullRequests(repo: RepoRef): Promise<RemotePullRequest[]> {
+    const kit = await this.kit(repo);
+    const pulls = await kit.paginate('GET /repos/{owner}/{repo}/pulls', { ...split(repo), state: 'open', per_page: 100 });
+    return pulls.map((p) => pullOf(p, repo));
+  }
+
+  async pullRequest(repo: RepoRef, number: number) {
+    const kit = await this.kit(repo);
+    try {
+      const { data: p } = await kit.request('GET /repos/{owner}/{repo}/pulls/{pull_number}', { ...split(repo), pull_number: number });
+      return { ...pullOf(p, repo), state: p.merged ? ('merged' as const) : p.state === 'closed' ? ('closed' as const) : ('open' as const) };
+    } catch (err) {
+      if ((err as { status?: number }).status === 404) return null;
+      throw err;
+    }
+  }
+
+  async approvedBy(repo: RepoRef, number: number, commits: string[], reviewers: string[]): Promise<string | null> {
+    const kit = await this.kit(repo);
+    const reviews = await kit.paginate('GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews', { ...split(repo), pull_number: number, per_page: 100 });
+    const allowed = new Set(reviewers.map((r) => r.toLowerCase()));
+    // A comment review never counts here, under either sign-in: on someone else's pull request you can request changes properly.
+    const latest = reviews.filter((r) => commits.includes(r.commit_id ?? '') && allowed.has(r.user?.login.toLowerCase() ?? '') && (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED')).at(-1);
+    return latest?.state === 'APPROVED' ? latest.user!.login : null;
+  }
+
   async reviewFeedback(repo: RepoRef, number: number, reviewers: string[]): Promise<ReviewFeedback[]> {
     const kit = await this.kit(repo);
     const allowed = new Set(reviewers.map((r) => r.toLowerCase()));
@@ -526,16 +620,37 @@ export class GitHubApp implements VcsHost, TicketSource {
     });
   }
 
-  async updateBranch(repo: RepoRef, number: number) {
+  async updateBranch(repo: RepoRef, number: number, expectedHeadSha?: string) {
     const kit = await this.kit(repo);
-    await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', { ...split(repo), pull_number: number });
+    await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch', {
+      ...split(repo),
+      pull_number: number,
+      ...(expectedHeadSha ? { expected_head_sha: expectedHeadSha } : {}),
+    });
   }
 
-  async merge(repo: RepoRef, number: number) {
+  async isOwnUpdate(repo: RepoRef, sha: string, from: string) {
     const kit = await this.kit(repo);
     try {
-      const { data } = await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', { ...split(repo), pull_number: number, merge_method: 'squash' });
-      return { merged: data.merged, message: data.message };
+      const { data } = await kit.request('GET /repos/{owner}/{repo}/commits/{ref}', { ...split(repo), ref: sha });
+      return (
+        data.parents.length === 2 &&
+        data.parents[0].sha === from &&
+        data.committer?.login === 'web-flow' &&
+        data.commit.verification?.verified === true &&
+        data.author?.login.toLowerCase() === this.selfLogin().toLowerCase()
+      );
+    } catch (err) {
+      if ([404, 422].includes(status(err) ?? 0)) return false;
+      throw err;
+    }
+  }
+
+  async merge(repo: RepoRef, number: number, sha?: string, method: 'squash' | 'merge' = 'squash') {
+    const kit = await this.kit(repo);
+    try {
+      const { data } = await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', { ...split(repo), pull_number: number, merge_method: method, ...(sha ? { sha } : {}) });
+      return { merged: data.merged, message: data.message, ...(data.merged ? { sha: data.sha, url: `https://github.com/${repo.fullName}/commit/${data.sha}` } : {}) };
     } catch (err) {
       if ([405, 409, 422].includes(status(err) ?? 0)) return { merged: false, message: (err as Error).message };
       throw err;
@@ -546,6 +661,14 @@ export class GitHubApp implements VcsHost, TicketSource {
     const kit = await this.kit(repo);
     const { data } = await kit.request('GET /repos/{owner}/{repo}/compare/{basehead}', { ...split(repo), basehead: `${repo.defaultBranch}...${branch}`, per_page: 100 });
     return { ahead: data.ahead_by, behind: data.behind_by, subjects: data.commits.map((c) => c.commit.message.split('\n')[0]) };
+  }
+
+  /** Files and lines changed on `head` since it left `base`. Counts the first 300 files. */
+  async diffStats(repo: RepoRef, base: string, head: string) {
+    const kit = await this.kit(repo);
+    const { data } = await kit.request('GET /repos/{owner}/{repo}/compare/{basehead}', { ...split(repo), basehead: `${base}...${head}`, per_page: 1 });
+    const files = data.files ?? [];
+    return { files: files.length, additions: files.reduce((n, f) => n + f.additions, 0), deletions: files.reduce((n, f) => n + f.deletions, 0) };
   }
 
   async mergeDefaultInto(repo: RepoRef, branch: string) {

@@ -15,12 +15,16 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 | `src/events.ts` | Topic bus plus SSE helper. `publish('runs')` makes browsers refetch run views. An agent's activity text alone publishes `activity`, which only the views showing it listen to. SSE streams send a visible `ping` event every 15 s |
 | `src/alerts.ts` | `raiseAlert` (de-duplicated by kind and ref) and `clearAlert` |
 | `src/agents.ts` | Agent-class settings, defaults, suggested models |
-| `src/tickets.ts` | Ticket and repo rows, views, `editLabels` (remote first, then local mirror) |
+| `src/tickets.ts` | Ticket and repo rows, views, `editLabels` (remote first, then local mirror), and the outside pull request rows (`storeOutsidePull`, `dropOutsidePull`, shared by the sync and the approve routes) |
 | `src/runs.ts` | Run rows and views, run log files (`DATA_DIR/runs/<id>.jsonl`), live activity |
+| `src/skills.ts` | The skills Workshop ships (`skills/`): listing and the files to write into a run |
+| `src/tasks.ts` | Task rows and views, create, close and reopen |
+| `src/run-stats.ts` | Per-run figures worked out as it goes: turns over every session, and the ticket branch's diff against the default branch after the run's push |
+| `src/ticket-totals.ts` | One line per ticket agents have worked on, finished ones included: what its runs added up to and its final diff (`GET /ticket-totals`) |
 | `src/spend.ts` | Lifetime spend ledger: one row per claude invocation, kept past run cleanup. A session that ends without a result (killed at a limit, paused, out of memory) is recorded from the responses counted on the way: exact input, estimated output, cost at the model's average price (`estimateCost`). New dimensions are recorded in `recordSpend`, filled in `backfillSpend`, and grouped through `DIMENSIONS` |
 | `src/projection.ts` | Pure projections for the Usage page: when a subscription window reaches a limit, when API spend reaches the daily limit, month-end totals |
 | `src/backfill-spend.ts` | CLI: fill in spend ledger dimensions and missing rows, optionally from an old database copy |
-| `src/allowance.ts` | Usage readings and limit blocks per Claude connection, the burndown per connection (cached), and closed weeks (`closeWeeks`, `burndown_weeks`) |
+| `src/allowance.ts` | Usage readings and limit blocks per Claude connection, API billing caps and spend per connection, the burndown per connection (cached), and closed weeks (`closeWeeks`, `burndown_weeks`) |
 | `src/burndown.ts` | Pure weekly burndown (#142): learns rates from readings (`learnRates`), the ceiling (`burndownCeiling`), the weekly margin (`nextMargin`) and its constants |
 | `src/workflow/` | Pure logic: `labels.ts` (state machine `nextStep`), `transitions.ts` (`planTransition`, and the code review's routing `stageForRework` and formatters), `prompts.ts` (defaults, protocol, task prompt), `schemas.ts` (result schemas and validation) |
 | `src/scheduler/gates.ts` | Pure launch gates: hours and time zone, allowance, API cap, host choice, priority |
@@ -28,7 +32,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 | `src/media.ts` | The per-ticket media store (`DATA_DIR/media/<ticket id>/` plus the `media` table): downloads issue images, copies agent screenshots back, delivers the folder to runs, deletes it on finish and in the 30-day sweep |
 | `src/workflow/media.ts` | Pure media rules: allowed hosts, image sniffing, name and size checks, link rewriting, the PR's Screenshots line |
 | `src/scheduler/runner.ts` | Run lifecycle (`launch`, `drive`, `resume`, `fail`, `stopRun`) |
-| `src/scheduler/sync.ts` | Pull changed tickets; check pull requests waiting for review |
+| `src/scheduler/sync.ts` | Pull changed tickets; check pull requests waiting for review; import outside pull requests you approved |
 | `src/scheduler/merge.ts` | API-first merging, closed and merged pull requests, pushing to the default branch |
 | `src/scheduler/raise.ts` | Opening tickets agents ask for: duplicate checks, `storeCreated`, the raise-rate alert, and the code review's follow-ups after a push to the default branch |
 | `src/providers/` | `types.ts` (interfaces), `index.ts` (connections, encrypted secrets, cached instances), and `github/`, `docker/`, `anthropic/` |
@@ -38,7 +42,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 
 ## Run lifecycle
 
-`runs.status`: `starting` (prepare container) → `running` (claude) → `publishing` (push and ticket updates) → `succeeded`. It can also end `failed`, `cancelled` or `lost`, or wait in `paused` for a usage limit to reset, for usage to drop under its subscription's limits, for you to resume it, or for a move off a paused subscription (`pause_reason`: `limit`, `threshold`, `manual`, `connection`; `loop.resumePaused` does the move, or cancels the run so the stage starts again when nothing can take it). `pause_requested_at` is a pending pause you asked for: `runAgent` stops at the next turn boundary, and a manual pause never resumes by itself (`resumeNow` does that).
+`runs.status`: a task run that can't start yet waits as `queued` (a free host slot or a resetting limit; `queue_reason`): `loop.startQueuedRuns`, at the top of `allocate`, starts queued runs oldest first ahead of tickets, through `taskGate` again. It counts as active for `runs_one_active_per_task` but isn't in `RUNNING_SQL`, so it holds no slot and `reattachRuns` ignores it. Otherwise `starting` (prepare container) → `running` (claude) → `publishing` (push and ticket updates) → `succeeded`. It can also end `failed`, `cancelled` or `lost`, or wait in `paused` for a usage limit to reset, for usage to drop under its subscription's limits, for you to resume it, or for a move off a paused subscription (`pause_reason`: `limit`, `threshold`, `manual`, `connection`; `loop.resumePaused` does the move, or cancels the run so the stage starts again when nothing can take it). `pause_requested_at` is a pending pause you asked for: `runAgent` stops at the next turn boundary, and a manual pause never resumes by itself (`resumeNow` does that).
 
 - `status`, `step` and `container_id` are written before each container starts. `drive(runId)` can therefore pick up any active run after a restart or a lost host, and `loop.reattachRuns` does exactly that. Keep every step re-entrant:
   - `prepare` and `publish` may simply run again;
@@ -46,12 +50,14 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
   - re-attaching skips log lines already stored for that container (`linesFrom`).
 - Once the agent has printed a `result` and the latest `system` / `background_tasks_changed` event lists no tasks (or none was ever sent), `runAgent` stops the run container after `RESULT_GRACE_MS` (5 s) if it's still up: `claude -p` can linger after its result. The run carries on as finished (exit 137 with a result is not a failure). While a task is listed, nothing is stopped: the agent may still send a later result, and the latest one wins. The agent image also turns off background work (`agent/entrypoint.sh`), so a task should rarely be listed.
 - With a subscription's weekly burndown on, launches stop at `min(weekly limit, ceiling)`, but work under way ignores the line: running agents pause, and paused runs resume, only on the limits you set and Claude's own (`continueBlock` in the loop). Pausing on the line would rebuild every agent's prompt cache each time the line caught up. The tick also reads every unpaused subscription at least hourly (`probeIdle`), since the burndown learns your own use from readings taken while no agent runs.
+- A host may have `config.schedule` (days, start, end, optional time zone; `hostInSchedule` in gates.ts). `place` skips a host outside it, like one switched off; running and paused runs carry on. The 60-second tick re-checks it, and `ClockState.hosts` publishes `connections` when a window opens or closes.
 - A run that frees its slot (it ends, fails, publishes, pauses, waits to publish again or is cancelled) calls `onRunSettled`, which `kick()`s the scheduler so the next job starts within a second instead of at the next 60 s tick. `kick()` runs only the allocation pass, so it never waits for a GitHub sync. A run that only lost contact with its host doesn't, so re-attaching can't loop. A host that comes back, or a connection that tests fine, kicks too.
 - The unique index `runs_one_active_per_ticket` enforces one agent per ticket (paused runs included). `launch()` returns null on conflict.
 - `publish` merges in commits that appeared on the remote branch and retries the push; on a conflict it saves the work on `<branch>-unmerged-<sha>` (exit 3). The run then succeeds and the ticket moves to `stage:reconcile`, with what was interrupted kept in `tickets.rescue`; the Merge agent merges the rescue branch and `planTransition` finishes the interrupted stage. A conflict during that reconcile run fails it.
 - Side effects happen only in `publishRun`, from `planTransition`'s plan. Agents never apply labels.
 - The Code reviewer never publishes (no `publish` container, so it's never rescued). Implementation's publish stores its result in `tickets.handoff`; the Code reviewer's run opens the pull request from it, and clears it last. `tickets.rework` holds the automatic rework count and the findings at or above the repository's threshold (`repos.rework_on`) for the current review round. It's written before the label edit and cleared only in the run's last update. It records the handoff's run id, and a rework only counts once a newer handoff exists: a review retried after a partial failure sends the ticket back again instead of using up the round, and one retried after the round is used opens the pull request.
 - A temporary GitHub error in `publishRun` (`isTransient`: 5xx, 429, network) keeps the run `publishing` with `publish_retry_at` (after 1, 5, 15, then every 30 minutes), and `reattachRuns` re-drives it when due. Waiting runs don't hold a host slot. `publish_state` freezes the plan, the labels it was made from and the push report, and records finished steps, so a new side effect in `publishRun` must go inside a `step(...)` unless it's idempotent. After 6 hours of failures it goes through `fail()` with a `publish-failed` alert.
+- **Tasks** (`src/tasks.ts`, the Tasks page, `/api/tasks`) are virtual tickets: rows in `tasks`, with runs pointing at them through `runs.task_id` (exactly one of `ticket_id` and `task_id` is set; `repo_id` is set on every run, and `prompt` holds a task run's instructions). The owner picks the agent per run from `TASK_AGENTS`, which starts through `loop.startTaskRun` (or `newTask` for the first; `taskGate` applies `agentGate`, the connection choice every ticket candidate goes through, plus GitHub's rate limit and the same `place()` host placement as Start now, and a queued run waits for what `taskGate` says is `queueable`). `runs_one_active_per_task` allows one active run per task. Each run's `prompt.md` comes from `taskRunPrompt`, with the task's earlier runs and their stored `result`s as history, and `system.md` uses `taskProtocolText`. They publish through `publishTask`, which pushes the task's shared branch only when it has commits (`SKIP_EMPTY`; the Code reviewer pushes nothing). They never touch labels, comments, tickets' pull requests or failure counts (a task with `open_pr` set gets one pull request for its branch from `publishTask`, opened or updated after a push with new commits, and Workshop does nothing else with it; the ticket sync skips `workshop/` heads), so anything in the runner that reads `ctx.ticket` must handle null. A task's `skills` (chosen at creation, shipped in `skills/`) are written to `/work/.claude/skills/<name>/` on each fresh run. Cleanup keeps task run rows past retention and removes only their logs.
 - `fail()` increments `tickets.failures` (temporary publish errors never reach it). At `MAX_ATTEMPTS` (2) it adds `workshop/failed` plus a comment. Sync resets the count when you remove the label.
 
 ## Invariants: don't break these
@@ -63,7 +69,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 - **Fail closed on allowance.** No fresh reading means no subscription launch.
 - **Validate at the boundary.** HTTP bodies go through `check`/`int`/`num`; connection forms through `splitValues` against the provider's `fields`; agent results through `parseResult`.
 - **Keep the API schema current.** Add every new `apiRouter` route to `openapi.ts` (a test enforces it), and update the schemas it uses when a response gains or loses a field (nothing enforces this for most views). When a change exposes new functionality an API consumer could reasonably use (a script, home automation), put it on `apiRouter` and in the schema, and describe it in `docs/api.md`. API tokens never reach connections or tokens (`sessionOnly`): a setting that only matters in the web UI, or that needs those secrets, can stay there.
-- **Untrusted text stays data.** Only allowlisted authors' issues are synced, and only their comments (plus Workshop's bot) reach prompts.
+- **Untrusted text stays data.** Only issues by allowed authors (Settings, plus the repository's `authors` mode and selected people) are synced, and only their comments (plus Workshop's bot) reach prompts.
 
 ## Claude Code integration
 
@@ -119,11 +125,11 @@ podman run --rm -v wtest:/work -e PUSH_URL=/work/remote.git -e BRANCH=workshop/1
 
 ## Database
 
-Add a schema change as a **new entry** at the end of `MIGRATIONS` in `db.ts`. Never edit an entry that has shipped. Booleans are integers; JSON lives in text columns; times are epoch milliseconds, except `updated_at` and `synced_at`, which mirror GitHub's ISO strings.
+Add a schema change as a **new entry** at the end of `MIGRATIONS` in `db.ts`. Never edit an entry that has shipped. `runs` was rebuilt in the tasks migration (#102) to make `ticket_id` nullable and add `task_id`, so a later rebuild must start from that definition (`test/db.test.ts` checks every column survives). Booleans are integers; JSON lives in text columns; times are epoch milliseconds, except `updated_at` and `synced_at`, which mirror GitHub's ISO strings.
 
 ## Testing
 
-- `test/workflow.test.ts`, `test/gates.test.ts`: the state machine, transitions, prompts, operating hours (including time zones and DST), allowance.
+- `test/workflow.test.ts`, `test/gates.test.ts`: the state machine, transitions, prompts, host schedules (including time zones and DST), allowance.
 - `test/pipeline.test.ts`: runner and sync end to end, with `vi.mock` replacing the provider factories (fake Docker host and GitHub).
 - `test/api.test.ts`: sign-in, lockout, validation, cross-site refusal (supertest).
 - `test/claude-stream.test.ts`: stream-json parsing, using shapes copied from real output.

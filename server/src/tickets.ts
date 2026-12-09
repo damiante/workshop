@@ -1,8 +1,8 @@
-import type { DependencyGraph, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
+import type { DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
 import { getConnection, ticketsOf, vcsOf } from './providers/index.ts';
-import type { RepoRef, TicketLink } from './providers/types.ts';
+import type { RemotePullRequest, RepoRef, TicketLink } from './providers/types.ts';
 import { mediaCount } from './media.ts';
 import { getSettings } from './settings.ts';
 import { dependencyBlock, implicitPriority, inScope, waitingCounts } from './scheduler/gates.ts';
@@ -24,10 +24,10 @@ export interface RepoRow {
   selection: RepoSelection;
   merge_without_review: number;
   raise_tickets: number;
-  /** Work on tickets whoever opened them, not only the authors in Settings. */
-  any_author: number;
   push_to_default: number;
   rework_on: ReworkOn;
+  authors: RepoAuthors;
+  selected_authors: string;
   merge_warning: string | null;
 }
 
@@ -67,7 +67,36 @@ export interface TicketRow {
   bypass_limits: number;
   updated_at: string;
   created_at: string | null;
+  /** 'issue', or 'pr' for a pull request from someone else that you approved (#188). */
+  kind: 'issue' | 'pr';
+  /** For a 'pr' row: the fork's full name; null for a branch in the same repository. */
+  head_repo: string | null;
+  /** For a 'pr' row: whether the author lets maintainers push to the branch (0 or 1). */
+  maintainer_can_modify: number | null;
+  /** For a 'pr' row: the head commit the approval was for. Null means no approval. */
+  approved_sha: string | null;
+  /** For a 'pr' row: the allowed reviewer who approved it. */
+  approved_by: string | null;
+  /** For a 'pr' row: 1 when you approved it in Workshop rather than with a GitHub review (#190). */
+  approved_here: number;
+  /** For a 'pr' row: the commit the owner reviewed. Never moves, unlike approved_sha, which follows Workshop's own branch updates. */
+  reviewed_sha: string | null;
+  /** For a 'pr' row: approved_sha when Workshop asked the contributor to update their branch, so it asks once. */
+  update_requested_sha: string | null;
+  /** For a 'pr' row Workshop can't push to: JSON `Carry`, the branch and pull request it merges instead (#192). */
+  carry: string | null;
 }
+
+/** Workshop's own branch and pull request that carry an outside pull request with its conflicts resolved. */
+export interface Carry {
+  branch: string;
+  /** The head Workshop pushed to the branch. Only this commit, or GitHub's own update of it, is merged. */
+  sha: string;
+  pr: number;
+  url: string;
+  merged?: { sha?: string; url: string };
+}
+export const carryOf = (t: TicketRow): Carry | null => (t.carry ? JSON.parse(t.carry) : null);
 
 export const MAX_ATTEMPTS = 2;
 
@@ -119,7 +148,8 @@ export const openTicketsSql = `SELECT t.* FROM tickets t JOIN repos r ON r.id = 
 export const getRepo = (id: number) => one<RepoRow>('SELECT * FROM repos WHERE id = ?', id);
 export const getTicket = (id: number) => one<TicketRow>('SELECT * FROM tickets WHERE id = ?', id);
 export const labelsOf = (t: TicketRow): string[] => JSON.parse(t.labels);
-export const ticketInScope = (t: TicketRow, repo: RepoRow) => inScope(repo.selection, labelsOf(t));
+/** Whether a ticket is one of Workshop's to work on: an approval counts as nominating a pull request from someone else. */
+export const ticketInScope = (t: TicketRow, repo: RepoRow) => (t.kind === 'pr' && t.approved_sha !== null) || inScope(repo.selection, labelsOf(t));
 /** Open tickets this one waits for, as display refs such as "#2" or "other/repo#5". */
 export const blockersOf = (t: TicketRow): string[] => JSON.parse(t.blocked_by);
 /** A blocker ref as a graph key: `#n` becomes `owner/repo#n`, all lower case. */
@@ -286,9 +316,10 @@ export function repoView(r: RepoRow): RepoView {
     mergeWithoutReview: Boolean(r.merge_without_review),
     mergeWarning: r.merge_without_review ? r.merge_warning : null,
     raiseTickets: Boolean(r.raise_tickets),
-    anyAuthor: Boolean(r.any_author),
     pushToDefault: Boolean(r.push_to_default),
     reworkOn: r.rework_on,
+    authors: r.authors,
+    selectedAuthors: JSON.parse(r.selected_authors) as string[],
   };
 }
 
@@ -304,16 +335,19 @@ export function sourceFor(repo: RepoRow) {
   return ticketsOf(conn);
 }
 
-/**
- * Whether Workshop works on tickets by `login`: the authors you allow, plus Workshop's own GitHub App, which opens
- * tickets like Set up agent image. With `repo`, also anyone at all when that repository takes tickets from any author.
- */
-export function isAllowedAuthor(login: string, repo?: Pick<RepoRow, 'any_author'>) {
-  if (repo?.any_author) return true;
+/** Whether Workshop works on tickets by `login` in `repo`: the authors you allow, anyone when the repository says so, the people it selects, and Workshop's own GitHub App, which opens tickets like Set up agent image. */
+export function isAllowedAuthor(login: string, repo: Pick<RepoRow, 'authors' | 'selected_authors'>) {
   const l = login.toLowerCase();
   if (getSettings().authors.some((a) => a.toLowerCase() === l)) return true;
+  if (repo.authors === 'any') return true;
+  if (repo.authors === 'selected' && (JSON.parse(repo.selected_authors) as string[]).some((a) => a.toLowerCase() === l)) return true;
   const apps = all<{ config: string }>("SELECT config FROM connections WHERE kind = 'vcs' AND provider = 'github'");
   return apps.some((c) => `${(JSON.parse(c.config) as { slug?: string }).slug}[bot]`.toLowerCase() === l);
+}
+
+/** Like `isAllowedAuthor`, for a stored ticket: a pull request from someone else is allowed by who approved it, not who wrote it. */
+export function isAllowedTicket(t: TicketRow, repo: Pick<RepoRow, 'authors' | 'selected_authors'>) {
+  return t.kind === 'pr' ? t.approved_sha !== null && (t.approved_here === 1 || isAllowedAuthor(t.approved_by ?? '', repo)) : isAllowedAuthor(t.author, repo);
 }
 
 export function activeRunId(ticketId: number) {
@@ -322,7 +356,7 @@ export function activeRunId(ticketId: number) {
 
 /** Every ticket's active run id in one query, for code that would otherwise call `activeRunId` per ticket. */
 export function activeRunIds(): Map<number, string> {
-  const rows = all<{ ticket_id: number; id: string }>("SELECT ticket_id, id FROM runs WHERE status IN ('starting', 'running', 'publishing', 'paused')");
+  const rows = all<{ ticket_id: number; id: string }>("SELECT ticket_id, id FROM runs WHERE ticket_id IS NOT NULL AND status IN ('starting', 'running', 'publishing', 'paused')");
   return new Map(rows.map((r) => [r.ticket_id, r.id]));
 }
 
@@ -401,7 +435,8 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
   const labels = labelsOf(t);
   const state = parseLabels(labels);
   const step = nextStep(state, t.state === 'open');
-  const next = step && !inScope(repo.selection, labels)
+  const inScoped = ticketInScope(t, repo);
+  const next = step && !inScoped
     ? 'Not nominated'
     : state.stage === 'pr-review' && !state.needsInfo ? 'Waiting for your review' : (step && dependencyBlock(blockersOf(t))) || describeStep(step, state.stage);
   const attention = attentionOf({ ...state, skipped: state.skip, prStatus: t.pr_status, activeRunId: activeRun });
@@ -412,6 +447,11 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     title: t.title,
     url: t.url,
     author: t.author,
+    kind: t.kind,
+    headRepo: t.head_repo,
+    approvedSha: t.approved_sha,
+    approvedBy: t.approved_by,
+    approvedInWorkshop: t.approved_here === 1,
     state: t.state,
     labels,
     size: state.size,
@@ -419,7 +459,7 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     needsInfo: state.needsInfo,
     skipped: state.skip,
     failed: state.failed,
-    nominated: repo.selection === 'nominated' ? labels.includes(label.nominated) : null,
+    nominated: repo.selection === 'nominated' ? inScoped : null,
     next,
     branch: t.branch,
     prNumber: t.pr_number,
@@ -488,4 +528,88 @@ export async function markRunning(t: TicketRow, on: boolean) {
   } catch (err) {
     console.warn(`Couldn't update ${label.running} on #${t.number}: ${(err as Error).message}`);
   }
+}
+
+/** A pull request Workshop follows as a pull request from someone else: not its own (branches under `workshop/`), and with a head to merge. */
+export const isOutsidePull = (p: Pick<RemotePullRequest, 'headRef' | 'headRepo'>) => !p.headRef.startsWith('workshop/') && p.headRepo !== undefined;
+
+/** Stores an approved pull request from someone else as a ticket row (or refreshes it) and returns the row. `by` is the GitHub reviewer; `here` means you approved it in Workshop. */
+export function storeOutsidePull(repo: RepoRow, pull: RemotePullRequest, approval: { by: string | null; here: boolean; repin?: boolean }): TicketRow {
+  run(
+    `INSERT INTO tickets (repo_id, number, node_id, title, body, url, author, state, labels, updated_at, created_at,
+                          kind, branch, pr_number, pr_url, head_repo, maintainer_can_modify, approved_sha, approved_by, approved_here, reviewed_sha)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, 'pr', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (repo_id, number) DO UPDATE SET title = excluded.title, body = excluded.body, url = excluded.url,
+       labels = excluded.labels, updated_at = excluded.updated_at, branch = excluded.branch, head_repo = excluded.head_repo,
+       maintainer_can_modify = excluded.maintainer_can_modify, approved_sha = excluded.approved_sha, approved_by = excluded.approved_by,
+       approved_here = excluded.approved_here`,
+    repo.id,
+    pull.number,
+    pull.nodeId ?? null,
+    pull.title,
+    pull.body,
+    pull.url,
+    pull.author,
+    JSON.stringify(pull.labels),
+    pull.updatedAt,
+    pull.createdAt ?? null,
+    pull.headRef,
+    pull.number,
+    pull.url,
+    pull.headRepo ?? null,
+    pull.maintainerCanModify ? 1 : 0,
+    pull.headSha,
+    approval.by,
+    approval.here ? 1 : 0,
+    pull.headSha,
+  );
+  // reviewed_sha stays on the commit the owner read when Workshop's own update moves approved_sha; a new approval pins it again.
+  if (approval.repin) run('UPDATE tickets SET reviewed_sha = ?, update_requested_sha = NULL WHERE repo_id = ? AND number = ?', pull.headSha, repo.id, pull.number);
+  return one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, pull.number)!;
+}
+
+/** Closes Workshop's carry pull request for an outside pull request that is no longer approved, and deletes the carry branch. Only warns on failure. */
+export async function dropCarry(repo: RepoRow, t: TicketRow) {
+  const carry = carryOf(t);
+  if (!carry) return;
+  const vcs = vcsFor(repo);
+  const ref = repoRef(repo);
+  try {
+    const state = await vcs.pullRequestState(ref, carry.pr, []);
+    if (state.state === 'open') {
+      await vcs.commentOnPullRequest(ref, carry.pr, 'The pull request it carries is no longer approved, so Workshop closed this.');
+      await vcs.closePullRequest(ref, carry.pr);
+    }
+  } catch (err) {
+    console.warn(`Couldn't close the carry pull request #${carry.pr}: ${(err as Error).message}`);
+  }
+  await vcs.deleteBranch(ref, carry.branch).catch((err) => console.warn(`Couldn't delete ${carry.branch}: ${(err as Error).message}`));
+}
+
+/** Takes Workshop's labels off a pull request from someone else and deletes its row, if there is one. Returns whether a row was deleted; the caller publishes. */
+export async function dropOutsidePull(repo: RepoRow, number: number, labels: string[], row?: TicketRow): Promise<boolean> {
+  const ours = labels.filter((l) => l.startsWith('workshop/'));
+  if (ours.length) await sourceFor(repo).setLabels(repoRef(repo), number, [], ours);
+  if (!row) return false;
+  if (row.carry) await dropCarry(repo, row);
+  run('DELETE FROM tickets WHERE id = ?', row.id);
+  return true;
+}
+
+/** A listed pull request against the row that follows it, if any. It's approved while the row's commit is still the head. */
+export function outsidePullView(pull: RemotePullRequest, row?: TicketRow): OutsidePullView {
+  const approved = row !== undefined && row.approved_sha === pull.headSha;
+  return {
+    number: pull.number,
+    title: pull.title,
+    url: pull.url,
+    author: pull.author,
+    headRepo: pull.headRepo ?? null,
+    headRef: pull.headRef,
+    headSha: pull.headSha,
+    draft: pull.draft,
+    ticketId: approved ? row.id : null,
+    approvedInWorkshop: approved ? row.approved_here === 1 : null,
+    approvedBy: approved ? row.approved_by : null,
+  };
 }

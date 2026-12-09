@@ -1,8 +1,8 @@
-import type { AllowanceView, Burndown, BurndownWeek, Limits, UsageWindow } from './api-types.ts';
+import type { AllowanceView, ApiCapView, Burndown, BurndownWeek, HostSchedule, Limits, UsageWindow } from './api-types.ts';
 import { burndownCeiling, heldHours, learnRates, nextMargin, SAME_WINDOW_MS, WEEK_HOURS, type Rates, type Reading } from './burndown.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
-import { getConnection, listConnections, setBurndownMargin } from './providers/index.ts';
+import { getConnection, hasApiKey, hasSubscription, listConnections, setBurndownMargin } from './providers/index.ts';
 import { getSettings } from './settings.ts';
 
 /** What a new connection starts with, and what a run judges by when its connection is gone. */
@@ -106,7 +106,8 @@ export function burndownOf(connectionId: number, limits?: Limits): Burndown {
     margin: conn?.burndownMargin ?? 3,
     rates,
     fiveHourLimit,
-    settings: getSettings(),
+    schedules: listConnections('environment').map((c) => (c.config as { schedule?: HostSchedule }).schedule ?? null),
+    timeZone: getSettings().timezone,
   });
   const value: Burndown = {
     enabled,
@@ -137,7 +138,7 @@ export function allowanceSamples(connectionId: number, since: number): { ts: num
  */
 export function closeWeeks(now: number): boolean {
   let changed = false;
-  for (const c of listConnections('model').filter((c) => c.secret.oauthToken)) {
+  for (const c of listConnections('model').filter(hasSubscription)) {
     const weeks: Reading[][] = [];
     for (const r of readings(c.id, now - LEARN_MS)) {
       if (r.week === null || r.weekResets === null) continue;
@@ -207,7 +208,7 @@ export function burndownWeeks(connectionId: number, n = 8): BurndownWeek[] {
 /** Allowance for every Claude connection that has a subscription token. */
 export function allowanceViews(): AllowanceView[] {
   return listConnections('model')
-    .filter((c) => c.secret.oauthToken)
+    .filter(hasSubscription)
     .map((c) => allowanceOf(c.id, c.name, c.limits));
 }
 
@@ -240,7 +241,13 @@ export function recordLimit(connectionId: number, resetsAt: number) {
   publish('allowance');
 }
 
-export function apiSpendSince(since: number): number {
-  return one<{ total: number | null }>("SELECT SUM(cost_usd) AS total FROM runs WHERE billing = 'api' AND started_at >= ?", since)?.total ?? 0;
+export function apiSpendSince(since: number, connectionId?: number): number {
+  if (connectionId === undefined) return one<{ total: number | null }>("SELECT SUM(cost_usd) AS total FROM runs WHERE billing = 'api' AND started_at >= ?", since)?.total ?? 0;
+  return one<{ total: number | null }>("SELECT SUM(cost_usd) AS total FROM runs WHERE billing = 'api' AND started_at >= ? AND model_connection_id = ?", since, connectionId)?.total ?? 0;
+}
+
+/** Every API key's limits in your order, with what its runs spent since `since`. */
+export function apiCapViews(since: number): ApiCapView[] {
+  return listConnections('model').filter(hasApiKey).map((c) => ({ connectionId: c.id, connectionName: c.name, caps: c.apiCaps, spentTodayUsd: apiSpendSince(since, c.id) }));
 }
 

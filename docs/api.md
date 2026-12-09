@@ -14,7 +14,7 @@ export TOKEN=wks_…
 - **Full** tokens can use every endpoint described in the schema.
 - **Read only** tokens can only make `GET` requests. Other methods get 403.
 - Connections and API tokens can't be reached with a token. Managing them needs the web sign-in.
-- A token can expire: pick its lifetime when you create it. An expired token gets 401. Revoke one in Settings and it stops working immediately.
+- A token can expire: pick its lifetime when you create it. An expired token gets 401, and Workshop removes it from the list 24 hours after it expires. Revoke one in Settings and it stops working immediately.
 
 ### Debugging with Claude
 
@@ -34,7 +34,7 @@ curl -X PUT $WORKSHOP/api/settings -H "Authorization: Bearer $TOKEN" \
 curl -X PUT $WORKSHOP/api/settings -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"ticketOrder":"updated-desc"}'
 
-# Read usage: Claude allowance and limits per subscription, and today's API spend against the caps
+# Read usage: Claude allowance and limits per subscription, and today's API spend against each API key's limits
 curl $WORKSHOP/api/usage -H "Authorization: Bearer $TOKEN"
 
 # Change one subscription's usage limits (connection id from GET /api/usage; send any of them)
@@ -44,6 +44,10 @@ curl -X PUT $WORKSHOP/api/usage/limits/3 -H "Authorization: Bearer $TOKEN" \
 # Let the weekly burndown decide this subscription's weekly limit
 curl -X PUT $WORKSHOP/api/usage/limits/3 -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"weekly":100,"burndown":true}'
+
+# Change one API key's spend limits in US dollars (connection id from the apiCaps in GET /api/usage; send either)
+curl -X PUT $WORKSHOP/api/usage/api-caps/3 -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"perRunUsd":2.5,"dailyUsd":30}'
 
 # Lifetime token use and token-equivalent cost, by billing, model, project and month
 curl $WORKSHOP/api/usage/lifetime -H "Authorization: Bearer $TOKEN"
@@ -56,6 +60,18 @@ curl $WORKSHOP/api/dependencies -H "Authorization: Bearer $TOKEN"
 
 # Start an agent on a ticket now (ticket id from GET /api/tickets)
 curl -X POST $WORKSHOP/api/tickets/12/launch -H "Authorization: Bearer $TOKEN"
+
+# Create a task and start its first agent (repo id from GET /api/tasks)
+curl -X POST $WORKSHOP/api/tasks -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"repoId": 3, "body": "How does the sync decide which tickets to fetch?", "skills": ["name"]}'
+
+# Read what the agent reported, then start a follow-up with another agent
+curl $WORKSHOP/api/tasks/7 -H "Authorization: Bearer $TOKEN"
+curl -X POST $WORKSHOP/api/tasks/7/runs -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"agent": "implement", "prompt": "Make it fetch only changed tickets, as you described."}'
+
+# Close a task when it's done
+curl -X PUT $WORKSHOP/api/tasks/7/closed -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"closed": true}'
 
 # Push a ticket along while Workshop is paused (scope: stage or lifecycle)
 curl -X POST $WORKSHOP/api/tickets/12/push -H "Authorization: Bearer $TOKEN" \
@@ -87,12 +103,44 @@ curl -X POST $WORKSHOP/api/runs/<run id>/stop -H "Authorization: Bearer $TOKEN"
 
 Usage limits are set per subscription. `PUT /api/settings` with the old global `fiveHourMax` or `weeklyMax` returns 400, and `/api/overview` and `/api/usage` no longer have a `thresholds` field: each `allowance` entry carries its own `limits`.
 
+API billing limits are set per connection too. `PUT /api/settings` with the old global `apiRunCapUsd` or `apiDailyCapUsd` returns 400, and `/api/usage` has an `apiCaps` entry for each connection with an API key (its `caps`, and `spentTodayUsd`) instead of those two fields. An API-billed agent uses the first key in your order that offers its model and is under its daily limit, so two keys with a $20 daily limit can spend up to $40 a day between them. Each run's budget is its key's per-run limit.
+
 Each `allowance` entry also has a `burndown`. With `burndown.enabled`, the weekly limit Workshop starts agents under is the lower of `limits.weekly` and `burndown.ceiling`, a line that rises through the week to `burndown.target` (100% minus a margin Workshop adjusts each week) at the reset. Agents already under way ignore it: they pause only on the set limits and Claude's own. `ceiling` is computed when it's off too, and is null without a weekly reading. `otherPerHour`, `workshopPerHour` and `duty` are the rates the line is shaped from, and `bound` says which part of the formula set it. `PUT /api/usage/limits/:id` takes `"burndown": true` or `false`; leaving it out keeps the current setting, and anything else returns 400. `/api/usage/history` adds `weeks`, how each closed week ended, and each sample's `ceiling`.
 
 ## Launching
 
 `POST /api/tickets/:id/launch` starts whatever agent the ticket is due next and answers 202 with the run. It ignores the operation mode and operating hours, so it works while Workshop is paused. Every other check still applies: dependencies, a chosen model, the Claude allowance, the API cap and a free agent host. If one blocks the launch you get 409 with the reason.
 
+## Tasks
+
+A task is a virtual ticket outside the label workflow: a repository, a title and a description, with agents you start on it by hand, one at a time. Nothing happens automatically on a task: no labels, comments, reviews or next stage, and a pull request only if you ask for one. It stays open until you close it.
+
+- `GET /api/tasks` lists the repositories (`repos`), the agents you can start on a task (`agents`: `task`, `design`, `design-review`, `implement`, `code-review`) and every task (`tasks`: open ones first, then the most recently changed), each with its run count, its `skills` and its `latest` run. `skills` lists the skills Workshop ships (`name` and `description`), which a new task can load.
+- `POST /api/tasks` with `{"repoId": 3, "body": "…", "title": "…", "agent": "task", "browser": false, "openPullRequest": false, "skills": ["name"]}` creates a task and starts its first agent, and answers 202 with the task. Only `repoId` and `body` are needed: `title` defaults to the description's first line and `agent` to `task`, a general agent. `browser: true` gives the agent the browser image (Playwright with Chromium). `openPullRequest: true` makes Workshop open a pull request for the task's branch (default `false`). `skills` is an optional list of names from `GET /api/tasks`: every run on the task gets those skills under `.claude/skills/<name>/`, and the task shows them as `skills`. An unknown name is refused with 400, listing the available skills.
+- `GET /api/tasks/:id` returns the task with every run on it, oldest first.
+- `POST /api/tasks/:id/runs` with `{"agent": "implement", "prompt": "…", "browser": false}` starts another agent on the task and answers 202 with the run. `prompt` is optional: use it to answer the last agent's questions or say what to do next.
+- `PUT /api/tasks/:id/closed` with `{"closed": true}` closes the task, and `false` reopens it. A closed task can't start agents. Closing is refused with 409 while an agent is working on it.
+- `PUT /api/tasks/:id/open-pull-request` with `{"openPullRequest": true}` turns the task's pull request on or off, and answers with the task. It works on closed tasks too.
+
+```sh
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"openPullRequest": true}' http://localhost:3000/api/tasks/4/open-pull-request
+```
+
+A task has `openPullRequest` and `pullRequestUrl` (the pull request Workshop opened, or `null`).
+
+How it works:
+
+- **Agents start now, or wait in the queue.** Like launching a ticket, a task run ignores the operation mode and hours. The chosen agent's model and limits (Agents page), the Claude allowance, the API cap and a free agent host still apply. When the only reasons it can't start are ones that clear by themselves (every host busy or outside its schedule, a subscription's allowance or your limits, an API key's daily cap, GitHub's rate limit), the answer is still 202, with `status: "queued"` and a `queueReason` such as `Every agent host is busy or offline`; `POST /api/tasks` then stores the task with its queued run (`latest.status` is `queued`). Queued runs start oldest first, ahead of ticket work, as soon as they can. A queued run counts as the task's active run, so there's one queued or active run per task. Cancel it with `POST /api/runs/:id/stop`; closing the task cancels it too (a working agent still refuses the close with 409). Everything else still refuses with 409 and the reason, for example `Can't start the agent yet: Choose a model for Task on the Agents page.`: no model for the agent, no connection that offers it, no agent hosts at all, a closed task, or an agent already active or queued; `POST /api/tasks` then stores nothing. When the subscription's usage reading is stale, Workshop reads it first, so the request may take a few seconds longer (up to two minutes if Claude is slow to answer). Disabled repositories can be used too.
+- **Each run sees what came before.** Every run is a new Claude session. Its prompt holds the task's description, then each earlier run's instructions and report (oldest first, up to about 60,000 characters, keeping the newest), then this run's instructions.
+- **Agents share one branch**, `workshop/task-<id>-<title>`, made from the default branch for the first run. Workshop pushes it after a run when it has commits ahead of the base, and, with `openPullRequest` on, opens or updates a pull request for it. The Code reviewer pushes nothing. The task's `branchUrl` links to the branch once it's been pushed. Closing a task keeps the branch: merge or delete it on GitHub.
+- **The pull request** is opened, or its body updated, after a run that pushes new commits while `openPullRequest` is on. Its title is the task title; its body is the run's summary and tests, and a link back to the task when `WORKSHOP_PUBLIC_URL` is set. Turning the option on doesn't open one for commits already pushed: it opens after the next run that pushes commits. Workshop adds no labels, requests no reviews and never merges it; the ticket sync ignores it. If you close or merge it, the next push opens a new one. Closing the task leaves it open. If the pull request can't be opened (a permission error, for example), the run still succeeds and logs a warning.
+- **Every run's outcome is kept** in its `result`: `outcome` (`done`, `needs_info` or `failed`), `summary` (the agent's report in Markdown, with the answer when the task asked a question), `questions`, `tests` and the Code reviewer's `findings`. A `failed` outcome pushes any commits, then ends the run `failed`. Task runs are kept past the retention period in Settings; only their logs are removed.
+- **Ticket batches.** An agent planning tickets writes one JSON file per ticket to `.workshop-tickets/` at the root of its checkout: `{"id", "title", "body", "deps", "labels"}`. `id` defaults to the file name without `.json`, `deps` lists batch ids or existing issues (`#123`), `labels` is optional. When the run ends, Workshop reads the folder (only `.json` files directly in it; at most 200 files, 64 KB each, 4 MB in all), validates it and stores it, and never pushes the folder. The run's `batch` holds `tickets` (in load order when valid, otherwise in file-name order), `errors` (empty means valid) and `load` (state per ticket id, empty until loading exists). A bad batch never fails the run; it is stored with its errors. `batch` is null when the agent left no folder.
+- **Tasks have no media store**, so screenshots an agent takes on a task are not kept.
+- **The description and instructions are stored** and readable with read-only tokens. Don't put long-lived secrets in them. If the agent needs to look at this instance, paste the read-only, 8-hour token from **Give Claude access**.
+
+Task runs also appear in `GET /api/runs` and under `running` in `/api/overview`; queued ones are under `queuedRuns` there, oldest first, with `status: "queued"` and a `queueReason` (null on other runs). On a task run's `RunView`, `ticketId`, `ticket`, `ticketTitle` and `ticketUrl` are null; `repo` names the repository, `task` holds the task's id and title, and `prompt`, `result` and `batch` hold the run's instructions, outcome and ticket batch. All three are null for ticket runs. `browser` says whether the run got the browser image (always `false` for ticket runs).
 ## Dependencies
 
 `GET /api/dependencies` returns one graph per enabled repository, including repositories with no links. `edges` lists every "blocked by" link Workshop has seen whose waiting ticket is in that repository, open and closed: `blocker` must finish before `ticket`, both as node refs (`#12`, or `other/repo#5` for another repository). `nodes` has both ends of every edge. A node that is a Workshop ticket, in any enabled repository, carries its `ticket` view and current state; any other blocker has `ticket: null` and the state GitHub gave when Workshop last read the link. Links made before Workshop stored them fill in over a few syncs, and a link removed on GitHub may stay until its ticket is next read.
@@ -119,7 +167,7 @@ The record lives in memory, so after a restart `lastFinishedAt` is `null` until 
 
 ## Pausing a run
 
-`POST /api/runs/:id/pause` asks a starting or running agent to stop at its next turn boundary, once every tool call it started has returned (or after 10 minutes, if one stays open). It then waits as `paused` with `pauseReason: "manual"`, and its host slot goes to the next ticket in the queue. Until it stops, the run shows `pauseRequested: true`. A manual pause never resumes by itself. On a run already paused for usage it makes the pause manual, so the run stays paused after the limit resets. It answers with the run; 409 for a run that is publishing or has ended.
+`POST /api/runs/:id/pause` asks a starting or running agent to stop at its next turn boundary, once every tool call it started has returned (or after 10 minutes, if one stays open). It then waits as `paused` with `pauseReason: "manual"`, and its host slot goes to the next ticket in the queue. Until it stops, the run shows `pauseRequested: true`. A manual pause never resumes by itself. On a run already paused for usage it makes the pause manual, so the run stays paused after the limit resets. It answers with the run; 409 for a run that is queued (cancel it instead), publishing or has ended.
 
 `POST /api/runs/:id/resume` continues a run you paused, in the same Claude session and workspace. Like launching, it ignores the operation mode and hours, but it needs a free slot on the run's own host and, for subscription runs, enough Claude allowance; otherwise you get 409 with the reason, and can try again later. On a run that hasn't stopped yet, it cancels the pause. If the run's Claude subscription is paused, it moves to the next subscription that offers its model; with none, you get 409. A run moving off a paused subscription on its own shows `pauseReason: "connection"`. The first step after resuming re-reads the whole conversation (the prompt cache has expired by then), which costs roughly the size of the conversation once. Comments added to the ticket while it was paused aren't seen.
 
@@ -135,6 +183,14 @@ Either push also ends where Workshop would wait for you anyway: your pull reques
 `DELETE /api/tickets/:id/push` cancels a push. It doesn't stop an agent that's already running (use `POST /api/runs/:id/stop` for that).
 
 `PUT /api/tickets/:id/nominated` with `{"nominated": true}` or `false` adds or removes the `workshop/nominated` label on a ticket in a repository that only works on nominated tickets. It answers with the ticket; 409 if the repository works on its whole backlog.
+
+Tickets carry `kind` (`issue`, or `pr` for a pull request from someone else that you approved), `headRepo` (the fork's full name; null for a branch in the same repository or an issue) and `approvedSha` (the commit you approved). `approvedBy` is the GitHub reviewer who approved it, and `approvedInWorkshop` is true when you approved it in Workshop instead. Workshop tracks `pr` tickets at the merge step but doesn't merge them yet.
+
+`GET /api/repos/:id/pull-requests` lists the repository's open pull requests from other people (a fork, or a branch that isn't Workshop's own, `workshop/…`), read live from GitHub and newest first. Each has `number`, `title`, `url`, `author`, `headRepo` (null for a branch in the repository), `headRef`, `headSha`, `draft`, and, while its current head is approved, `ticketId`, `approvedInWorkshop` (true for a Workshop approval, false for a GitHub review; null when not approved) and `approvedBy`. Nothing is stored for the unapproved ones. 404 for an unknown repository, 502 when GitHub can't be read.
+
+`POST /api/repos/:id/pull-requests/:number/approve` with `{"sha": "<head commit>"}` approves that pull request at the commit you saw: Workshop stores a `pr` ticket, adds `workshop/stage:merge` and answers with the ticket. **Session only:** an API token gets 403, because it must not approve code. 409 when the pull request is closed, merged or a draft, is Workshop's own, came from a deleted fork, the repository is off, or its head isn't `sha` any more; 400 for a missing `sha`; 404 for an unknown pull request. Approving the same commit again changes nothing. A push to the pull request ends the approval. Without GitHub approval the label edit may fail with 502; the approval is kept and the next sync adds the label.
+
+`POST /api/repos/:id/pull-requests/:number/unapprove` withdraws an approval made in Workshop and takes Workshop's labels off the pull request; it answers `{"ok": true}`. 404 when Workshop isn't following it, 409 for an approval made on GitHub (request changes there) or while an agent works on it. A write token may call it, since it never merges code.
 
 `PUT /api/tickets/:id/dismissed` with `{"dismissed": true}` or `false` hides a ticket from **Needs you** on the dashboard, or brings it back. `/api/overview` lists dismissed tickets under `dismissed`. A dismissed ticket comes back by itself when the reason it needs you changes: a new question, a new failure stop or a new pull request to review (anything that starts a new run). It also comes back if cleanup removes the ticket's latest run after the retention period. Nothing changes on GitHub. It answers with the ticket; 400 if `dismissed` isn't a boolean, 409 when dismissing a ticket that isn't waiting on you.
 

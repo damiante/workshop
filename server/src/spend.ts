@@ -16,11 +16,11 @@ import {
   windowProjection,
   type DrainWindow,
 } from './projection.ts';
-import { getConnection } from './providers/index.ts';
+import { getConnection, hasApiKey, listConnections } from './providers/index.ts';
 import type { RunRow } from './runs.ts';
 import { startOfDay } from './scheduler/gates.ts';
 import { getSettings } from './settings.ts';
-import { getRepo, isAllowedAuthor, labelsOf, openTicketsSql, ticketInScope, type TicketRow } from './tickets.ts';
+import { getRepo, isAllowedTicket, labelsOf, openTicketsSql, ticketInScope, type TicketRow } from './tickets.ts';
 import { parseLabels } from './workflow/labels.ts';
 
 /** Adds one `claude` invocation's result to the ledger and to the run's own totals (a resumed run sums its invocations). */
@@ -41,7 +41,11 @@ export function recordSpend(r: RunRow, res: { inputTokens?: number; outputTokens
   const input = res.inputTokens ?? 0;
   const output = res.outputTokens ?? 0;
   const cost = res.costUsd ?? 0;
-  const where = one<{ full_name: string; number: number }>('SELECT repos.full_name, tickets.number FROM tickets JOIN repos ON repos.id = tickets.repo_id WHERE tickets.id = ?', r.ticket_id);
+  // A task has no ticket: its repository comes from the run.
+  const where = one<{ full_name: string; number: number | null }>(
+    'SELECT repos.full_name, tickets.number FROM runs JOIN repos ON repos.id = runs.repo_id LEFT JOIN tickets ON tickets.id = runs.ticket_id WHERE runs.id = ?',
+    r.id,
+  );
   const conn = r.model_connection_id === null ? undefined : one<{ name: string }>('SELECT name FROM connections WHERE id = ?', r.model_connection_id);
   run(
     'INSERT INTO spend (run_id, ts, model, billing, input_tokens, output_tokens, cost_usd, repo, agent, ticket, connection_id, connection) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -281,7 +285,7 @@ export function usageHistory(range: UsageRange, timeZone: string, now = Date.now
   const api = pace('api');
   const subscription = pace('subscription');
   const todayUsd = apiSpendSince(dayStart);
-  const dailyCapUsd = getSettings().apiDailyCapUsd;
+  const dailyCapUsd = listConnections('model').filter(hasApiKey).reduce((n, c) => n + c.apiCaps.dailyUsd, 0);
 
   const allowance: AllowanceHistory[] = allowanceViews().map((v) => ({
     connectionId: v.connectionId,
@@ -339,7 +343,7 @@ function backlog(
 ): BacklogProjection {
   const open = all<TicketRow>(openTicketsSql).flatMap((t) => {
     const repo = getRepo(t.repo_id)!;
-    if (!isAllowedAuthor(t.author, repo) || !ticketInScope(t, repo)) return [];
+    if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo)) return [];
     const state = parseLabels(labelsOf(t));
     if (state.needsInfo || state.skip || state.failed || state.stage === 'pr-review') return [];
     return [state];
@@ -436,7 +440,8 @@ export function backfillSpend(schema: 'main' | 'src' = 'main'): { filled: number
       run(
         `UPDATE main.spend SET repo = x.full_name, agent = x.agent, ticket = x.number
          FROM (SELECT runs.id, repos.full_name, runs.agent, tickets.number
-               FROM ${schema}.runs JOIN ${schema}.tickets ON tickets.id = runs.ticket_id JOIN ${schema}.repos ON repos.id = tickets.repo_id) AS x
+               FROM ${schema}.runs LEFT JOIN ${schema}.tickets ON tickets.id = runs.ticket_id
+               JOIN ${schema}.repos ON repos.id = ${schema === 'main' ? 'COALESCE(runs.repo_id, tickets.repo_id)' : 'tickets.repo_id'}) AS x
          WHERE x.id = spend.run_id AND spend.repo IS NULL`,
       ).changes,
     );
@@ -448,7 +453,7 @@ export function backfillSpend(schema: 'main' | 'src' = 'main'): { filled: number
                 repos.full_name, runs.agent, tickets.number, connections.id, connections.name
          FROM ${schema}.runs
          LEFT JOIN ${schema}.tickets ON tickets.id = runs.ticket_id
-         LEFT JOIN ${schema}.repos ON repos.id = tickets.repo_id
+         LEFT JOIN ${schema}.repos ON repos.id = ${schema === 'main' ? 'COALESCE(runs.repo_id, tickets.repo_id)' : 'tickets.repo_id'}
          LEFT JOIN ${schema}.connections ON connections.id = runs.model_connection_id
          WHERE (runs.input_tokens IS NOT NULL OR runs.output_tokens IS NOT NULL OR runs.cost_usd IS NOT NULL)
            AND runs.id NOT IN (SELECT run_id FROM main.spend)`,

@@ -1,24 +1,25 @@
 import { getAgent } from '../agents.ts';
 import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
-import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
+import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostSchedule, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
 import { config } from '../config.ts';
-import { all, run } from '../db.ts';
+import { all, one, run } from '../db.ts';
 import { sweepMedia } from '../media.ts';
 import { publish } from '../events.ts';
 import { readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { slotsBySize, type DockerConfig } from '../providers/docker/index.ts';
-import { environmentOf, getConnection, listConnections, modelsOf, setConnectionStatus } from '../providers/index.ts';
+import { environmentOf, getConnection, hasSubscription, listConnections, modelsOf, setConnectionStatus } from '../providers/index.ts';
 import { appendLog, deleteLog, getRun, RUNNING_SQL, type RunRow } from '../runs.ts';
-import { check } from '../http/util.ts';
+import { check, HttpError } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
 import { getSettings } from '../settings.ts';
-import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedAuthor, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
+import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '../tasks.ts';
+import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
-import { AGENT_INFO } from '../workflow/prompts.ts';
-import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, withinHours, type ClockState, type HostLoad } from './gates.ts';
+import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
+import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
-import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, resume, switchConnection } from './runner.ts';
+import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, queueRun, resume, startQueued, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
 
 const TICK_MS = 60_000;
@@ -195,8 +196,25 @@ async function refreshOnce() {
   }
 }
 
+/** Starts queued task runs, oldest first and ahead of tickets, and keeps the reason of those still waiting current. */
+function startQueuedRuns() {
+  for (const r of all<RunRow>("SELECT * FROM runs WHERE status = 'queued' ORDER BY started_at, rowid")) {
+    const gate = taskGate(r.agent, getRepo(r.repo_id)!, Boolean(r.browser));
+    if (!gate.blockedBy) {
+      startQueued(r.id, { environmentId: gate.hostId!, size: gate.size, slot: gate.slot!, modelConnectionId: gate.modelConnectionId!, model: gate.model!, billing: gate.billing });
+      continue;
+    }
+    if (gate.blockedBy === 'Checking allowance' && gate.modelConnectionId) void probeAllowance(gate.modelConnectionId).catch(() => {});
+    if (gate.blockedBy !== r.queue_reason) {
+      run('UPDATE runs SET queue_reason = ? WHERE id = ?', gate.blockedBy, r.id);
+      publish('runs');
+    }
+  }
+}
+
 /** Starts the best ready candidate again and again, until no ready one fits a free slot. Returns the last queue built. */
 export function allocate(s: Settings, now: number): Candidate[] {
+  startQueuedRuns();
   const tried = new Set<number>();
   for (;;) {
     // Rebuilt after every start: launch() records the run at once, so host loads count the slot just taken.
@@ -218,10 +236,10 @@ async function allocateOnce() {
   const queue = allocate(s, now);
   probeStale(queue);
   const nextClock: ClockState = {
-    withinHours: withinHours(s, new Date(now)),
     // The burndown's whole points: the meters move with the line.
     blocks: JSON.stringify(allowanceViews().map((a) => [a.connectionId, a.blockedUntil, a.burndown.ceiling === null ? null : Math.floor(a.burndown.ceiling)])),
     queue: JSON.stringify(queue.map((c) => [c.ticket.id, c.blockedBy])),
+    hosts: JSON.stringify(hostLoads(now, s.timezone).map((h) => [h.id, h.inSchedule])),
   };
   for (const topic of clockTopics(clock, nextClock)) publish(topic);
   clock = nextClock;
@@ -297,17 +315,17 @@ function probeStale(queue: Candidate[]) {
   for (const c of queue) if (c.blockedBy === 'Checking allowance' && c.modelConnectionId) void probeAllowance(c.modelConnectionId).catch(() => {});
 }
 
-export function hostLoads(): (HostLoad & { name: string; specs: string | null })[] {
+export function hostLoads(now = Date.now(), timeZone = getSettings().timezone): (HostLoad & { name: string; specs: string | null; schedule: HostSchedule | null })[] {
   const running = all<{ environment_id: number; size: AgentSize | null; slot: AgentSize | null; n: number }>(
     `SELECT environment_id, size, slot, COUNT(*) AS n FROM runs WHERE ${RUNNING_SQL} AND publish_retry_at IS NULL GROUP BY environment_id, size, slot`,
   );
   return listConnections('environment').map((c) => {
-    const cfg = c.config as Partial<DockerConfig> & { specs?: string; available?: boolean };
+    const cfg = c.config as Partial<DockerConfig> & { specs?: string; available?: boolean; schedule?: HostSchedule };
     const slots = slotsBySize(cfg);
     const pools: HostLoad['pools'] = { standard: { slots: slots.standard, busy: 0, borrowed: 0 } };
     if (slots.small) pools.small = { slots: slots.small, busy: 0, borrowed: 0 };
     if (slots.large) pools.large = { slots: slots.large, busy: 0, borrowed: 0 };
-    const host = { id: c.id, name: c.name, healthy: c.status === 'ok', available: cfg.available !== false, pools, specs: cfg.specs ?? null };
+    const host = { id: c.id, name: c.name, healthy: c.status === 'ok', available: cfg.available !== false, inSchedule: hostInSchedule(cfg.schedule, timeZone, new Date(now)), schedule: cfg.schedule ?? null, pools, specs: cfg.specs ?? null };
     // A run holds the pool it started in (its size's own when slot is null). A pool the host no
     // longer keeps counts as standard.
     for (const r of running) {
@@ -329,6 +347,8 @@ export function hostViews(): HostView[] {
       name: h.name,
       status: status.get(h.id)!,
       available: h.available,
+      schedule: h.schedule,
+      inSchedule: h.inSchedule,
       slots: pools.reduce((n, p) => n + p.slots, 0),
       busy: pools.reduce((n, p) => n + p.busy, 0),
       pools: pools.length > 1 ? pools : null,
@@ -395,7 +415,7 @@ async function syncRepos(due: RepoRow[], track: boolean) {
 export function settleManual() {
   for (const t of all<TicketRow>('SELECT * FROM tickets WHERE push IS NOT NULL')) {
     const repo = getRepo(t.repo_id);
-    if (!repo?.enabled || !isAllowedAuthor(t.author, repo) || !inScope(repo.selection, labelsOf(t)) || pushEnded(t.push!, t.push_stage, labelsOf(t), t.state === 'open')) setPush(t, null);
+    if (!repo?.enabled || !isAllowedTicket(t, repo) || !ticketInScope(t, repo) || pushEnded(t.push!, t.push_stage, labelsOf(t), t.state === 'open')) setPush(t, null);
   }
   for (const t of all<TicketRow>("SELECT * FROM tickets WHERE prioritised = 1 AND state = 'closed'")) setPrioritised(t, false);
   for (const t of all<TicketRow>("SELECT * FROM tickets WHERE bypass_limits = 1 AND state = 'closed'")) setBypassLimits(t, false);
@@ -406,8 +426,12 @@ export async function mergeApproved(pushedOnly: boolean) {
   for (const t of all<TicketRow>(openTicketsSql)) {
     if (pushedOnly && !t.push) continue;
     const repo = getRepo(t.repo_id)!;
-    if (!isAllowedAuthor(t.author, repo) || !ticketInScope(t, repo) || nextStep(parseLabels(labelsOf(t)), true)?.kind !== 'merge' || activeRunId(t.id)) continue;
+    if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo) || nextStep(parseLabels(labelsOf(t)), true)?.kind !== 'merge' || activeRunId(t.id)) continue;
     if (blockersOf(t).length) continue; // an approved pull request waits for its blockers too
+    // Only the Merge agent can help a known conflict; it clears the status when it finishes. The review sync still
+    // notices the pull request being merged or closed meanwhile.
+    if (t.pr_status === 'conflict') continue;
+    if (vcsConn(repo)?.rateLimitedUntil?.()) continue; // each call would fail and raise an alert
     try {
       await advanceMerge(t);
     } catch (err) {
@@ -416,28 +440,62 @@ export async function mergeApproved(pushedOnly: boolean) {
   }
 }
 
-/** Every Claude subscription in your order that isn't paused, with the models it offers and what holds it back. */
+/**
+ * Every subscription in your order that isn't paused, with the models it offers and what holds it back. One with a
+ * limit of its own (Codex) also says which agents it takes (`roles`), whether it is at that limit (`full`), and
+ * which of its models stands in for an agent's own (`pair`).
+ */
 function subscriptions(s: Settings, now: number, ignoreLimits = false) {
   return listConnections('model')
     .filter((c) => !c.paused && modelsOf(c).billing().includes('subscription'))
-    .map((c) => ({ id: c.id, provider: c.provider, models: modelsOf(c).models().map((m) => m.id), block: allowanceBlock(allowanceOf(c.id), s, now, ignoreLimits), failing: probeFailing(c.id, now) }));
+    .map((c) => {
+      const provider = modelsOf(c);
+      const limit = provider.limit?.();
+      return {
+        id: c.id,
+        provider: c.provider,
+        models: provider.models().map((m) => m.id),
+        block: allowanceBlock(allowanceOf(c.id), s, now, ignoreLimits),
+        failing: probeFailing(c.id, now),
+        roles: provider.roles?.() ?? null,
+        full: limit !== undefined && unfinishedOn(c.id) >= limit,
+        pair: provider.model ? (own: string | null) => provider.model!(own) : null,
+      };
+    });
 }
 
-/** The subscriptions that can run `model` for `provider`. The agent's own connection (`own`) counts as offering its model. */
-const offering = (pool: ReturnType<typeof subscriptions>, provider: string, model: string, own?: number) =>
-  pool.filter((c) => c.provider === provider && (c.id === own || c.models.includes(model)));
+/**
+ * The subscriptions that can take a run of `agent` set to `model`, in your order. One counts when it offers the model.
+ * One that pairs models (Codex) counts for the agents it takes, while it has room: it is passed over when full, so
+ * the run goes to the next in your order.
+ */
+const offering = (pool: ReturnType<typeof subscriptions>, model: string, agent?: AgentName) =>
+  pool.filter((c) => (c.pair ? Boolean(agent && c.roles?.includes(agent)) && !c.full : c.models.includes(model)));
+
+/**
+ * The first connection in your order with an API key that offers the model and is under its own daily limit, paused
+ * or not: pausing only manages subscriptions. When every one is over, the first one's reason.
+ */
+const apiConnectionFor = (model: string, spentToday: (id: number) => number) =>
+  pickSubscription(
+    listConnections('model')
+      .filter((c) => {
+        const p = modelsOf(c);
+        return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
+      })
+      .map((c) => ({ id: c.id, block: apiCapBlock(spentToday(c.id), c.apiCaps.dailyUsd, c.name), failing: false })),
+  );
 
 /**
  * Where a subscription run on a paused connection can carry on: the subscription the queue would pick for
  * its model, even one held back by your limits (the run then waits there). Null when none offers the model.
  */
 function moveTarget(r: RunRow, s: Settings, now: number) {
-  const conn = getConnection(r.model_connection_id);
-  return conn ? pickSubscription(offering(subscriptions(s, now, bypassesLimits(r)), conn.provider, r.model)) : null;
+  return pickSubscription(offering(subscriptions(s, now, bypassesLimits(r)), r.model));
 }
 
 /** You let this run's ticket past your subscription limits. */
-const bypassesLimits = (r: RunRow) => Boolean(getTicket(r.ticket_id)?.bypass_limits);
+const bypassesLimits = (r: RunRow) => r.ticket_id !== null && Boolean(getTicket(r.ticket_id)?.bypass_limits);
 
 /** Why a paused run can't carry on. Work under way isn't held by the weekly burndown line, only by the limits you set and Claude's own. */
 function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number) {
@@ -449,7 +507,7 @@ function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number
 const onPausedSubscription = (r: RunRow) => r.billing === 'subscription' && Boolean(getConnection(r.model_connection_id)?.paused);
 
 export function resumePaused(s: Settings, now: number) {
-  const modeReason = modeBlock(s, new Date(now));
+  const modeReason = modeBlock(s);
   const hosts = hostLoads();
   for (let r of all<RunRow>("SELECT * FROM runs WHERE status = 'paused'")) {
     if (onPausedSubscription(r)) {
@@ -460,13 +518,20 @@ export function resumePaused(s: Settings, now: number) {
       } else if (r.pause_reason !== 'manual') {
         // Nothing can take it over: start the stage again once a subscription can.
         const name = getConnection(r.model_connection_id)!.name;
-        void abortRun(r.id, `${name} was paused and no other Claude subscription offers ${r.model}, so Workshop stopped this agent. A new one starts this stage again when a subscription is free.`);
+        const why = `${name} was paused and no other Claude subscription offers ${r.model}`;
+        void abortRun(
+          r.id,
+          r.ticket_id === null
+            ? `${why}, so Workshop stopped this agent. Start another agent from the task's page.`
+            : `${why}, so Workshop stopped this agent. A new one starts this stage again when a subscription is free.`,
+        );
         continue;
       }
     }
     if (r.pause_reason === 'manual') continue; // waits for you to resume it (Resume explains a paused subscription)
     // A run moving off a paused subscription was already working, so the operation mode and hours don't hold it.
-    if (modeReason && r.pause_reason !== 'connection' && !getTicket(r.ticket_id)?.push) continue;
+    // Neither do they hold a task or a ticket you pushed: you asked for those.
+    if (modeReason && r.pause_reason !== 'connection' && r.ticket_id !== null && !getTicket(r.ticket_id)?.push) continue;
     // A threshold pause also ends early when you raise that subscription's limits: allowanceBlock below decides.
     if (r.pause_reason !== 'threshold' && r.resets_at && r.resets_at > now) continue;
     if (r.billing === 'subscription' && r.model_connection_id) {
@@ -512,6 +577,7 @@ export interface Candidate {
 function startCandidate(c: Candidate): string | null {
   return launch({
     ticketId: c.ticket.id,
+    repoId: c.repo.id,
     agent: c.agent,
     mode: c.mode,
     attempt: c.ticket.failures + 1,
@@ -591,11 +657,196 @@ const vcsConn = (r: RepoRow) => {
   }
 };
 
-/** Every ticket Workshop could work on next, in order, each with the reason it's waiting (if any). */
-export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: { ignoreMode?: boolean } = {}): Candidate[] {
-  const hosts = hostLoads();
-  const modeReason = opts.ignoreMode ? null : modeBlock(s, new Date(now));
-  const spentToday = apiSpendSince(startOfDay(now, s.timezone));
+/** How long a pull request the Merge agent has just fixed keeps its repository's merge lane while it lands (checks, the merge itself). */
+const LANDING_MS = 30 * 60_000;
+
+/**
+ * One merge lane per repository: Merge agents working side by side each rebase onto a default branch the others are
+ * about to change, so all but the first conflict again and run again. The lane is held by the ticket whose Merge
+ * agent is working, and then until its pull request lands (or for LANDING_MS, so a stuck one doesn't hold the rest).
+ */
+export function mergeLanes(now = Date.now()): Map<number, number> {
+  const rows = all<TicketRow & { run_status: string }>(
+    `SELECT t.*, r.status AS run_status FROM tickets t JOIN runs r ON r.ticket_id = t.id
+     WHERE t.state = 'open' AND r.id = (SELECT id FROM runs WHERE ticket_id = t.id AND agent = 'merge' ORDER BY started_at DESC LIMIT 1)
+       AND (r.status IN ('starting', 'running', 'publishing', 'paused') OR (r.status = 'succeeded' AND r.ended_at > ?))
+     ORDER BY r.started_at`,
+    now - LANDING_MS,
+  );
+  const out = new Map<number, number>();
+  for (const t of rows) {
+    if (parseLabels(labelsOf(t)).stage !== 'merge' || out.has(t.repo_id)) continue;
+    if (t.run_status === 'succeeded' && t.pr_status === 'conflict') continue; // it conflicts again: its turn is over
+    out.set(t.repo_id, t.number);
+  }
+  return out;
+}
+
+const unfinishedOn = (connectionId: number) => one<{ n: number }>('SELECT COUNT(*) AS n FROM runs WHERE model_connection_id = ? AND ended_at IS NULL', connectionId)!.n;
+
+
+interface Gate {
+  blockedBy: string | null;
+  modelConnectionId: number | null;
+  model: string | null;
+  billing: Billing;
+}
+
+/**
+ * The connection gates every agent launch passes, ticket or task: a model is chosen, the first connection in your
+ * order that can run it, the API cap or a subscription's allowance. Hosts aren't part of it: they're placed after
+ * every candidate is known. Returns the first reason the agent waits, if any.
+ */
+function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spentToday: (connectionId: number) => number): Gate {
+  const cls = getAgent(agent);
+  const name = AGENT_INFO[agent].label;
+  const billing = cls.billing;
+  if (!cls.model) return { blockedBy: `Choose a model for ${name} on the Agents page`, modelConnectionId: null, model: cls.model, billing };
+  // The agent names only a model: the connection is the first in your order that can run it.
+  let useConnection: { id: number } | null = null;
+  let model: string | null = cls.model;
+  let blockedBy: string | null = null;
+  if (billing === 'api') {
+    const pick = apiConnectionFor(cls.model, spentToday);
+    useConnection = pick ? { id: pick.id } : null;
+    blockedBy = pick ? pick.block : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
+  } else {
+    // Your subscriptions in your order, whoever provides them: the first that can take this run does, on its
+    // own model of the same class as the agent's.
+    const pick = pickSubscription(offering(subs, cls.model, agent));
+    if (pick) {
+      useConnection = { id: pick.id };
+      blockedBy = pick.block;
+      model = subs.find((c) => c.id === pick.id)?.pair?.(cls.model) ?? cls.model;
+    } else if (subs.length) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
+    else if (listConnections('model').some((c) => modelsOf(c).billing().includes('subscription'))) blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
+    else blockedBy = `No connection has a subscription token for ${name}. Add one on the Connections page`;
+  }
+  return { blockedBy, modelConnectionId: useConnection?.id ?? null, model, billing };
+}
+
+/**
+ * The gates for an agent on a task now: the same connection choice as a ticket's, GitHub's rate limit, and a host
+ * slot placed the way Start now places a ticket. The operation mode and hours never hold a task run: you started it.
+ * A ticket the scheduler would start meanwhile keep the larger slots they could use, as they do from each other.
+ */
+function taskGate(agent: AgentName, repo: RepoRow, browser: boolean): Gate & { hostId: number | null; size: AgentSize; slot: AgentSize | null; queueable: boolean } {
+  const s = getSettings();
+  const now = Date.now();
+  // On a task the browser flag alone picks the browser image (and so a large slot), whatever the agent.
+  const size = agentSize('task', parseLabels([]), browser);
+  const gate = agentGate(agent, subscriptions(s, now), (id) => apiSpendSince(startOfDay(now, s.timezone), id));
+  let { blockedBy } = gate;
+  // Reasons that clear by themselves: a connection's allowance or cap, GitHub's rate limit, a busy host.
+  let queueable = blockedBy !== null && gate.modelConnectionId !== null;
+  if (!blockedBy) {
+    const until = vcsConn(repo)?.rateLimitedUntil?.() ?? null;
+    if (until) blockedBy = `GitHub's rate limit is used up until ${formatTime(until, s.timezone, now)}`;
+    queueable = blockedBy !== null;
+  }
+  let at: { hostId: number; slot: AgentSize } | null = null;
+  if (!blockedBy) {
+    const hosts = hostLoads(now, s.timezone);
+    const waiting = ticketCandidates(s, now, {}).filter((c) => !c.blockedBy).map((c) => c.size);
+    at = place(hosts, size, waiting);
+    if (!at) {
+      const ready = hosts.filter((h) => h.healthy && h.available);
+      const outsideSchedule = ready.length > 0 && ready.every((h) => !h.inSchedule);
+      blockedBy = hosts.length ? (outsideSchedule ? 'Every agent host is outside its schedule' : 'Every agent host is busy or offline') : 'No agent hosts connected';
+      queueable = hosts.length > 0;
+    }
+  }
+  return { ...gate, blockedBy, queueable, hostId: at?.hostId ?? null, size, slot: at?.slot ?? null };
+}
+
+/** The most characters a task's description, or a run's instructions, may have. */
+export const MAX_TASK_PROMPT = 20_000;
+
+/**
+ * The gates for an agent on a task, now. A closed gate refuses it (409) unless it only waits for a slot or a limit to reset; then the run is queued. A stale allowance
+ * reading is read again first, so an idle instance doesn't refuse with "Checking allowance".
+ */
+async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean) {
+  let gate = taskGate(agent, repo, browser);
+  if (gate.blockedBy === 'Checking allowance' && gate.modelConnectionId) {
+    try {
+      // A check already running (the tick's, or Refresh) is shared, so this waits for it rather than refusing meanwhile.
+      await probeAllowance(gate.modelConnectionId, true);
+    } catch (err) {
+      throw new HttpError(409, `Can't start the agent yet: Workshop couldn't read your Claude usage (${(err as Error).message.replace(/\.+$/, '')}).`);
+    }
+    gate = taskGate(agent, repo, browser);
+  }
+  check(!gate.blockedBy || gate.queueable, `Can't start the agent yet: ${gate.blockedBy}.`, 409);
+  return gate;
+}
+
+/**
+ * Starts an agent on a task now, with your instructions: the same gates as Start now on a ticket, and one agent
+ * at a time per task. When it only waits for a host slot or a limit to reset, the run is queued instead and the
+ * allocation pass starts it. Returns the run id.
+ */
+export async function startTaskRun(p: { task: TaskRow; agent: AgentName; prompt: string | null; browser: boolean }): Promise<string> {
+  check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
+  check(!p.task.closed_at, 'Reopen this task to start another agent.', 409);
+  check(!activeTaskRunId(p.task.id), 'An agent is already working on this task.', 409);
+  const repo = getRepo(p.task.repo_id)!;
+  const gate = await openTaskGate(p.agent, repo, p.browser);
+  // The gate may have waited, and the task may have been closed meanwhile. No await from here to the insert,
+  // so closing the task can't miss the new run.
+  const task = getTask(p.task.id);
+  check(task && !task.closed_at, 'Reopen this task to start another agent.', 409);
+  const id = gate.blockedBy
+    ? queueRun({ taskId: task.id, repoId: task.repo_id, prompt: p.prompt, browser: p.browser, agent: p.agent, size: gate.size, model: gate.model!, billing: gate.billing, reason: gate.blockedBy })
+    : launch({
+    ticketId: null,
+    taskId: task.id,
+    repoId: task.repo_id,
+    prompt: p.prompt,
+    browser: p.browser,
+    agent: p.agent,
+    mode: 'normal',
+    attempt: 1,
+    environmentId: gate.hostId!,
+    size: gate.size,
+    slot: gate.slot!,
+    modelConnectionId: gate.modelConnectionId!,
+    model: gate.model!,
+    billing: gate.billing,
+  });
+  check(id, 'An agent is already working on this task.', 409);
+  return id;
+}
+
+export const TASK_AGENT_ERROR = `Choose one of these agents: ${TASK_AGENTS.map((a) => AGENT_INFO[a].label).join(', ')}.`;
+
+/**
+ * Creates a task on a repository and starts its first agent. The gate is checked before anything is stored,
+ * so a refusal leaves no task behind. The first run may come back queued. Returns the task id.
+ */
+export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean; openPullRequest: boolean; skills: string[] }): Promise<number> {
+  const repo = getRepo(p.repoId);
+  check(repo, 'Repository not found.', 404);
+  check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
+  await openTaskGate(p.agent, repo, p.browser);
+  const task = createTask({ repoId: repo.id, title: p.title, body: p.body, openPr: p.openPullRequest, skills: p.skills });
+  try {
+    await startTaskRun({ task, agent: p.agent, prompt: null, browser: p.browser });
+  } catch (err) {
+    deleteTask(task.id);
+    throw err;
+  }
+  return task.id;
+}
+
+type Ranked = Candidate & { priority: number; repoPriority: number; boosted: boolean };
+
+/** Every ticket Workshop could work on next, with the reason it's waiting (if any) but no host yet, in no order. */
+function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean }): Ranked[] {
+  const modeReason = opts.ignoreMode ? null : modeBlock(s);
+  const dayStart = startOfDay(now, s.timezone);
+  const spent = new Map<number, number>();
+  const spentToday = (id: number) => spent.get(id) ?? spent.set(id, apiSpendSince(dayStart, id)).get(id)!;
   const repos = new Map(all<RepoRow>('SELECT * FROM repos').map((r) => [r.id, r]));
   const rows = all<TicketRow>(`${openTicketsSql} ORDER BY ${ORDER_SQL[s.ticketOrder] ?? ORDER_SQL['updated-asc']}, t.id`);
   const pool = subscriptions(s, now);
@@ -609,10 +860,11 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
   }
   const graph = priorityGraph();
   const active = activeRunIds();
-  const out: (Candidate & { priority: number; repoPriority: number; boosted: boolean })[] = [];
+  const lanes = mergeLanes(now);
+  const out: Ranked[] = [];
   for (const t of rows) {
     const repo = repos.get(t.repo_id)!;
-    if (!isAllowedAuthor(t.author, repo) || !ticketInScope(t, repo) || active.has(t.id)) continue;
+    if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo) || active.has(t.id)) continue;
     const step = nextStep(parseLabels(labelsOf(t)), true);
     if (!step) continue;
     if (step.kind === 'merge' && t.pr_status !== 'conflict') continue; // merged through the API, no agent needed
@@ -621,47 +873,41 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
     // A ticket a prioritised ticket waits on goes first as if you'd prioritised it too.
     const prioritisedFor = graph.prioritisedFor(t, repo).map((r) => r.ref);
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
+    let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
+    if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
+    // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
-    const conn = getConnection(cls.model_connection_id);
-    const name = AGENT_INFO[agent].label;
-    let blockedBy = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
-    if (!blockedBy && (!cls.model || !conn)) blockedBy = `Choose a model for ${name} on the Agents page`;
-    if (!blockedBy && !modelsOf(conn!).billing().includes(cls.billing)) {
-      blockedBy = `${conn!.name} has no ${cls.billing === 'api' ? 'API key' : 'subscription token'} for ${name}`;
-    }
-    let useConnection = conn;
-    // API-billed agents use their connection's key, paused or not: pausing only manages subscriptions.
-    if (!blockedBy && cls.billing === 'api') blockedBy = apiCapBlock(spentToday, s);
-    else if (!blockedBy) {
-      const subs = t.bypass_limits ? bypassPool : pool;
-      const pick = pickSubscription(offering(subs, conn!.provider, cls.model!, conn!.id));
-      if (pick) {
-        useConnection = getConnection(pick.id);
-        blockedBy = pick.block;
-      } else if (subs.some((c) => c.provider === conn!.provider)) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
-      else blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
-    }
+    const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
-    out.push({ ticket: t, repo, agent, mode, blockedBy, hostId: null, size, slot: null, modelConnectionId: useConnection?.id ?? null, model: cls.model, billing: cls.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
+    out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
   }
+  return out;
+}
+
+/** Every ticket Workshop could work on next, in order, each with the reason it's waiting (if any). */
+export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: { ignoreMode?: boolean } = {}): Candidate[] {
+  const hosts = hostLoads(now, s.timezone);
+  const out = ticketCandidates(s, now, opts);
   // Hosts come last: a borrower leaves a larger pool to a larger ready candidate that could use it.
   // allocate rebuilds the queue after every start, so the borrower gets whatever is left.
   const waiting = out.filter((c) => !c.blockedBy).map((c) => c.size);
+  const ready = hosts.filter((h) => h.healthy && h.available);
+  const outsideSchedule = ready.length > 0 && ready.every((h) => !h.inSchedule);
   const hostFor = new Map(AGENT_SIZES.map((size) => [size, place(hosts, size, waiting)]));
   for (const c of out) {
     const at = hostFor.get(c.size)!;
     c.hostId = at?.hostId ?? null;
     c.slot = at?.slot ?? null;
-    if (!c.blockedBy && !at) c.blockedBy = hosts.length ? 'Every agent host is busy or offline' : 'No agent hosts connected';
+    if (!c.blockedBy && !at) c.blockedBy = hosts.length ? (outsideSchedule ? 'Every agent host is outside its schedule' : 'Every agent host is busy or offline') : 'No agent hosts connected';
   }
   // Repository priority orders the queue but holds nothing back: the tick starts the first ticket that
   // fits a free slot, so a higher repo's ticket wins a slot it can use and leaves the rest to others.
   const queued = out.map((c) => ({ repo: c.repo.full_name, priority: c.repoPriority }));
   for (const c of out) if (!c.pushed && !c.boosted) c.after = priorityAhead(c.repoPriority, queued);
-  // Pushed, prioritised, repository priority, then tickets more open work waits on, then step. So
-  // within a repo the dependency graph decides, and across repos repository priority wins. The sort
-  // is stable, so the ticket order setting (from the query) decides ties.
-  return out.sort((a, b) => Number(b.pushed) - Number(a.pushed) || Number(b.boosted) - Number(a.boosted) || b.repoPriority - a.repoPriority || b.unblocks - a.unblocks || a.priority - b.priority);
+  // Pushed, prioritised, repository priority, then step, then tickets more open work waits on. Step goes
+  // before the dependency graph so tickets further along finish first instead of every prerequisite
+  // moving one stage at a time. The sort is stable, so the ticket order setting (from the query) decides ties.
+  return out.sort((a, b) => Number(b.pushed) - Number(a.pushed) || Number(b.boosted) - Number(a.boosted) || b.repoPriority - a.repoPriority || a.priority - b.priority || b.unblocks - a.unblocks);
 }
 
 export function queueView(): QueueItem[] {
@@ -703,17 +949,19 @@ export function probeAllowance(connectionId: number, force = false) {
 
 async function readAllowance(connectionId: number) {
   const conn = getConnection(connectionId);
-  if (!conn?.secret.oauthToken) throw new Error('This Claude connection has no subscription token.');
+  if (!hasSubscription(conn)) throw new Error('This Claude connection has no subscription token.');
   const hosts = listConnections('environment');
   const host = hosts.find((h) => h.status === 'ok') ?? hosts[0];
   if (!host) throw new Error('Add an agent host first: Workshop checks your allowance by briefly running Claude Code on one.');
   try {
     const env = environmentOf(host);
     await env.ensureImage(config.agentImage);
+    const own = modelsOf(conn).step?.('probe');
     const id = await env.start({
       image: config.agentImage,
       cmd: ['usage-probe'],
-      env: modelsOf(conn).launchEnv('subscription'),
+      ...own,
+      env: { ...modelsOf(conn).launchEnv('subscription'), ...own?.env },
       labels: { 'workshop.instance': config.instance, 'workshop.probe': String(connectionId) },
     });
     const claude: ClaudeRun = {};
@@ -740,16 +988,18 @@ async function readAllowance(connectionId: number) {
   } catch (e) {
     probeFailedAt.set(connectionId, Date.now());
     const reason = (e as Error).message.replace(/\.+$/, '');
-    raiseAlert('warning', 'allowance-probe', `Couldn't read your Claude usage (${conn.name}): ${reason}. Subscription launches wait until this works.`, `model:${connectionId}`);
+    raiseAlert('warning', 'allowance-probe', `Couldn't read your ${conn.provider === 'openai' ? 'ChatGPT' : 'Claude'} usage (${conn.name}): ${reason}. Subscription launches wait until this works.`, `model:${connectionId}`);
     throw e;
   }
 }
 
-async function cleanup(s: Settings) {
+export async function cleanup(s: Settings) {
   const cutoff = Date.now() - s.retentionDays * 86400_000;
   let deleted = false;
   for (const r of all<RunRow>("SELECT * FROM runs WHERE status IN ('succeeded', 'failed', 'cancelled', 'lost') AND ended_at < ?", cutoff)) {
     deleteLog(r.id);
+    // A task's runs are its history: their outcomes stay on the task page and in later runs' prompts.
+    if (r.task_id !== null) continue;
     run('DELETE FROM runs WHERE id = ?', r.id);
     deleted = true;
   }

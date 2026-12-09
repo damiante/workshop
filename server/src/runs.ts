@@ -1,13 +1,21 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentSize, AgentName, Billing, LogEntry, PauseReason, RunStatus, RunView } from './api-types.ts';
+import type { BatchTicket, AgentSize, AgentName, Billing, LogEntry, PauseReason, RunStatus, RunView, TaskResult } from './api-types.ts';
 import { config } from './config.ts';
-import { all, one } from './db.ts';
+import { all, one, run } from './db.ts';
 
 export interface RunRow {
   id: string;
-  ticket_id: number;
+  /** Null for a task run. */
+  ticket_id: number | null;
+  /** Null for a ticket run. Exactly one of ticket_id and task_id is set. */
+  task_id: number | null;
+  repo_id: number;
+  /** A task run's instructions; null for ticket runs. */
+  prompt: string | null;
+  /** A task run that asked for the browser image (0 or 1). */
+  browser: number;
   agent: AgentName;
   mode: 'normal' | 'delta';
   attempt: number;
@@ -54,32 +62,64 @@ export interface RunRow {
   publish_retry_at: number | null;
   /** When publishing started failing on temporary GitHub errors, for the give-up. */
   publish_failing_since: number | null;
+  /** Why a queued task run waits; null once it starts. */
+  queue_reason: string | null;
 }
 
-export const ACTIVE_STATUSES: RunStatus[] = ['starting', 'running', 'publishing', 'paused'];
+export const ACTIVE_STATUSES: RunStatus[] = ['queued', 'starting', 'running', 'publishing', 'paused'];
 export const RUNNING_SQL = "status IN ('starting', 'running', 'publishing')";
 
 export const getRun = (id: string) => one<RunRow>('SELECT * FROM runs WHERE id = ?', id);
 
-const VIEW_SQL = `
-  SELECT runs.*, (SELECT COUNT(*) FROM media m WHERE m.run_id = runs.id) AS media_count, t.number, t.title, t.url AS ticket_url, r.full_name, c.name AS env_name
+export const VIEW_SQL = `
+  SELECT runs.*, s.turns, s.files, s.additions, s.deletions, (SELECT COUNT(*) FROM media m WHERE m.run_id = runs.id) AS media_count, b.tickets AS batch_tickets, b.errors AS batch_errors, b.load AS batch_load, t.number, t.title, t.url AS ticket_url, k.title AS task_title, r.full_name, c.name AS env_name
   FROM runs
-  JOIN tickets t ON t.id = runs.ticket_id
-  JOIN repos r ON r.id = t.repo_id
-  LEFT JOIN connections c ON c.id = runs.environment_id`;
+  LEFT JOIN tickets t ON t.id = runs.ticket_id
+  LEFT JOIN tasks k ON k.id = runs.task_id
+  JOIN repos r ON r.id = runs.repo_id
+  LEFT JOIN connections c ON c.id = runs.environment_id
+  LEFT JOIN run_stats s ON s.run_id = runs.id
+  LEFT JOIN run_batches b ON b.run_id = runs.id`;
 
-type ViewRow = RunRow & { media_count: number; number: number; title: string; ticket_url: string; full_name: string; env_name: string | null };
+export type ViewRow = RunRow & { turns: number | null; files: number | null; additions: number | null; deletions: number | null } & {
+  media_count: number;
+  batch_tickets: string | null;
+  batch_errors: string | null;
+  batch_load: string | null;
+  number: number | null;
+  title: string | null;
+  ticket_url: string | null;
+  task_title: string | null;
+  full_name: string;
+  env_name: string | null;
+};
+
+/** A task run's stored result, with the optional lists filled in. Null for ticket runs and runs without one. */
+export function taskResultOf(r: Pick<RunRow, 'task_id' | 'result'>): TaskResult | null {
+  if (r.task_id === null || !r.result) return null;
+  try {
+    const v = JSON.parse(r.result) as Partial<TaskResult> & { tests?: string };
+    return { outcome: v.outcome ?? 'done', summary: v.summary ?? '', questions: v.questions ?? [], tests: v.tests ?? null, findings: v.findings ?? [] };
+  } catch {
+    return null;
+  }
+}
 
 /** Latest activity of running agents; in memory only, as it changes every few seconds. */
 export const activity = new Map<string, string>();
 
-function toView(r: ViewRow): RunView {
+export function toView(r: ViewRow): RunView {
   return {
     id: r.id,
     ticketId: r.ticket_id,
-    ticket: `${r.full_name}#${r.number}`,
-    ticketTitle: r.title,
-    ticketUrl: r.ticket_url,
+    ticket: r.ticket_id === null ? null : `${r.full_name}#${r.number}`,
+    ticketTitle: r.ticket_id === null ? null : r.title,
+    ticketUrl: r.ticket_id === null ? null : r.ticket_url,
+    repo: r.full_name,
+    environmentId: r.environment_id,
+    task: r.task_id === null ? null : { id: r.task_id, title: r.task_title ?? '' },
+    prompt: r.task_id === null ? null : r.prompt,
+    result: taskResultOf(r),
     agent: r.agent,
     mode: r.mode,
     attempt: r.attempt,
@@ -87,6 +127,8 @@ function toView(r: ViewRow): RunView {
     model: r.model,
     billing: r.billing,
     status: r.status,
+    queueReason: r.queue_reason,
+    browser: r.browser === 1,
     step: r.step,
     summary: r.summary,
     activity: activity.get(r.id) ?? null,
@@ -100,10 +142,13 @@ function toView(r: ViewRow): RunView {
     pauseReason: r.pause_reason,
     pauseRequested: (r.status === 'starting' || r.status === 'running') && r.pause_requested_at != null,
     mediaCount: r.media_count,
+    batch: r.batch_tickets === null ? null : { tickets: JSON.parse(r.batch_tickets), errors: JSON.parse(r.batch_errors ?? '[]'), load: JSON.parse(r.batch_load ?? '{}') },
     maxTurns: r.max_turns,
     timeoutMin: r.timeout_min,
     stepStartedAt: r.step_started_at,
     publishRetryAt: r.publish_retry_at,
+    turns: r.turns,
+    diff: r.files === null ? null : { files: r.files, additions: r.additions ?? 0, deletions: r.deletions ?? 0 },
   };
 }
 
@@ -173,4 +218,15 @@ export const linesFrom = (runId: string, container: string) => readLog(runId).fi
 export function deleteLog(runId: string) {
   counts.delete(runId);
   fs.rmSync(logPath(runId), { force: true });
+}
+
+/** Stores a task run's ticket batch with its errors (none when valid) and an empty load state. */
+export function saveBatch(runId: string, batch: { tickets: BatchTicket[]; errors: string[] }) {
+  run(
+    "INSERT OR REPLACE INTO run_batches (run_id, tickets, errors, load, created_at) VALUES (?, ?, ?, '{}', ?)",
+    runId,
+    JSON.stringify(batch.tickets),
+    batch.errors.length ? JSON.stringify(batch.errors) : null,
+    Date.now(),
+  );
 }

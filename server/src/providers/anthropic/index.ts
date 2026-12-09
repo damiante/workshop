@@ -38,7 +38,7 @@ export const anthropicInfo: ProviderInfo = {
       label: 'API key',
       type: 'password',
       secret: true,
-      help: 'From platform.claude.com → API keys. Billed per token; Workshop caps spend per run and per day (Settings).',
+      help: 'From platform.claude.com → API keys. Billed per token; Workshop limits spend per run and per day; set them under this connection.',
     },
     { key: 'customModels', label: 'Extra model IDs', type: 'text', placeholder: 'claude-sonnet-5', help: 'Optional, comma-separated. Added to the model list.' },
   ],
@@ -94,6 +94,8 @@ function toWindow(w: { utilization?: number; resetsAt?: number } | undefined): U
 /** What Workshop learns from a Claude Code stream-json run. */
 export interface ClaudeRun {
   sessionId?: string;
+  /** The skills (or commands) Claude Code listed in its init message, if it listed any. */
+  skills?: string[];
   result?: {
     subtype: string;
     isError: boolean;
@@ -103,6 +105,8 @@ export interface ClaudeRun {
     costUsd?: number;
     inputTokens?: number;
     outputTokens?: number;
+    /** How many turns the session took, by Claude's own count. */
+    turns?: number;
   };
   /**
    * Tokens used so far, added up from each API response as it arrives, for a session that ends without a result
@@ -110,6 +114,8 @@ export interface ClaudeRun {
    * agent wrote, because a response's own output count isn't final when it is printed.
    */
   spent?: { inputTokens: number; outputTokens: number; responses: number };
+  /** The agent's own API responses so far (not a subagent's): the turn count for a session that prints no result. */
+  ownResponses?: number;
   /** Ids of the API responses already counted in `spent`: one response is printed once per content block. */
   counted?: Set<string>;
   /** The subscription's 5-hour and weekly usage, reported with every API response. */
@@ -129,6 +135,11 @@ export interface ClaudeRun {
   boundary?: boolean;
   /** Ids of the background tasks (commands, subagents) the latest `background_tasks_changed` listed as still running. */
   backgroundTasks?: string[];
+  /**
+   * True once another turn has started after the latest result (a background task finishing wakes the agent),
+   * until that turn reports. The result still stands if none follows, but the session isn't done.
+   */
+  superseded?: boolean;
 }
 
 type Block = { type: string; id?: string; tool_use_id?: string; text?: string; name?: string; input?: Record<string, unknown> };
@@ -194,15 +205,26 @@ export function readClaudeLine(run: ClaudeRun, line: string): ClaudeRun {
   const content: Block[] = Array.isArray(event.message?.content) ? event.message.content : [];
   switch (event.type) {
     case 'system':
-      if (event.subtype === 'init') run.sessionId = event.session_id;
+      if (event.subtype === 'init') {
+        run.sessionId = event.session_id;
+        // Skills show up as `skills`, and as slash commands.
+        const listed = [event.skills, event.slash_commands].find((l) => Array.isArray(l) && l.every((s) => typeof s === 'string'));
+        if (listed) run.skills = listed;
+        if (run.result) run.superseded = true;
+      }
       if (event.subtype === 'api_retry') run.apiError = event.error;
       if (event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks)) run.backgroundTasks = event.tasks.map((t: { task_id?: string }) => String(t?.task_id));
       break;
     case 'assistant':
       // A request that failed outright (e.g. "Not logged in") arrives as an assistant message with `error`.
       if (event.error) run.apiError = event.error;
+      if (topLevel && run.result) run.superseded = true;
       // Subagents' responses too: they are usage like any other.
-      if (event.message) countResponse(run, event.message, content);
+      if (event.message) {
+        const before = run.spent?.responses ?? 0;
+        countResponse(run, event.message, content);
+        if (topLevel && (run.spent?.responses ?? 0) > before) run.ownResponses = (run.ownResponses ?? 0) + 1;
+      }
       for (const block of content) {
         run.activity = describeBlock(block)?.slice(0, 200) ?? run.activity;
         if (topLevel && block.type === 'tool_use' && block.id) run.openTools = [...(run.openTools ?? []), block.id];
@@ -232,6 +254,7 @@ export function readClaudeLine(run: ClaudeRun, line: string): ClaudeRun {
       // `usage` counts the agent's own turns; `modelUsage` adds what the session spent besides (subagents,
       // compaction), and is what `total_cost_usd` is the price of.
       const totals = modelTotals(event.modelUsage);
+      run.superseded = false;
       run.result = {
         subtype: event.subtype,
         isError: Boolean(event.is_error) && reported === undefined,
@@ -241,6 +264,7 @@ export function readClaudeLine(run: ClaudeRun, line: string): ClaudeRun {
         costUsd: event.total_cost_usd,
         inputTokens: totals?.inputTokens ?? inputOf(usage),
         outputTokens: totals?.outputTokens ?? usage.output_tokens,
+        turns: typeof event.num_turns === 'number' ? event.num_turns : undefined,
       };
       break;
     }
