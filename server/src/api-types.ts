@@ -1,21 +1,14 @@
 // Types shared with the client (imported type-only). Keep this file free of runtime imports.
 
-export type Topic = 'runs' | 'tickets' | 'alerts' | 'connections' | 'settings' | 'allowance' | 'repos' | 'agents' | 'tokens' | 'media' | 'activity' | 'sync';
+export type Topic = 'runs' | 'tickets' | 'alerts' | 'connections' | 'settings' | 'allowance' | 'repos' | 'agents' | 'tokens' | 'media' | 'activity' | 'sync' | 'tasks';
 
-export type Mode = 'paused' | 'scheduled' | 'always';
+export type Mode = 'paused' | 'always';
 
 export type TicketOrder = 'updated-asc' | 'updated-desc' | 'created-asc' | 'created-desc';
 
 export interface Settings {
   mode: Mode;
   timezone: string;
-  /** 0 = Sunday … 6 = Saturday */
-  days: number[];
-  /** 'HH:MM'. start === end means all day; start > end spans midnight. */
-  start: string;
-  end: string;
-  apiRunCapUsd: number;
-  apiDailyCapUsd: number;
   pollMinutes: number;
   /** GitHub logins whose tickets Workshop acts on. */
   authors: string[];
@@ -24,6 +17,8 @@ export interface Settings {
   retentionDays: number;
   /** An alert shows when agents open more tickets than this in one repository in an hour. */
   raiseAlertPerHour: number;
+  /** Whether the Classifier breaks a ticket it would size L or XL into smaller tickets. Off: every ticket is worked on whole. */
+  splitTickets: boolean;
 }
 
 export type ConnectionKind = 'vcs' | 'tickets' | 'environment' | 'model';
@@ -87,7 +82,7 @@ export interface RepoView {
   url: string;
   enabled: boolean;
   image: string | null;
-  /** Higher goes first. Lower-priority repos wait until every open ticket here has been classified. */
+  /** Higher goes first. It orders the queue across repositories; it holds nothing back. */
   priority: number;
   selection: RepoSelection;
   /** Merge pull requests once they're mergeable, without waiting for your approval. */
@@ -100,12 +95,17 @@ export interface RepoView {
   pushToDefault: boolean;
   /** The lowest code review severity that sends a ticket back to design or implementation. */
   reworkOn: ReworkOn;
+  /** Whose tickets this repository works on. Your ticket authors (Settings) and Workshop's App always count. */
+  authors: RepoAuthors;
+  selectedAuthors: string[];
 }
+
+export type RepoAuthors = 'yours' | 'selected' | 'any';
 
 /** The lowest code review severity that sends a ticket back for rework. */
 export type ReworkOn = 'severe' | 'moderate' | 'minor';
 
-export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'code-review' | 'merge';
+export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'code-review' | 'merge' | 'task';
 export type Billing = 'subscription' | 'api';
 /** How big a container an agent gets. A host may keep separate slots and limits for small and large ones. */
 export type AgentSize = 'small' | 'standard' | 'large';
@@ -116,7 +116,6 @@ export interface AgentClassView {
   label: string;
   description: string;
   model: string | null;
-  modelConnectionId: number | null;
   effort: string | null;
   billing: Billing;
   prompt: string;
@@ -133,8 +132,6 @@ export interface AgentClassView {
 }
 
 export interface ModelOption {
-  connectionId: number;
-  connectionName: string;
   id: string;
   label: string;
   billing: Billing[];
@@ -162,6 +159,16 @@ export interface TicketView {
   title: string;
   url: string;
   author: string;
+  /** 'pr' for a pull request from someone else that you approved. */
+  kind: 'issue' | 'pr';
+  /** The fork's full name; null for a branch in the same repository and for an issue. */
+  headRepo: string | null;
+  /** The commit you approved, for a pull request; null otherwise. */
+  approvedSha: string | null;
+  /** Who approved this pull request on GitHub; null when you approved it in Workshop, and for an issue. */
+  approvedBy: string | null;
+  /** You approved this pull request in Workshop; Stop merging withdraws it. */
+  approvedInWorkshop: boolean;
   state: 'open' | 'closed';
   labels: string[];
   size: Size | null;
@@ -225,14 +232,26 @@ export interface DependencyGraph {
   edges: DependencyEdge[];
 }
 
-export type RunStatus = 'starting' | 'running' | 'publishing' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'lost';
+export type RunStatus = 'queued' | 'starting' | 'running' | 'publishing' | 'paused' | 'succeeded' | 'failed' | 'cancelled' | 'lost';
 
 export interface RunView {
   id: string;
-  ticketId: number;
-  ticket: string;
-  ticketTitle: string;
-  ticketUrl: string;
+  /** The ticket fields are null for a task run (an agent you started on a task, outside the ticket workflow). */
+  ticketId: number | null;
+  /** owner/repo#12 */
+  ticket: string | null;
+  ticketTitle: string | null;
+  ticketUrl: string | null;
+  /** The repository's full name, owner/repo. */
+  repo: string;
+  /** The agent host's connection id. */
+  environmentId: number | null;
+  /** The task a task run belongs to; null for ticket runs. */
+  task: TaskRef | null;
+  /** A task run's instructions, as you wrote them; null for ticket runs and task runs without any. */
+  prompt: string | null;
+  /** A task run's reported outcome, once the agent returned one; null for ticket runs. */
+  result: TaskResult | null;
   agent: AgentName;
   mode: 'normal' | 'delta';
   attempt: number;
@@ -240,6 +259,10 @@ export interface RunView {
   model: string;
   billing: Billing;
   status: RunStatus;
+  /** Why a queued task run hasn't started yet, e.g. 'Every agent host is busy or offline'. Null otherwise. */
+  queueReason: string | null;
+  /** Whether a task run was given the browser image (Playwright with Chromium). False for ticket runs. */
+  browser: boolean;
   step: string | null;
   summary: string | null;
   /** The latest thing a running agent did, e.g. "Bash: npm test". */
@@ -257,6 +280,8 @@ export interface RunView {
   pauseRequested: boolean;
   /** How many images this run added to the ticket's media store. */
   mediaCount: number;
+  /** The ticket batch a task run left; null for ticket runs and runs without one. */
+  batch: RunBatch | null;
   /** The turn limit the agent's current or last session ran with; null for runs from before Workshop recorded it. */
   maxTurns: number | null;
   /** The time limit in minutes for each agent session (it restarts when a paused run resumes); null for older runs. */
@@ -265,6 +290,134 @@ export interface RunView {
   stepStartedAt: number | null;
   /** The agent finished, but GitHub failed while publishing: when Workshop tries again. Such a run holds no agent slot. */
   publishRetryAt: number | null;
+  /** How many turns the agent took, over every session of the run; null when Workshop didn't see any. */
+  turns: number | null;
+  /** How the ticket's branch differed from the default branch once this run had pushed; null for a run that pushed nothing. */
+  diff: DiffStats | null;
+}
+
+/** Files changed and lines added and removed. */
+export interface DiffStats {
+  files: number;
+  additions: number;
+  deletions: number;
+}
+
+/** What every run on one ticket added up to. */
+export interface TicketTotals {
+  ticketId: number;
+  ticket: string;
+  title: string;
+  url: string;
+  state: 'open' | 'closed';
+  size: Size | null;
+  stage: Stage | null;
+  skipped: boolean;
+  failed: boolean;
+  prNumber: number | null;
+  prUrl: string | null;
+  runs: number;
+  failedRuns: number;
+  /** An agent is on it now. */
+  working: boolean;
+  /** Time agents spent on it, added over its runs. */
+  agentMs: number;
+  costUsd: number | null;
+  tokens: number | null;
+  turns: number | null;
+  firstStartedAt: number;
+  lastEndedAt: number | null;
+  /** The ticket's branch against the default branch after its last push; null when nothing was pushed. */
+  diff: DiffStats | null;
+}
+
+export interface TaskRef {
+  id: number;
+  title: string;
+}
+
+/** One problem the Code reviewer found. */
+export interface Finding {
+  severity: 'severe' | 'moderate' | 'minor';
+  cause: 'design' | 'implementation';
+  title: string;
+  detail: string;
+  /** How the reviewer checked it. */
+  evidence: string;
+  fix: string;
+  /** The specific input or situation and what goes wrong. Severe and moderate findings without one count as minor. Older stored findings have none. */
+  consequence?: string;
+  file?: string;
+  line?: number;
+  /** A finding an earlier review this round sent the ticket back for, and it still holds. */
+  repeat?: boolean;
+}
+
+/** What an agent on a task reported when it finished. */
+export interface TaskResult {
+  outcome: 'done' | 'needs_info' | 'failed';
+  /** The agent's report, in Markdown. When the task asked a question, it holds the answer. */
+  summary: string;
+  /** Questions for you (needs_info); answer them when you start the next agent. */
+  questions: string[];
+  tests: string | null;
+  /** The Code reviewer's findings; empty for other agents. */
+  findings: Finding[];
+}
+
+export interface TaskSummary {
+  id: number;
+  /** owner/repo */
+  repo: string;
+  title: string;
+  closed: boolean;
+  /** The branch every agent on the task shares, workshop/task-<id>-<title>. */
+  branch: string;
+  /** Set once Workshop pushed the branch with commits on it. */
+  branchUrl: string | null;
+  /** The names of the shipped skills every run on the task loads. */
+  skills: string[];
+  /** Workshop opens or updates a pull request when a run pushes commits. */
+  openPullRequest: boolean;
+  /** The pull request Workshop opened for the branch, if any. */
+  pullRequestUrl: string | null;
+  createdAt: number;
+  updatedAt: number;
+  /** How many agents have run on the task. */
+  runs: number;
+  /** The newest run, if any. */
+  latest: RunView | null;
+}
+
+export interface TaskView extends Omit<TaskSummary, 'runs'> {
+  /** The description, as you wrote it. */
+  body: string;
+  /** Every run on the task, oldest first. */
+  runs: RunView[];
+  /** The agents you can start on a task. */
+  agents: AgentName[];
+}
+
+export interface TaskRepo {
+  id: number;
+  fullName: string;
+}
+
+/** A skill Workshop ships, from its SKILL.md. */
+export interface SkillInfo {
+  name: string;
+  description: string;
+}
+
+export interface TasksView {
+  /** Every repository Workshop can see, enabled ones first. */
+  repos: TaskRepo[];
+  /** The agents you can start on a task. */
+  agents: AgentName[];
+  /** Open tasks first, then by when they last changed, newest first. */
+  tasks: TaskSummary[];
+  /** The skills Workshop ships, which a new task can load. */
+  skills: SkillInfo[];
 }
 
 export type PauseReason = 'limit' | 'threshold' | 'manual' | 'connection';
@@ -359,12 +512,26 @@ export interface BurndownWeek {
   marginAfter: number;
 }
 
+export interface HostSchedule {
+  /** 0 = Sunday. */
+  days: number[];
+  /** 'HH:MM'. Same start and end means all day; start after end spans midnight. */
+  start: string;
+  end: string;
+  /** null means the instance's time zone. */
+  timezone: string | null;
+}
+
 export interface HostView {
   id: number;
   name: string;
   status: ConnectionStatus;
   /** False when switched off for new agents; running agents carry on. */
   available: boolean;
+  /** When new agents may start on this host; null means any time. */
+  schedule: HostSchedule | null;
+  /** Whether the schedule lets new agents start now; true with no schedule. Separate from `available`. */
+  inSchedule: boolean;
   slots: number;
   busy: number;
   /** Slots by agent size, when the host keeps separate ones for small or large agents; null when every agent shares one pool. `borrowed` counts slots in that pool held by smaller agents that borrowed them. */
@@ -409,10 +576,11 @@ export interface AlertView {
 
 export interface Overview {
   mode: Mode;
-  withinHours: boolean;
   allowance: AllowanceView[];
   /** Runs using an agent slot, plus paused ones. */
   running: RunView[];
+  /** Task runs waiting to start, oldest first. They start ahead of the ticket queue. */
+  queuedRuns: RunView[];
   /** Finished agents whose work Workshop publishes once GitHub answers again. */
   publishWaiting: RunView[];
   needsYou: TicketView[];
@@ -427,17 +595,29 @@ export interface Overview {
 
 export interface StatusSummary {
   mode: Mode;
-  withinHours: boolean;
   allowance: AllowanceView[];
   /** Unacknowledged alerts. */
   openAlerts: number;
 }
 
+/** What an API key's runs may spend. */
+export interface ApiCaps {
+  perRunUsd: number;
+  dailyUsd: number;
+}
+
+export interface ApiCapView {
+  connectionId: number;
+  connectionName: string;
+  caps: ApiCaps;
+  spentTodayUsd: number;
+}
+
 export interface Usage {
   allowance: AllowanceView[];
+  /** Today's API spend over every connection. */
   apiSpendTodayUsd: number;
-  apiRunCapUsd: number;
-  apiDailyCapUsd: number;
+  apiCaps: ApiCapView[];
 }
 
 export interface SpendTotals {
@@ -651,3 +831,52 @@ export interface SyncProgress {
   /** The sync failures of the last pass, if any. */
   lastError: string | null;
 }
+
+/** An open pull request from someone else on a repository (GET /repos/{id}/pull-requests). */
+export interface OutsidePullView {
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  /** The fork's full name; null for a branch in this repository. */
+  headRepo: string | null;
+  headRef: string;
+  headSha: string;
+  draft: boolean;
+  /** The Workshop ticket while the current head is approved, in Workshop or on GitHub; null when it isn't. */
+  ticketId: number | null;
+  /** Approved in Workshop (true), on GitHub (false), or not approved (null). */
+  approvedInWorkshop: boolean | null;
+  /** The GitHub reviewer, when approved on GitHub. */
+  approvedBy: string | null;
+}
+
+/** A ticket in a batch to load. A dep is another ticket's `id`, or "#123" for an issue already on GitHub. */
+export interface BatchTicket {
+  id: string;
+  title: string;
+  body: string;
+  deps: string[];
+  labels?: string[];
+}
+
+/** How loading one batch ticket went. Empty until loading exists (#168 part 3). */
+export interface BatchTicketLoad {
+  /** The issue it became. */
+  number?: number;
+}
+
+/** The ticket batch a task run left in .workshop-tickets/. */
+export interface RunBatch {
+  /** In load order when the batch is valid, otherwise in file-name order. */
+  tickets: BatchTicket[];
+  /** Why the batch can't be loaded; empty when it's valid. */
+  errors: string[];
+  /** Load state by ticket id. */
+  load: Record<string, BatchTicketLoad>;
+}
+
+/** The result of validating a batch: the load order (least dependent first), or readable errors. */
+export type BatchPlan =
+  | { ok: true; order: BatchTicket[]; waves: number; writes: number }
+  | { ok: false; errors: string[] };

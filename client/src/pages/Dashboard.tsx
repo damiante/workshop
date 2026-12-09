@@ -4,19 +4,20 @@ import type { ConnectionView, Overview, RepoView, RunView, Settings, TicketView 
 import { api, useApi, useNow } from '../api.ts';
 import { SyncButton } from '../components/SyncButton.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
-import { AGENT_LABEL, clock, duration, runStatus } from '../format.ts';
+import { AGENT_LABEL, clock, duration, runStatus, runSubject, runTitle } from '../format.ts';
 
 function RunLine({ run, now }: { run: RunView; now: number }) {
   const status = runStatus(run);
+  const subject = runSubject(run);
   return (
     <div className="stack" style={{ gap: 4 }}>
       <div className="spread">
         <span>
-          <Link to={`/runs/${run.id}`}>{AGENT_LABEL[run.agent]}</Link> on <Link to={`/tickets/${run.ticketId}`}>{run.ticket}</Link>
+          <Link to={`/runs/${run.id}`}>{AGENT_LABEL[run.agent]}</Link> on <Link to={subject.to}>{run.task ? `Task ${run.task.id}` : subject.text}</Link>
         </span>
         <Status tone={status.tone}>{status.label}</Status>
       </div>
-      <span>{run.ticketTitle}</span>
+      <span>{runTitle(run)}</span>
       {run.activity && <span className="mono muted">{run.activity}</span>}
       <div className="row small muted">
         <span>{run.model}</span>
@@ -88,7 +89,7 @@ function setupSteps(connections: ConnectionView[], repos: RepoView[], settings: 
   if (!has('model')) steps.push({ text: 'Add Claude', to: '/connections' });
   if (has('vcs') && !repos.some((r) => r.enabled)) steps.push({ text: 'Choose the repositories Workshop works on', to: '/connections' });
   if (settings && !settings.authors.length) steps.push({ text: 'Add your GitHub username to ticket authors', to: '/settings' });
-  if (!steps.length && overview.mode === 'paused') steps.push({ text: 'Workshop is paused. Switch it to Scheduled or Always on in the top bar when you’re ready.', to: '/settings' });
+  if (!steps.length && overview.mode === 'paused') steps.push({ text: 'Workshop is paused. Switch it to Always on in the top bar when you’re ready.', to: '/settings' });
   return steps;
 }
 
@@ -102,7 +103,7 @@ export function Dashboard() {
   if (!data) return <ErrorNote error={error} />;
 
   const steps = setupSteps(connections ?? [], repos ?? [], settings, data);
-  const waiting = data.queue.find((q) => q.blockedBy);
+  const waitingReason = data.queuedRuns[0]?.queueReason ?? data.queue.find((q) => q.blockedBy)?.blockedBy;
   return (
     <div className="stack">
       <div className="spread">
@@ -131,7 +132,7 @@ export function Dashboard() {
               ))}
             </ul>
           ) : (
-            <p className="empty">{waiting ? `Nothing running. Next up is waiting: ${waiting.blockedBy}.` : 'Nothing running, and nothing waiting.'}</p>
+            <p className="empty">{waitingReason ? `Nothing running. Next up is waiting: ${waitingReason}.` : 'Nothing running, and nothing waiting.'}</p>
           )}
         </Panel>
         <Panel title="Needs you">
@@ -164,9 +165,23 @@ export function Dashboard() {
           )}
         </Panel>
         <Panel title="Up next" action={<Link to="/tickets">All tickets</Link>}>
-          {data.queue.length ? (
+          {data.queue.length || data.queuedRuns.length ? (
             <>
               <ul className="list">
+                {data.queuedRuns.map((r) => (
+                  <li key={r.id} className="stack" style={{ gap: 4 }}>
+                    <div className="spread">
+                      <span>
+                        <Link to={`/runs/${r.id}`}>
+                          {AGENT_LABEL[r.agent]} on Task {r.task?.id}
+                        </Link>
+                        : {r.task?.title}
+                      </span>
+                      <span className="tag">Task</span>
+                    </div>
+                    {r.queueReason && <span className="small muted">Waiting: {r.queueReason}</span>}
+                  </li>
+                ))}
                 {data.queue.map((q) => (
                   <li key={q.ticketId} className="stack" style={{ gap: 4 }}>
                     <div className="spread">
@@ -221,6 +236,13 @@ export function Dashboard() {
                   {h.status === 'ok' && h.pools && <span className="small muted">{h.pools.map((p) => `${p.busy} of ${p.slots} ${p.size}${p.borrowed ? ` (${p.borrowed} by smaller agents)` : ''}`).join(', ')}</span>}
                   {!h.available && <span className="small muted">Switched off for new agents</span>}
                   {h.specs && <span className="small muted">{h.specs}</span>}
+                  {data.running
+                    .filter((r) => r.environmentId === h.id && r.status !== 'paused')
+                    .map((r) => (
+                      <Link key={r.id} className="small" to={`/runs/${r.id}`}>
+                        {AGENT_LABEL[r.agent]}: {r.task ? `Task ${r.task.id}` : r.ticket}
+                      </Link>
+                    ))}
                 </li>
               ))}
             </ul>

@@ -7,7 +7,7 @@ description: Turn a new project idea or a major feature into a plan and a depend
 
 Workshop picks up open issues and works each one through design, implementation, review and a pull request. It reads
 GitHub's native **"blocked by" links** and holds a ticket while any blocker is open; it draws the same links on its
-Dependencies page (`GET /api/dependencies`) and runs tickets that unblock the most work first. So the graph lives in
+Dependencies page (`GET /api/dependencies`) and, among tickets at the same stage, runs those that unblock the most work first. So the graph lives in
 GitHub's links, not in ticket text, and the only danger is a ticket being visible to Workshop before its links exist.
 
 Produce these, **in this order**, and get the user's go-ahead before publishing:
@@ -144,8 +144,8 @@ it: `PUT /api/tickets/{id}/state {"stage": null}` (refused while an agent runs) 
 branch".
 
 **Workshop settings to check** (API docs: the repo's `docs/api.md`; ask the user for an API token, keep it in env only)
-- `GET /api/settings`: `mode` (`paused` / `scheduled` / `always`). Queue order already follows the dependency graph
-  (tickets that unblock the most go first); `ticketOrder` only breaks ties, and `created-asc` matches the load order.
+- `GET /api/settings`: `mode` (`paused` / `scheduled` / `always`). Queue order follows the stage first, then the dependency
+  graph (tickets that unblock the most go first); `ticketOrder` only breaks ties, and `created-asc` matches the load order.
 - Repo settings (`raiseTickets`, `selection`) can only be changed from the web UI, not with a token. If the
   `workshop/raised` label is missing on the repo, raising is probably off; ask the user to turn it on.
 - `GET /api/overview`: hosts and pools. Tickets labelled `workshop/needs:browser` use the large pool; if it has one slot,

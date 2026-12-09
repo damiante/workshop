@@ -1,13 +1,14 @@
-import type { ConnectionKind, ConnectionStatus, ConnectionView, Limits, ProviderInfo } from '../api-types.ts';
+import type { ApiCaps, ConnectionKind, ConnectionStatus, ConnectionView, Limits, ProviderInfo } from '../api-types.ts';
 import { seal, unseal } from '../crypto.ts';
 import { all, one, run } from '../db.ts';
 import { publish } from '../events.ts';
 import { AnthropicProvider, anthropicInfo, type AnthropicConfig, type AnthropicSecret } from './anthropic/index.ts';
+import { CodexProvider, codexInfo, type CodexConfig } from './openai/index.ts';
 import { DockerEnvironment, dockerInfo, type DockerConfig, type DockerSecret } from './docker/index.ts';
 import { GitHubApp, githubInfo, githubIssuesInfo, type GitHubConfig, type GitHubSecret } from './github/index.ts';
-import type { TicketSource } from './types.ts';
+import type { ModelProvider, TicketSource } from './types.ts';
 
-export const PROVIDERS: ProviderInfo[] = [githubInfo, githubIssuesInfo, dockerInfo, anthropicInfo];
+export const PROVIDERS: ProviderInfo[] = [githubInfo, githubIssuesInfo, dockerInfo, anthropicInfo, codexInfo];
 
 export const providerInfo = (id: string) => PROVIDERS.find((p) => p.id === id);
 
@@ -24,6 +25,8 @@ interface Row {
   updated_at: number;
   five_hour_max: number;
   weekly_max: number;
+  api_run_cap_usd: number;
+  api_daily_cap_usd: number;
   paused: number;
   burndown: number;
   burndown_margin: number;
@@ -42,6 +45,8 @@ export interface Connection<C = Record<string, unknown>, S = Record<string, stri
   updatedAt: number;
   /** Usage limits (percentages); only Claude subscriptions use them. */
   limits: Limits;
+  /** API billing limits; only connections with an API key use them. */
+  apiCaps: ApiCaps;
   paused: boolean;
   /** The weekly limit follows the burndown (Claude subscriptions only), and the margin it keeps under 100%. */
   burndown: boolean;
@@ -61,6 +66,7 @@ function fromRow(row: Row): Connection {
     error: row.error,
     updatedAt: row.updated_at,
     limits: { fiveHour: row.five_hour_max, weekly: row.weekly_max },
+    apiCaps: { perRunUsd: row.api_run_cap_usd, dailyUsd: row.api_daily_cap_usd },
     paused: Boolean(row.paused),
     burndown: Boolean(row.burndown),
     burndownMargin: row.burndown_margin,
@@ -134,6 +140,11 @@ export function setLimits(id: number, limits: Limits) {
   publish('allowance');
 }
 
+export function setApiCaps(id: number, caps: ApiCaps) {
+  run('UPDATE connections SET api_run_cap_usd = ?, api_daily_cap_usd = ? WHERE id = ?', caps.perRunUsd, caps.dailyUsd, id);
+  publish('allowance');
+}
+
 export function setBurndown(id: number, on: boolean) {
   run('UPDATE connections SET burndown = ? WHERE id = ?', Number(on), id);
   publish('allowance');
@@ -166,7 +177,8 @@ export function environmentOf(c: Connection) {
     new DockerEnvironment(cfg, c.secret as DockerSecret, (fingerprint) => {
       cfg.hostKey = fingerprint;
       // Persist without bumping updated_at, so this instance (now pinned) stays cached.
-      run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify(cfg), c.id);
+      // Only the key, so a newer `available` or schedule written meanwhile isn't overwritten by this cached copy.
+      run("UPDATE connections SET config = json_set(config, '$.hostKey', ?) WHERE id = ?", fingerprint, c.id);
     }),
   );
 }
@@ -187,6 +199,13 @@ export function ticketsOf(c: Connection): TicketSource {
   return githubOf(app);
 }
 
-export function modelsOf(c: Connection) {
+export function modelsOf(c: Connection): ModelProvider & { checkApiKey?(): Promise<number> } {
+  if (c.provider === 'openai') return cached(c, () => new CodexProvider(c.config as CodexConfig));
   return cached(c, () => new AnthropicProvider(c.config as AnthropicConfig, c.secret as AnthropicSecret));
 }
+
+/** A model connection with an API key: its runs can be billed to the key. */
+export const hasApiKey = (c: Connection | undefined): c is Connection => Boolean(c && c.kind === 'model' && c.secret.apiKey);
+
+/** A model connection whose runs are counted against a plan's usage: a Claude subscription token, or Codex. */
+export const hasSubscription = (c: Connection | undefined): c is Connection => Boolean(c && c.kind === 'model' && (c.secret.oauthToken || c.provider === 'openai'));

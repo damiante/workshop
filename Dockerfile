@@ -26,6 +26,7 @@ COPY server/package.json server/
 RUN npm ci --omit=dev --workspace server --no-audit --no-fund && npm cache clean --force
 
 COPY server/src server/src
+COPY skills skills
 COPY --from=build /app/client/dist client/dist
 
 # Set by CI: the app version shown in the UI, and the agent images built from the

@@ -236,6 +236,34 @@ describe('GitHub with a personal access token', () => {
     });
   });
 
+  it("pushes to a pull request's fork with a classic token, to the fork's own URL", async () => {
+    const { app } = gh({ 'GET /user': { login: 'me', id: 42 } });
+    const fork = { headRepo: 'friend/app', maintainerCanModify: true };
+    expect(app.pullRequestPushBlock(fork)).toBeNull();
+    await expect(app.gitAccessForPullRequest(repo, fork)).resolves.toEqual({
+      url: 'https://x-access-token:ghp_secret@github.com/friend/app.git',
+      cleanUrl: 'https://github.com/friend/app.git',
+      name: 'me',
+      email: '42+me@users.noreply.github.com',
+    });
+    await expect(app.gitAccessForPullRequest(repo, { headRepo: null, maintainerCanModify: false })).resolves.toMatchObject({ url: 'https://x-access-token:ghp_secret@github.com/me/app.git' });
+  });
+
+  it('reports why it cannot push to a fork', async () => {
+    const { app } = gh({});
+    expect(app.pullRequestPushBlock({ headRepo: null, maintainerCanModify: false })).toBeNull();
+    expect(app.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: false })).toMatch(/doesn't allow edits/);
+    const fine = new GitHubApp({ auth: 'token', appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] }, { token: 'github_pat_x' });
+    expect(fine.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: true })).toMatch(/fine-grained/);
+    await expect(fine.gitAccessForPullRequest(repo, { headRepo: 'friend/app', maintainerCanModify: true })).rejects.toThrow(/can't push/);
+  });
+
+  it('cannot push to a fork as an App', () => {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    expect(app.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: true })).toMatch(/GitHub App can't push to forks/);
+    expect(app.pullRequestPushBlock({ headRepo: null, maintainerCanModify: false })).toBeNull();
+  });
+
   it('takes your comment review on the latest commit as requesting changes', async () => {
     expect(await decision([review('COMMENTED')])).toBe('changes_requested');
     expect(await decision([review('COMMENTED', 'me', 'older')])).toBeNull();
@@ -309,5 +337,146 @@ describe('GitHub createTicket', () => {
       updatedAt: '2026-11-28T00:00:01Z',
     });
     expect(request).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('GitHub outside pull requests', () => {
+  const pulls = [
+    { number: 1, node_id: 'n1', title: 'Fork', body: null, user: { login: 'friend' }, html_url: 'u1', labels: [{ name: 'bug' }], updated_at: 't', created_at: 'c', head: { ref: 'fix', sha: 'aaa', repo: { full_name: 'friend/app' } }, maintainer_can_modify: true, draft: true },
+    { number: 2, title: 'Same repo', body: 'b', user: { login: 'mate' }, html_url: 'u2', labels: [], updated_at: 't', head: { ref: 'topic', sha: 'bbb', repo: { full_name: 'Me/App' } }, maintainer_can_modify: false },
+    { number: 3, title: 'Gone', body: '', user: null, html_url: 'u3', labels: [], updated_at: 't', head: { ref: 'old', sha: 'ccc', repo: null } },
+  ];
+  const gh = (reviews: object[], auth: 'app' | 'token' = 'app') => {
+    const app =
+      auth === 'token'
+        ? new GitHubApp({ auth: 'token', appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] }, { token: 'ghp_secret' })
+        : new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    const paginate = vi.fn(async (route: string) => (route.includes('/reviews') ? reviews : pulls));
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(), paginate });
+    return { app, paginate };
+  };
+  const review = (state: string, login = 'me', commit_id = 'aaa') => ({ state, user: { login }, commit_id });
+
+  it('lists open pull requests with where the branch lives', async () => {
+    const { app, paginate } = gh([]);
+    const list = await app.listPullRequests(repo);
+    expect(paginate).toHaveBeenCalledWith('GET /repos/{owner}/{repo}/pulls', expect.objectContaining({ state: 'open', per_page: 100 }));
+    expect(list.map((p) => p.headRepo)).toEqual(['friend/app', null, undefined]);
+    expect(list[0]).toMatchObject({ number: 1, headRef: 'fix', headSha: 'aaa', author: 'friend', labels: ['bug'], maintainerCanModify: true, body: '', draft: true });
+    expect(list[1].draft).toBe(false);
+    expect(list[2].author).toBe('ghost');
+  });
+
+  it('reads one pull request in any state, and null when there is none', async () => {
+    const one = (data: object) => {
+      const { app } = gh([]);
+      vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(async () => ({ data })), paginate: vi.fn() });
+      return app;
+    };
+    const open = await one({ ...pulls[0], state: 'open', merged: false }).pullRequest(repo, 1);
+    expect(open).toMatchObject({ number: 1, state: 'open', draft: true, headRepo: 'friend/app', headSha: 'aaa' });
+    expect((await one({ ...pulls[1], state: 'closed', merged: true }).pullRequest(repo, 2))?.state).toBe('merged');
+    expect((await one({ ...pulls[1], state: 'closed', merged: false }).pullRequest(repo, 2))?.state).toBe('closed');
+    const app = gh([]).app;
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(async () => Promise.reject(Object.assign(new Error('Not Found'), { status: 404 }))), paginate: vi.fn() });
+    await expect(app.pullRequest(repo, 9)).resolves.toBeNull();
+  });
+
+  it('names the approver of the current commit only', async () => {
+    expect(await gh([review('APPROVED')]).app.approvedBy(repo, 1, ['aaa'], ['me'])).toBe('me');
+    expect(await gh([review('APPROVED', 'me', 'older')]).app.approvedBy(repo, 1, ['aaa'], ['me'])).toBeNull();
+    expect(await gh([review('APPROVED', 'stranger')]).app.approvedBy(repo, 1, ['aaa'], ['me'])).toBeNull();
+    expect(await gh([review('APPROVED'), review('CHANGES_REQUESTED')]).app.approvedBy(repo, 1, ['aaa'], ['me'])).toBeNull();
+    expect(await gh([review('CHANGES_REQUESTED'), review('APPROVED')]).app.approvedBy(repo, 1, ['aaa'], ['me'])).toBe('me');
+  });
+
+  it('reads reviews of any listed commit', async () => {
+    const reviews = [review('APPROVED', 'me', 'reviewed')];
+    expect(await gh(reviews).app.approvedBy(repo, 1, ['reviewed', 'updated'], ['me'])).toBe('me');
+    expect(await gh([...reviews, review('CHANGES_REQUESTED', 'me', 'updated')]).app.approvedBy(repo, 1, ['reviewed', 'updated'], ['me'])).toBeNull();
+    expect(await gh(reviews).app.approvedBy(repo, 1, ['updated'], ['me'])).toBeNull();
+  });
+
+  it("ignores a comment review from you under a token", async () => {
+    expect(await gh([review('APPROVED'), review('COMMENTED')], 'token').app.approvedBy(repo, 1, ['aaa'], ['me'])).toBe('me');
+    expect(await gh([review('COMMENTED')], 'token').app.approvedBy(repo, 1, ['aaa'], ['me'])).toBeNull();
+  });
+});
+
+describe('GitHub contributors and users', () => {
+  function gh(request: (route: string) => Promise<unknown>) {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request: vi.fn(request) });
+    return app;
+  }
+
+  it('lists people, not bots, and nothing for an empty repository', async () => {
+    const data = [{ login: 'alice', type: 'User' }, { login: 'dependabot[bot]', type: 'Bot' }];
+    await expect(gh(async () => ({ data })).contributors(repo)).resolves.toEqual(['alice']);
+    await expect(gh(async () => ({ data: '' })).contributors(repo)).resolves.toEqual([]);
+  });
+
+  it("finds a user by GitHub's spelling, null on 404, and rethrows other errors", async () => {
+    await expect(gh(async () => ({ data: { login: 'Octocat' } })).findUser(repo, 'octocat')).resolves.toBe('Octocat');
+    await expect(gh(async () => Promise.reject(Object.assign(new Error('Not Found'), { status: 404 }))).findUser(repo, 'ghost')).resolves.toBeNull();
+    await expect(gh(async () => Promise.reject(Object.assign(new Error('down'), { status: 500 }))).findUser(repo, 'x')).rejects.toThrow('down');
+  });
+});
+
+describe('GitHub pinned merge and update', () => {
+  const setup = (data: unknown, auth: 'app' | 'token' = 'app') => {
+    const app =
+      auth === 'token'
+        ? new GitHubApp({ auth: 'token', appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] }, { token: 'ghp_secret' })
+        : new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    const request = vi.fn(async (_route: string, _params?: Record<string, unknown>) => {
+      if (data instanceof Error) throw data;
+      return { data };
+    });
+    vi.spyOn(app as unknown as { kit: () => unknown }, 'kit').mockResolvedValue({ request });
+    return { app, request };
+  };
+  const commit = (over: Record<string, unknown> = {}) => ({
+    parents: [{ sha: 'from' }, { sha: 'main' }],
+    committer: { login: 'web-flow' },
+    commit: { verification: { verified: true } },
+    author: { login: 'workshop[bot]' },
+    ...over,
+  });
+
+  it('sends sha and expected_head_sha only when given', async () => {
+    const m = setup({ merged: true });
+    await m.app.merge(repo, 7);
+    expect(m.request.mock.calls[0][1]).not.toHaveProperty('sha');
+    expect(m.request.mock.calls[0][1]).toMatchObject({ merge_method: 'squash' });
+    await m.app.merge(repo, 7, 'aaa');
+    expect(m.request.mock.calls[1][1]).toMatchObject({ sha: 'aaa', merge_method: 'squash' });
+    await m.app.merge(repo, 7, 'aaa', 'merge');
+    expect(m.request.mock.calls[2][1]).toMatchObject({ merge_method: 'merge' });
+    const u = setup({});
+    await u.app.updateBranch(repo, 7);
+    expect(u.request.mock.calls[0][1]).not.toHaveProperty('expected_head_sha');
+    await u.app.updateBranch(repo, 7, 'aaa');
+    expect(u.request.mock.calls[1][1]).toMatchObject({ expected_head_sha: 'aaa' });
+  });
+
+  it("accepts GitHub's signed update by Workshop's account", async () => {
+    expect(await setup(commit()).app.isOwnUpdate(repo, 'new', 'from')).toBe(true);
+  });
+
+  it.each([
+    ['the first parent differs', { parents: [{ sha: 'other' }, { sha: 'main' }] }],
+    ['it has one parent', { parents: [{ sha: 'from' }] }],
+    ['the committer is someone else', { committer: { login: 'friend' } }],
+    ['it is unsigned', { commit: { verification: { verified: false } } }],
+    ['another author made it', { author: { login: 'friend' } }],
+  ])('rejects it when %s', async (_why, over) => {
+    expect(await setup(commit(over)).app.isOwnUpdate(repo, 'new', 'from')).toBe(false);
+  });
+
+  it('rejects a commit that is not found, and uses the plain login under a token', async () => {
+    expect(await setup(Object.assign(new Error('Not Found'), { status: 404 })).app.isOwnUpdate(repo, 'new', 'from')).toBe(false);
+    expect(await setup(commit({ author: { login: 'me' } }), 'token').app.isOwnUpdate(repo, 'new', 'from')).toBe(true);
+    expect(await setup(commit(), 'token').app.isOwnUpdate(repo, 'new', 'from')).toBe(false);
   });
 });

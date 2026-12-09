@@ -15,6 +15,8 @@ export const config = {
   password,
   secretKey: required('WORKSHOP_SECRET_KEY'),
   agentBrowserImage: process.env.WORKSHOP_AGENT_BROWSER_IMAGE ?? 'ghcr.io/damiante/workshop-agent-browser:latest',
+  // Skills Workshop ships: one folder each, with a SKILL.md. /app/skills in the image.
+  skillsDir: path.resolve(process.env.WORKSHOP_SKILLS_DIR ?? path.join(import.meta.dirname, '../../skills')),
   agentImage: process.env.WORKSHOP_AGENT_IMAGE ?? 'ghcr.io/damiante/workshop-agent:latest',
   // Only honour X-Forwarded-* from proxies on private networks, so a directly exposed
   // instance can't be fooled into per-IP lockout bypass by a spoofed header.

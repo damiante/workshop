@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
-import type { Push, Size, Stage, TicketStatePatch, TicketView } from '../../../server/src/api-types.ts';
+import type { Push, RepoView, Size, Stage, TicketStatePatch, TicketView } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
+import { OutsidePulls, StopMerging } from '../components/OutsidePulls.tsx';
 import { SyncButton } from '../components/SyncButton.tsx';
 import { ErrorNote, Modal, Status } from '../components/ui.tsx';
 import { STAGE_TEXT, ticketStatus } from '../format.ts';
@@ -264,6 +265,35 @@ export function PrioritisedForTag({ t }: { t: TicketView }) {
   );
 }
 
+/** A pull request from someone else that you approved: Workshop only merges it, so stage edits and pushes don't apply. */
+function PullCard({ t, repoId }: { t: TicketView; repoId: number | undefined }) {
+  return (
+    <article className="card">
+      <div className="spread small muted">
+        <Link to={`/tickets/${t.id}`}>
+          {t.repo}#{t.number}
+        </Link>
+        <span className="tag">Pull request</span>
+      </div>
+      <a href={t.url} target="_blank" rel="noreferrer">
+        {t.title}
+      </a>
+      <span className="small muted">
+        by {t.author} · from {t.headRepo ?? 'a branch in this repository'}
+      </span>
+      <TicketStatus t={t} />
+      {t.next && !t.activeRunId && <span className="small muted">Next: {t.next}</span>}
+      <div className="row small">
+        {t.approvedInWorkshop ? (
+          repoId !== undefined && <StopMerging repoId={repoId} number={t.number} />
+        ) : (
+          <span className="muted">Approved on GitHub by {t.approvedBy}</span>
+        )}
+      </div>
+    </article>
+  );
+}
+
 function Card({ t }: { t: TicketView }) {
   const [editing, setEditing] = useState(false);
   return (
@@ -318,6 +348,8 @@ export function Tickets() {
   const [repo, setRepo] = useState('');
   const [filter, setFilter] = useState(FILTERS[0]);
   const repos = [...new Set((data ?? []).map((t) => t.repo))].sort();
+  const { data: repoList } = useApi<RepoView[]>('/repos', ['repos']);
+  const repoIds = new Map((repoList ?? []).map((r) => [r.fullName, r.id]));
   const shown = (data ?? []).filter((t) => (!repo || t.repo === repo) && filter.match(t));
 
   return (
@@ -326,9 +358,11 @@ export function Tickets() {
         <div className="row">
           <h1>Tickets</h1>
           <Link to="/dependencies">Dependencies</Link>
+          <Link to="/tickets/all">Completed and totals</Link>
         </div>
         <SyncButton action="/sync" label="Sync now" title="Sync tickets from GitHub now" />
       </div>
+      <OutsidePulls repo={repo} />
       <div className="row">
         <select value={repo} onChange={(e) => setRepo(e.target.value)} style={{ width: 'auto' }} aria-label="Repository">
           <option value="">All repositories</option>
@@ -362,9 +396,7 @@ export function Tickets() {
               <h3>
                 {col.title} <span className="muted">{tickets.length}</span>
               </h3>
-              {tickets.map((t) => (
-                <Card key={t.id} t={t} />
-              ))}
+              {tickets.map((t) => (t.kind === 'pr' ? <PullCard key={t.id} t={t} repoId={repoIds.get(t.repo)} /> : <Card key={t.id} t={t} />))}
             </section>
           );
         })}

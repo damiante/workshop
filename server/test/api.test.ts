@@ -2,17 +2,17 @@ import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import request from 'supertest';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, onTestFinished, describe, expect, it, vi } from 'vitest';
 import { checkPromptDefaults, seedAgents } from '../src/agents.ts';
 import { createApp } from '../src/app.ts';
 import { initCrypto, totp } from '../src/crypto.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { all, initDb, MIGRATIONS, one, run } from '../src/db.ts';
 import { mediaDir } from '../src/media.ts';
-import { createConnection } from '../src/providers/index.ts';
+import { createConnection, getConnection } from '../src/providers/index.ts';
 import { publish } from '../src/events.ts';
 import { appendLog, readLog } from '../src/runs.ts';
-import { saveSettings } from '../src/settings.ts';
+import { getSettings, saveSettings } from '../src/settings.ts';
 import { getTicket, setLinks } from '../src/tickets.ts';
 import { apiRouter } from '../src/http/api.ts';
 import { OPENAPI } from '../src/http/openapi.ts';
@@ -20,7 +20,7 @@ import { sweepExpiredTokens } from '../src/http/tokens.ts';
 
 // The ticket source is faked, so label edits can be recorded or made to fail, and the code host's branch rules.
 const fakeTickets = vi.hoisted(() => ({ setLabels: null as any, createTicket: null as any }));
-const fakeVcs = vi.hoisted(() => ({ mergeRules: null as any }));
+const fakeVcs = vi.hoisted(() => ({ mergeRules: null as any, contributors: null as any, findUser: null as any, listPullRequests: null as any, pullRequest: null as any }));
 vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   ticketsOf: () => fakeTickets,
@@ -80,9 +80,16 @@ describe('authenticated API', () => {
     const bad = await request(app).put('/api/settings').set('cookie', cookie).send({ timezone: 'Mars/Olympus' });
     expect(bad.status).toBe(400);
     expect(bad.body.error).toMatch(/isn't a time zone/);
-    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ start: '25:00' })).status).toBe(400);
-    const ok = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'scheduled', start: '22:00', end: '07:00', authors: ['@Damiante'] });
-    expect(ok.body).toMatchObject({ mode: 'scheduled', start: '22:00', end: '07:00', authors: ['Damiante'] });
+    const scheduled = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'scheduled' });
+    expect(scheduled.status).toBe(400);
+    expect(scheduled.body.error).toBe('Unknown operation mode.');
+    const hours = await request(app).put('/api/settings').set('cookie', cookie).send({ start: '22:00' });
+    expect(hours.status).toBe(400);
+    expect(hours.body.error).toBe('Operating hours are set per agent host now: PUT /api/hosts/:id/schedule.');
+    const ok = await request(app).put('/api/settings').set('cookie', cookie).send({ mode: 'always', authors: ['@Damiante'] });
+    expect(ok.body).toMatchObject({ mode: 'always', authors: ['Damiante'] });
+    const got = (await request(app).get('/api/settings').set('cookie', cookie)).body;
+    for (const key of ['days', 'start', 'end']) expect(got).not.toHaveProperty(key);
   });
 
   it('validates and saves the ticket order', async () => {
@@ -104,6 +111,9 @@ describe('authenticated API', () => {
     const ok = await request(app).put('/api/settings').set('cookie', cookie).send({ raiseAlertPerHour: 25 });
     expect(ok.body.raiseAlertPerHour).toBe(25);
     expect((await request(app).get('/api/settings').set('cookie', cookie)).body.raiseAlertPerHour).toBe(25);
+    expect(ok.body.splitTickets).toBe(true);
+    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ splitTickets: 'no' })).status).toBe(400);
+    expect((await request(app).put('/api/settings').set('cookie', cookie).send({ splitTickets: false })).body.splitTickets).toBe(false);
   });
 
   it('treats a prompt equal to the default as not customised', async () => {
@@ -295,11 +305,11 @@ describe('API tokens', () => {
     }
   });
 
-  it('sweeps tokens a week after they expire', async () => {
+  it('sweeps tokens a day after they expire', async () => {
     const ids = [];
-    for (const [name, ago] of [['Old', 8], ['Recent', 1], ['Endless', null]] as const) {
+    for (const [name, ago] of [['Old', 25], ['Recent', 23], ['Endless', null]] as const) {
       const id = (await create({ name, scope: 'read', expiresInMinutes: ago === null ? null : 60 })).body.view.id as number;
-      if (ago !== null) run('UPDATE api_tokens SET expires_at = ? WHERE id = ?', Date.now() - ago * 86400_000, id);
+      if (ago !== null) run('UPDATE api_tokens SET expires_at = ? WHERE id = ?', Date.now() - ago * 3600_000, id);
       ids.push(id);
     }
     sweepExpiredTokens();
@@ -474,6 +484,112 @@ describe('usage limits per subscription', () => {
     expect(migrate(null)).toEqual({ conn: { five_hour_max: 70, weekly_max: 80 }, settings: null });
     expect(migrate({ mode: 'paused' })).toEqual({ conn: { five_hour_max: 70, weekly_max: 80 }, settings: { mode: 'paused' } });
   });
+
+  it('migrates the global hours onto every agent host', () => {
+    const at = MIGRATIONS.findIndex((m) => m.includes("'$.mode', 'always'"));
+    const own = { days: [3], start: '08:00', end: '09:00', timezone: 'UTC' };
+    const migrate = (settings: object | null) => {
+      const db = new DatabaseSync(':memory:');
+      for (const m of MIGRATIONS.slice(0, at)) db.exec(m);
+      const add = db.prepare("INSERT INTO connections (kind, provider, name, config, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0)");
+      add.run('environment', 'docker', 'bare', '{}');
+      add.run('environment', 'docker', 'own', JSON.stringify({ schedule: own }));
+      add.run('model', 'anthropic', 'model', '{}');
+      if (settings) db.prepare("INSERT INTO settings (key, value) VALUES ('settings', ?)").run(JSON.stringify(settings));
+      db.exec(MIGRATIONS[at]);
+      const configs = Object.fromEntries((db.prepare('SELECT name, config FROM connections').all() as { name: string; config: string }[]).map((c) => [c.name, JSON.parse(c.config)]));
+      const stored = db.prepare("SELECT value FROM settings WHERE key = 'settings'").get() as { value: string } | undefined;
+      db.close();
+      return { configs, settings: stored ? JSON.parse(stored.value) : null };
+    };
+    const hours = { days: [1, 2], start: '22:00', end: '06:00' };
+    expect(migrate({ mode: 'scheduled', ...hours })).toEqual({
+      configs: { bare: { schedule: { ...hours, timezone: null } }, own: { schedule: own }, model: {} },
+      settings: { mode: 'always' },
+    });
+    expect(migrate({ mode: 'scheduled' }).configs.bare).toEqual({ schedule: { days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', timezone: null } });
+    expect(migrate({ mode: 'always', ...hours })).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: { mode: 'always' } });
+    expect(migrate({ mode: 'paused', ...hours })).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: { mode: 'paused' } });
+    expect(migrate(null)).toEqual({ configs: { bare: {}, own: { schedule: own }, model: {} }, settings: null });
+  });
+});
+
+describe('API billing limits per key', () => {
+  let key: number;
+  let sub: number;
+  beforeAll(() => {
+    key = createConnection('model', 'anthropic', 'Key', {}, { apiKey: 'sk-ant-api-x' });
+    sub = createConnection('model', 'anthropic', 'Sub', {}, { oauthToken: 'sk-ant-oat01-y' });
+  });
+  afterAll(() => {
+    run('DELETE FROM connections WHERE id IN (?, ?)', key, sub);
+  });
+  const put = (id: number, body: object) => request(app).put(`/api/usage/api-caps/${id}`).set('cookie', cookie).send(body);
+
+  it('lists the limits only for connections with an API key', async () => {
+    const res = await request(app).get('/api/usage').set('cookie', cookie);
+    expect(res.body.apiCaps).toEqual([{ connectionId: key, connectionName: 'Key', caps: { perRunUsd: 5, dailyUsd: 20 }, spentTodayUsd: 0 }]);
+    expect(res.body).not.toHaveProperty('apiRunCapUsd');
+  });
+
+  it('saves the limits you send and keeps the rest', async () => {
+    const res = await put(key, { perRunUsd: 2.5 });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ connectionId: key, caps: { perRunUsd: 2.5, dailyUsd: 20 } });
+    expect((await put(key, { dailyUsd: 50 })).body.caps).toEqual({ perRunUsd: 2.5, dailyUsd: 50 });
+    expect(getConnection(key)!.apiCaps).toEqual({ perRunUsd: 2.5, dailyUsd: 50 });
+  });
+
+  it('checks the ranges', async () => {
+    for (const body of [{ perRunUsd: -1 }, { perRunUsd: 1001 }, { dailyUsd: 10001 }, { dailyUsd: 'lots' }]) {
+      const res = await put(key, body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/Limit per (run|day) must be/);
+    }
+  });
+
+  it('only sets limits on connections with an API key', async () => {
+    const host = createConnection('environment', 'docker', 'box', { mode: 'socket', slots: 1 }, {});
+    try {
+      for (const id of [host, sub, 9999]) {
+        const res = await put(id, { dailyUsd: 5 });
+        expect(res.status).toBe(404);
+        expect(res.body.error).toBe("That isn't a Claude connection with an API key.");
+      }
+    } finally {
+      run('DELETE FROM connections WHERE id = ?', host);
+    }
+  });
+
+  it('refuses a read-only token', async () => {
+    const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'caps', scope: 'read' })).body.token;
+    expect((await request(app).put(`/api/usage/api-caps/${key}`).set('authorization', `Bearer ${token}`).send({ dailyUsd: 1 })).status).toBe(403);
+  });
+
+  it('points old scripts that set the global caps to the new route', async () => {
+    for (const body of [{ apiRunCapUsd: 3 }, { apiDailyCapUsd: 9 }]) {
+      const res = await request(app).put('/api/settings').set('cookie', cookie).send(body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('API billing limits are set per connection now: PUT /api/usage/api-caps/:connectionId.');
+    }
+  });
+
+  it('migrates the global caps onto every connection', () => {
+    const at = MIGRATIONS.findIndex((m) => m.includes('ADD COLUMN api_run_cap_usd'));
+    const migrate = (settings: object | null) => {
+      const db = new DatabaseSync(':memory:');
+      for (const m of MIGRATIONS.slice(0, at)) db.exec(m);
+      db.exec("INSERT INTO connections (kind, provider, name, config, created_at, updated_at) VALUES ('model', 'anthropic', 'c', '{}', 0, 0)");
+      if (settings) db.prepare("INSERT INTO settings (key, value) VALUES ('settings', ?)").run(JSON.stringify(settings));
+      db.exec(MIGRATIONS[at]);
+      const conn = db.prepare('SELECT api_run_cap_usd, api_daily_cap_usd FROM connections').get();
+      const stored = db.prepare("SELECT value FROM settings WHERE key = 'settings'").get() as { value: string } | undefined;
+      db.close();
+      return { conn: { ...conn }, settings: stored ? JSON.parse(stored.value) : null };
+    };
+    expect(migrate({ mode: 'always', apiRunCapUsd: 3, apiDailyCapUsd: 12 })).toEqual({ conn: { api_run_cap_usd: 3, api_daily_cap_usd: 12 }, settings: { mode: 'always' } });
+    expect(migrate(null)).toEqual({ conn: { api_run_cap_usd: 5, api_daily_cap_usd: 20 }, settings: null });
+  });
 });
 
 describe('code reviewer migration', () => {
@@ -504,8 +620,10 @@ describe('usage and launch', () => {
     const res = await request(app).get('/api/usage').set('cookie', cookie);
     expect(res.body).toMatchObject({ allowance: [], apiSpendTodayUsd: 0 });
     expect(res.body).not.toHaveProperty('thresholds');
+    expect(res.body.apiCaps).toEqual([]);
     const s = (await request(app).get('/api/settings').set('cookie', cookie)).body;
-    expect(res.body).toMatchObject({ apiRunCapUsd: s.apiRunCapUsd, apiDailyCapUsd: s.apiDailyCapUsd });
+    expect(s).not.toHaveProperty('apiRunCapUsd');
+    expect(s).not.toHaveProperty('apiDailyCapUsd');
   });
 
   const progressShape = {
@@ -573,6 +691,20 @@ describe('repository priority', () => {
   });
 });
 
+describe('repository list order', () => {
+  it('lists connected repositories first, then by priority, then by name', async () => {
+    const add = (name: string, enabled: number, priority: number) =>
+      run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled, priority) VALUES (1, ?, 'main', 'u', ?, ?)", name, enabled, priority);
+    add('zz-order/off-high', 0, 50);
+    add('zz-order/on-low-b', 1, 1);
+    add('zz-order/on-low-a', 1, 1);
+    add('zz-order/on-high', 1, 40);
+    const res = await request(app).get('/api/repos').set('cookie', cookie);
+    const names = res.body.map((r: { fullName: string }) => r.fullName).filter((n: string) => n.startsWith('zz-order/'));
+    expect(names).toEqual(['zz-order/on-high', 'zz-order/on-low-a', 'zz-order/on-low-b', 'zz-order/off-high']);
+  });
+});
+
 describe('repository settings', () => {
   it('saves several fields at once, and none of them when one is rejected', async () => {
     const id = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled, selection) VALUES (1, 'me/settings', 'main', 'u', 1, 'nominated')").lastInsertRowid);
@@ -630,6 +762,179 @@ describe('Set up agent image', () => {
     const again = await post();
     expect(again.status).toBe(409);
     expect(again.body.error).toBe('Ticket #21 already asks for an agent image.');
+  });
+});
+
+describe('pull requests from other people', () => {
+  const SHA = 'a'.repeat(40);
+  const MERGE = 'workshop/stage:merge';
+  let repoId = 0;
+  const pull = (over: object = {}) => ({
+    number: 40,
+    title: 'Fix a typo',
+    body: 'Typo.',
+    author: 'friend',
+    url: 'https://github.com/me/prs/pull/40',
+    labels: [] as string[],
+    updatedAt: '2026-10-13T01:00:00Z',
+    headRef: 'fix-typo',
+    headRepo: 'friend/prs' as string | null | undefined,
+    headSha: SHA,
+    maintainerCanModify: true,
+    draft: false,
+    state: 'open',
+    ...over,
+  });
+  const serve = (p: object | null) => {
+    fakeVcs.pullRequest = vi.fn(async () => p);
+  };
+  const approve = (body: object = { sha: SHA }, number = 40) => request(app).post(`/api/repos/${repoId}/pull-requests/${number}/approve`).set('cookie', cookie).send(body);
+  const unapprove = (number = 40) => request(app).post(`/api/repos/${repoId}/pull-requests/${number}/unapprove`).set('cookie', cookie).send({});
+  const rows = () => all<any>("SELECT * FROM tickets WHERE repo_id = ? AND kind = 'pr'", repoId);
+
+  beforeAll(() => {
+    const conn = one<{ id: number }>("SELECT id FROM connections WHERE kind = 'vcs'")!.id;
+    const tickets = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('tickets', 'github', 'Issues prs', '{}', '', 'ok', 0, 0)").lastInsertRowid);
+    repoId = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (?, ?, 'me/prs', 'main', 'u', 1)", conn, tickets).lastInsertRowid);
+  });
+  beforeEach(() => {
+    run("DELETE FROM tickets WHERE kind = 'pr'");
+    fakeTickets.setLabels = vi.fn().mockResolvedValue(undefined);
+    serve(pull());
+  });
+
+  it('approves the commit you saw: the row, the label and the view', async () => {
+    const res = await approve();
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ kind: 'pr', number: 40, approvedSha: SHA, approvedInWorkshop: true, approvedBy: null, headRepo: 'friend/prs', author: 'friend' });
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({ approved_sha: SHA, approved_here: 1, approved_by: null, branch: 'fix-typo', head_repo: 'friend/prs', pr_number: 40 });
+    expect(fakeTickets.setLabels).toHaveBeenCalledTimes(1);
+    expect(fakeTickets.setLabels).toHaveBeenCalledWith(expect.anything(), 40, [MERGE], []);
+  });
+
+  it('answers the same approval again without a second label edit', async () => {
+    await approve();
+    const again = await approve({ sha: SHA.toUpperCase() });
+    expect(again.status).toBe(200);
+    expect(rows()).toHaveLength(1);
+    expect(fakeTickets.setLabels).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['closed', { state: 'closed' }, 409, 'Pull request #40 is closed.'],
+    ['merged', { state: 'merged' }, 409, 'Pull request #40 is already merged.'],
+    ['a draft', { draft: true }, 409, "Pull request #40 is a draft. Approve it once it's ready for review."],
+    ["Workshop's own", { headRef: 'workshop/3-x', headRepo: null }, 409, 'Workshop opened this pull request itself. It follows it through its ticket.'],
+    ['from a deleted fork', { headRepo: undefined }, 409, "The fork this pull request came from was deleted, so Workshop can't merge it."],
+    ['moved on', { headSha: 'b'.repeat(40) }, 409, 'Pull request #40 has new commits since you looked. Review them, then approve again.'],
+  ])('refuses a pull request that is %s', async (_name, over, status, error) => {
+    serve(pull(over));
+    const res = await approve();
+    expect(res.status).toBe(status);
+    expect(res.body.error).toBe(error);
+    expect(rows()).toEqual([]);
+    expect(fakeTickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it('refuses a missing sha, an unknown pull request and a repository that is off', async () => {
+    for (const body of [{}, { sha: 'abc' }]) expect((await approve(body)).status).toBe(400);
+    serve(null);
+    const gone = await approve();
+    expect(gone.status).toBe(404);
+    expect(gone.body.error).toBe("Pull request #40 wasn't found in me/prs.");
+    serve(pull());
+    run('UPDATE repos SET enabled = 0 WHERE id = ?', repoId);
+    const off = await approve();
+    run('UPDATE repos SET enabled = 1 WHERE id = ?', repoId);
+    expect(off.body.error).toBe('Turn the repository on first.');
+    expect(rows()).toEqual([]);
+    expect(fakeTickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it("doesn't let an API token approve code", async () => {
+    const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'Approver', scope: 'write' })).body.token;
+    const res = await request(app).post(`/api/repos/${repoId}/pull-requests/40/approve`).set('authorization', `Bearer ${token}`).send({ sha: SHA });
+    expect(res.status).toBe(403);
+    expect(res.body.error).toBe("API tokens can't approve code. Sign in to Workshop to approve a pull request.");
+    expect(rows()).toEqual([]);
+    expect(fakeTickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it('keeps the approval and says so when the label edit fails', async () => {
+    fakeTickets.setLabels = vi.fn().mockRejectedValue(new Error('rate limited'));
+    const res = await approve();
+    expect(res.status).toBe(502);
+    expect(res.body.error).toMatch(/recorded your approval but couldn't add the label on GitHub: rate limited/);
+    expect(rows()).toHaveLength(1);
+  });
+
+  it('unapproves: the row goes and the merge label comes off', async () => {
+    await approve();
+    fakeTickets.setLabels.mockClear();
+    const res = await unapprove();
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ok: true });
+    expect(rows()).toEqual([]);
+    expect(fakeTickets.setLabels).toHaveBeenCalledWith(expect.anything(), 40, [], [MERGE]);
+  });
+
+  it('refuses to unapprove what is not followed, a GitHub approval, or a pull request an agent works on', async () => {
+    const none = await unapprove();
+    expect(none.status).toBe(404);
+    expect(none.body.error).toBe("Workshop isn't following pull request #40.");
+    run(
+      `INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at, kind, branch, pr_number, head_repo, approved_sha, approved_by, approved_here)
+       VALUES (?, 40, 'T', '', 'u', 'friend', 'open', ?, 'x', 'pr', 'fix-typo', 40, 'friend/prs', ?, 'me', 0)`,
+      repoId,
+      JSON.stringify([MERGE]),
+      SHA,
+    );
+    const github = await unapprove();
+    expect(github.status).toBe(409);
+    expect(github.body.error).toBe('me approved this pull request on GitHub. Request changes there to stop Workshop merging it.');
+    const id = rows()[0].id;
+    run('UPDATE tickets SET approved_here = 1 WHERE id = ?', id);
+    run("INSERT INTO runs (id, repo_id, ticket_id, agent, mode, attempt, model, billing, status, started_at) VALUES ('pr-run', ?, ?, 'merge', 'normal', 1, 'm', 'subscription', 'running', 1)", repoId, id);
+    const busy = await unapprove();
+    run("DELETE FROM runs WHERE id = 'pr-run'");
+    expect(busy.status).toBe(409);
+    expect(busy.body.error).toBe('An agent is working on this pull request. Stop its run first.');
+    expect(rows()).toHaveLength(1);
+    expect(fakeTickets.setLabels).not.toHaveBeenCalled();
+  });
+
+  it("lists other people's open pull requests with their approval, in the documented shape", async () => {
+    await approve();
+    fakeVcs.listPullRequests = vi.fn(async () => [
+      pull(),
+      pull({ number: 41, headRef: 'topic', headRepo: null, headSha: 'c'.repeat(40), draft: true }),
+      pull({ number: 42, headRef: 'workshop/9-x', headRepo: null }),
+      pull({ number: 43, headRepo: undefined }),
+    ]);
+    const res = await request(app).get(`/api/repos/${repoId}/pull-requests`).set('cookie', cookie);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: any) => p.number)).toEqual([41, 40]);
+    expect(res.body[1]).toMatchObject({ number: 40, author: 'friend', headRepo: 'friend/prs', approvedInWorkshop: true, approvedBy: null, ticketId: rows()[0].id });
+    expect(res.body[0]).toMatchObject({ draft: true, headRepo: null, approvedInWorkshop: null, ticketId: null });
+    const schema = OPENAPI.components.schemas.OutsidePullView as { properties: object };
+    for (const p of res.body) expect(Object.keys(p).sort()).toEqual(Object.keys(schema.properties).sort());
+    expect(rows()).toHaveLength(1); // nothing is stored for the unapproved ones
+  });
+
+  it('shows a moved head as not approved', async () => {
+    await approve();
+    fakeVcs.listPullRequests = vi.fn(async () => [pull({ headSha: 'b'.repeat(40) })]);
+    const res = await request(app).get(`/api/repos/${repoId}/pull-requests`).set('cookie', cookie);
+    expect(res.body[0]).toMatchObject({ approvedInWorkshop: null, ticketId: null });
+  });
+
+  it('says so when GitHub cannot list them', async () => {
+    fakeVcs.listPullRequests = vi.fn().mockRejectedValue(new Error('bad credentials'));
+    const res = await request(app).get(`/api/repos/${repoId}/pull-requests`).set('cookie', cookie);
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe("Workshop couldn't list the pull requests: bad credentials");
+    expect((await request(app).get('/api/repos/99999/pull-requests').set('cookie', cookie)).status).toBe(404);
   });
 });
 
@@ -691,7 +996,7 @@ describe('ticket lifecycle', () => {
     const conn = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('vcs', 'github', 'GH life', '{}', '', 'ok', 0, 0)").lastInsertRowid);
     const repo = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled) VALUES (?, 'me/life', 'main', 'u', 1)", conn).lastInsertRowid);
     ticketId = Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (?, 9, 'Lifecycle', '', 'u', 'Damiante', 'closed', '[]', '2026-10-13T00:00:00Z')", repo).lastInsertRowid);
-    const ins = "INSERT INTO runs (id, ticket_id, agent, mode, attempt, model, billing, status, summary, started_at) VALUES (?, ?, ?, ?, 1, 'm', 'subscription', 'succeeded', ?, ?)";
+    const ins = "INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, model, billing, status, summary, started_at) VALUES (?, ?, (SELECT repo_id FROM tickets WHERE id = ?2), ?, ?, 1, 'm', 'subscription', 'succeeded', ?, ?)";
     run(ins, 'l-3', ticketId, 'classifier', 'delta', 'Sized S', 30);
     run(ins, 'l-1', ticketId, 'classifier', 'normal', 'Sized M', 10);
     run(ins, 'l-2', ticketId, 'implement', 'normal', 'Built it', 20);
@@ -826,6 +1131,7 @@ describe('OpenAPI', () => {
     ['/settings', 'Settings'],
     ['/usage', 'Usage'],
     ['/usage/lifetime', 'LifetimeSpend'],
+    ['/tasks', 'TasksView'],
     ['/usage/history?range=all', 'UsageHistory'],
   ])('%s matches its schema fields', async (path, name) => {
     const res = await request(app).get(`/api${path}`).set('cookie', cookie);
@@ -845,6 +1151,213 @@ describe('OpenAPI', () => {
     const res = await request(app).get('/api/agents').set('cookie', cookie);
     const props = Object.keys((OPENAPI.components.schemas.AgentClassView as { properties: object }).properties);
     expect(Object.keys(res.body[0]).sort()).toEqual(props.sort());
+  });
+});
+
+describe('tasks', () => {
+  let repo = 0;
+  let task = 0;
+  let closedTask = 0;
+  const post = (body: object) => request(app).post('/api/tasks').set('cookie', cookie).send(body);
+  const follow = (id: number, body: object) => request(app).post(`/api/tasks/${id}/runs`).set('cookie', cookie).send(body);
+  const close = (id: number, body: object) => request(app).put(`/api/tasks/${id}/closed`).set('cookie', cookie).send(body);
+
+  beforeAll(() => {
+    const conn = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('vcs', 'github', 'GH tasks', '{}', '', 'ok', 0, 0)").lastInsertRowid);
+    repo = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled) VALUES (?, 'me/tasks', 'main', 'https://github.com/me/tasks', 0)", conn).lastInsertRowid);
+    task = Number(
+      run("INSERT INTO tasks (repo_id, title, body, branch, pushed, created_at, updated_at) VALUES (?, 'Look into the slow sync', 'It takes minutes.', 'workshop/task-x-look', 1, 1, 10)", repo).lastInsertRowid,
+    );
+    closedTask = Number(run("INSERT INTO tasks (repo_id, title, body, branch, closed_at, created_at, updated_at) VALUES (?, 'Old', 'Done.', 'workshop/task-y-old', 5, 1, 20)", repo).lastInsertRowid);
+    const ins = `INSERT INTO runs (id, task_id, repo_id, prompt, agent, attempt, model, billing, status, result, summary, started_at, ended_at) VALUES (?, ?, ?, ?, ?, 1, 'm', 'subscription', ?, ?, ?, ?, ?)`;
+    run(ins, 'task-run-2', task, repo, 'Fix it.', 'implement', 'running', null, null, 7, null);
+    run(ins, 'task-run-1', task, repo, null, 'task', 'succeeded', JSON.stringify({ outcome: 'needs_info', summary: 'It polls.', questions: ['Webhooks?'] }), 'It polls.', 5, 6);
+  });
+
+  it('lists repositories, agents and tasks, open ones first', async () => {
+    const res = await request(app).get('/api/tasks').set('cookie', cookie);
+    expect(res.status).toBe(200);
+    expect(res.body.repos).toContainEqual({ id: repo, fullName: 'me/tasks' });
+    expect(res.body.agents).toEqual(['task', 'design', 'design-review', 'implement', 'code-review']);
+    expect(res.body.tasks.map((t: { id: number }) => t.id)).toEqual([task, closedTask]);
+    expect(res.body.tasks[0]).toMatchObject({
+      id: task,
+      repo: 'me/tasks',
+      title: 'Look into the slow sync',
+      closed: false,
+      branch: 'workshop/task-x-look',
+      branchUrl: 'https://github.com/me/tasks/tree/workshop/task-x-look',
+      runs: 2,
+      latest: { id: 'task-run-2', agent: 'implement', prompt: 'Fix it.', result: null },
+    });
+    expect(res.body.tasks[1]).toMatchObject({ closed: true, branchUrl: null, runs: 0, latest: null });
+    expect(Object.keys(res.body.tasks[0]).sort()).toEqual(Object.keys((OPENAPI.components.schemas.TaskSummary as { properties: object }).properties).sort());
+  });
+
+  it('lists the skills Workshop ships, and lets a task choose them', async () => {
+    const list = await request(app).get('/api/tasks').set('cookie', cookie);
+    expect(list.body.skills).toEqual([{ name: 'example', description: 'An example skill for tests.' }]);
+    expect(list.body.tasks[0].skills).toEqual([]);
+    const before = Number(one<{ n: number }>('SELECT COUNT(*) AS n FROM tasks')!.n);
+    const nope = await post({ repoId: repo, body: 'Do it', skills: ['example', 'nope'] });
+    expect([nope.status, nope.body.error]).toEqual([400, 'Workshop has no skill called "nope". Available skills: example.']);
+    for (const skills of ['example', [1], Array(21).fill('example')]) {
+      const bad = await post({ repoId: repo, body: 'Do it', skills });
+      expect([bad.status, bad.body.error]).toEqual([400, 'skills must be a list of skill names.']);
+    }
+    expect(Number(one<{ n: number }>('SELECT COUNT(*) AS n FROM tasks')!.n)).toBe(before);
+  });
+
+  it('shows one task with its runs oldest first, each with its outcome and no ticket fields', async () => {
+    const res = await request(app).get(`/api/tasks/${task}`).set('cookie', cookie);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id: task, body: 'It takes minutes.', latest: { id: 'task-run-2' } });
+    expect(Object.keys(res.body).sort()).toEqual(Object.keys((OPENAPI.components.schemas.TaskView as { properties: object }).properties).sort());
+    expect(res.body.runs.map((r: { id: string }) => r.id)).toEqual(['task-run-1', 'task-run-2']);
+    expect(res.body.runs[0]).toMatchObject({
+      ticketId: null,
+      ticket: null,
+      ticketTitle: null,
+      ticketUrl: null,
+      repo: 'me/tasks',
+      task: { id: task, title: 'Look into the slow sync' },
+      prompt: null,
+      result: { outcome: 'needs_info', summary: 'It polls.', questions: ['Webhooks?'], tests: null, findings: [] },
+    });
+    expect(Object.keys(res.body.runs[0]).sort()).toEqual(Object.keys((OPENAPI.components.schemas.RunView as { properties: object }).properties).sort());
+    // Task runs show among the runs too.
+    expect((await request(app).get('/api/runs').set('cookie', cookie)).body.map((r: { id: string }) => r.id)).toContain('task-run-1');
+    const missing = await request(app).get('/api/tasks/99999').set('cookie', cookie);
+    expect([missing.status, missing.body.error]).toEqual([404, 'Task not found.']);
+  });
+
+  it.each([
+    [{ body: 'Do it' }, 'Repository id must be a whole number'],
+    [{ repoId: 'x', body: 'Do it' }, 'Repository id must be a whole number'],
+    [{ repoId: 1 }, 'Describe the task for the agent.'],
+    [{ repoId: 1, body: '   ' }, 'Describe the task for the agent.'],
+    [{ repoId: 1, body: 'x'.repeat(20_001) }, 'Describe the task in under 20,000 characters.'],
+    [{ repoId: 1, body: 7 }, 'Describe the task for the agent.'],
+    [{ repoId: 1, body: 'Do it', title: 'x'.repeat(201) }, 'Keep the title under 200 characters.'],
+    [{ repoId: 1, body: 'Do it', title: 3 }, 'title must be text.'],
+    [{ repoId: 1, body: 'Do it', browser: 'yes' }, 'Say whether the agent gets a browser: browser must be true or false.'],
+    [{ repoId: 1, body: 'Do it', openPullRequest: 'yes' }, 'Say whether to open a pull request: openPullRequest must be true or false.'],
+    [{ repoId: 1, body: 'Do it', agent: 'nobody' }, 'Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.'],
+    [{ repoId: 1, body: 'Do it', agent: 'classifier' }, 'Choose one of these agents'],
+  ])('refuses to create %j', async (body, message) => {
+    const res = await post(body);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain(message);
+  });
+
+  it('refuses an unknown repository, and says why it cannot start one now, storing nothing', async () => {
+    const before = one<{ n: number }>('SELECT COUNT(*) AS n FROM tasks')!.n;
+    const unknown = await post({ repoId: 99_999, body: 'Do it' });
+    expect([unknown.status, unknown.body.error]).toEqual([404, 'Repository not found.']);
+    const refused = await post({ repoId: repo, body: 'Do it', browser: true });
+    expect([refused.status, refused.body.error]).toEqual([409, "Can't start the agent yet: Choose a model for Task on the Agents page."]);
+    expect(one<{ n: number }>('SELECT COUNT(*) AS n FROM tasks')!.n).toBe(before);
+  });
+
+  it.each([
+    [{}, 'Choose one of these agents'],
+    [{ agent: 'merge' }, 'Choose one of these agents'],
+    [{ agent: 'task', prompt: 5 }, 'prompt must be text.'],
+    [{ agent: 'task', prompt: 'x'.repeat(20_001) }, 'Keep the instructions under 20,000 characters.'],
+    [{ agent: 'task', browser: 1 }, 'Say whether the agent gets a browser: browser must be true or false.'],
+  ])('refuses to start a run with %j', async (body, message) => {
+    const res = await follow(task, body);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain(message);
+  });
+
+  it('refuses a run on an unknown, busy or closed task', async () => {
+    expect((await follow(99_999, { agent: 'task' })).status).toBe(404);
+    const busy = await follow(task, { agent: 'implement', prompt: 'Again' });
+    expect([busy.status, busy.body.error]).toEqual([409, 'An agent is already working on this task.']);
+    const closed = await follow(closedTask, { agent: 'task' });
+    expect([closed.status, closed.body.error]).toEqual([409, 'Reopen this task to start another agent.']);
+  });
+
+  it('closes and reopens a task, but not while an agent works on it', async () => {
+    const bad = await close(closedTask, { closed: 'yes' });
+    expect([bad.status, bad.body.error]).toEqual([400, 'Say whether the task is closed: closed must be true or false.']);
+    expect((await close(99_999, { closed: true })).status).toBe(404);
+    const busy = await close(task, { closed: true });
+    expect([busy.status, busy.body.error]).toEqual([409, 'Stop the running agent before closing this task.']);
+    const reopened = await close(closedTask, { closed: false });
+    expect(reopened.status).toBe(200);
+    expect(reopened.body).toMatchObject({ id: closedTask, closed: false });
+    const again = await close(closedTask, { closed: true });
+    expect(again.body.closed).toBe(true);
+  });
+
+  it('queues a run when no host is free and answers 202 with it', async () => {
+    const key = createConnection('model', 'anthropic', 'Tasks key', {}, { apiKey: 'sk-ant-api-tasks' });
+    const savedAgent = one<{ model: string | null; billing: string }>("SELECT model, billing FROM agent_classes WHERE name = 'task'")!;
+    run("UPDATE agent_classes SET model = 'claude-opus-5-5', billing = 'api' WHERE name = 'task'");
+    const hosts = all<{ id: number; status: string }>("SELECT id, status FROM connections WHERE kind = 'environment'");
+    run("UPDATE connections SET status = 'error' WHERE kind = 'environment'");
+    const host = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Offline box', '{}', '', 'error', 0, 0)").lastInsertRowid);
+    const fresh = Number(run("INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (?, 'Wait for a host', 'Later.', 'workshop/task-z-wait', 1, 1)", repo).lastInsertRowid);
+    try {
+      // With no host connected at all, nothing could ever start it, so it's refused.
+      run('DELETE FROM connections WHERE id = ?', host);
+      const none = all<{ id: number }>("SELECT id FROM connections WHERE kind = 'environment'").length === 0;
+      if (none) {
+        const refused = await follow(fresh, { agent: 'task' });
+        expect([refused.status, refused.body.error]).toEqual([409, "Can't start the agent yet: No agent hosts connected."]);
+      }
+      run("INSERT INTO connections (id, kind, provider, name, config, secret, status, created_at, updated_at) VALUES (?, 'environment', 'docker', 'Offline box', '{}', '', 'error', 0, 0)", host);
+      const res = await follow(fresh, { agent: 'task', prompt: 'Go.' });
+      expect(res.status).toBe(202);
+      expect(res.body).toMatchObject({ status: 'queued', queueReason: 'Every agent host is busy or offline', environment: null, prompt: 'Go.' });
+      expect(Object.keys(res.body).sort()).toEqual(Object.keys((OPENAPI.components.schemas.RunView as { properties: object }).properties).sort());
+      const overview = await request(app).get('/api/overview').set('cookie', cookie);
+      expect(overview.body.queuedRuns.map((r: { id: string }) => r.id)).toEqual([res.body.id]);
+      expect(Object.keys(overview.body).sort()).toEqual(Object.keys((OPENAPI.components.schemas.Overview as { properties: object }).properties).sort());
+      const again = await follow(fresh, { agent: 'task' });
+      expect([again.status, again.body.error]).toEqual([409, 'An agent is already working on this task.']);
+      const paused = await request(app).post(`/api/runs/${res.body.id}/pause`).set('cookie', cookie).send({});
+      expect([paused.status, paused.body.error]).toEqual([409, "This agent hasn't started yet. Cancel it instead."]);
+      // Closing the task cancels the queued run.
+      expect((await close(fresh, { closed: true })).status).toBe(200);
+      expect(one<{ status: string }>('SELECT status FROM runs WHERE id = ?', res.body.id)!.status).toBe('cancelled');
+    } finally {
+      for (const h of hosts) run('UPDATE connections SET status = ? WHERE id = ?', h.status, h.id);
+      run('UPDATE agent_classes SET model = ?, billing = ? WHERE name = ?', savedAgent.model, savedAgent.billing, 'task');
+      run('DELETE FROM runs WHERE task_id = ?', fresh);
+      run('DELETE FROM tasks WHERE id = ?', fresh);
+      run('DELETE FROM connections WHERE id IN (?, ?)', key, host);
+    }
+  });
+
+  it('turns a task\'s pull request on and off', async () => {
+    const put = (id: number, body: object) => request(app).put(`/api/tasks/${id}/open-pull-request`).set('cookie', cookie).send(body);
+    const bad = await put(closedTask, { openPullRequest: 'yes' });
+    expect([bad.status, bad.body.error]).toEqual([400, 'Say whether to open a pull request: openPullRequest must be true or false.']);
+    expect((await put(99_999, { openPullRequest: true })).status).toBe(404);
+    const on = await put(closedTask, { openPullRequest: true });
+    expect([on.status, on.body.openPullRequest, on.body.pullRequestUrl]).toEqual([200, true, null]);
+    expect(one<{ open_pr: number }>('SELECT open_pr FROM tasks WHERE id = ?', closedTask)!.open_pr).toBe(1);
+    expect((await put(closedTask, { openPullRequest: false })).body.openPullRequest).toBe(false);
+  });
+
+  it('accepts openPullRequest on create (the flag is stored in the pipeline tests)', async () => {
+    // The gate refuses (no model), so the body got past validation.
+    const res = await post({ repoId: repo, body: 'Do it', openPullRequest: true });
+    expect(res.status).toBe(409);
+  });
+
+  it('keeps a read-only token to reading', async () => {
+    const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'tasks', scope: 'read' })).body.token;
+    const auth = { authorization: `Bearer ${token}` };
+    expect((await request(app).post('/api/tasks').set(auth).send({ repoId: repo, body: 'Do it' })).status).toBe(403);
+    expect((await request(app).post(`/api/tasks/${task}/runs`).set(auth).send({ agent: 'task' })).status).toBe(403);
+    expect((await request(app).put(`/api/tasks/${task}/closed`).set(auth).send({ closed: true })).status).toBe(403);
+    expect((await request(app).put(`/api/tasks/${task}/open-pull-request`).set(auth).send({ openPullRequest: true })).status).toBe(403);
+    expect((await request(app).get('/api/tasks').set(auth)).status).toBe(200);
+    expect((await request(app).get(`/api/tasks/${task}`).set(auth)).status).toBe(200);
   });
 });
 
@@ -904,6 +1417,64 @@ describe('agent host availability', () => {
     expect((await put({ available: 'no' })).status).toBe(400);
     expect((await request(app).put('/api/hosts/9999').set('cookie', cookie).send({ available: false })).status).toBe(404);
     expect((await request(app).put('/api/hosts/1').set('cookie', cookie).send({ available: false })).status).toBe(404);
+  });
+});
+
+describe('agent host schedules', () => {
+  it('sets, reads and removes a schedule and keeps the host switch', async () => {
+    const { run, one } = await import('../src/db.ts');
+    run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Night box', '{\"slots\":1}', '', 'ok', 0, 0)");
+    const id = one<{ id: number }>("SELECT id FROM connections WHERE name = 'Night box'")!.id;
+    const url = `/api/hosts/${id}/schedule`;
+    const put = (body: object) => request(app).put(url).set('cookie', cookie).send(body);
+    const mine = async (path = '/api/hosts') => {
+      const body = (await request(app).get(path).set('cookie', cookie)).body;
+      return (Array.isArray(body) ? body : body.hosts).find((h: { id: number }) => h.id === id);
+    };
+
+    await request(app).put(`/api/hosts/${id}`).set('cookie', cookie).send({ available: false });
+    expect(await mine()).toMatchObject({ schedule: null, inSchedule: true });
+
+    const all = await put({ days: [3, 1, 3], start: '00:00', end: '00:00' });
+    expect(all.status).toBe(200);
+    expect(all.body).toMatchObject({ id, available: false, schedule: { days: [1, 3], start: '00:00', end: '00:00', timezone: null } });
+    expect(await mine('/api/overview')).toMatchObject({ schedule: { days: [1, 3] }, available: false });
+
+    const none = await put({ days: [0, 1, 2, 3, 4, 5, 6], start: '09:00', end: '09:01', timezone: 'UTC', extra: 1 });
+    expect(none.body.schedule).toEqual({ days: [0, 1, 2, 3, 4, 5, 6], start: '09:00', end: '09:01', timezone: 'UTC' });
+    expect(typeof none.body.inSchedule).toBe('boolean');
+
+    const removed = await request(app).delete(url).set('cookie', cookie);
+    expect(removed.status).toBe(200);
+    expect(removed.body).toMatchObject({ schedule: null, inSchedule: true, available: false });
+    expect((await request(app).delete(url).set('cookie', cookie)).status).toBe(200);
+  });
+
+  it('refuses a bad schedule with a readable message', async () => {
+    const { run, one } = await import('../src/db.ts');
+    run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Box 2', '{}', '', 'ok', 0, 0)");
+    const id = one<{ id: number }>("SELECT id FROM connections WHERE name = 'Box 2'")!.id;
+    const ok = { days: [1], start: '09:00', end: '17:00' };
+    const put = (body: object) => request(app).put(`/api/hosts/${id}/schedule`).set('cookie', cookie).send(body);
+    const cases: [object, string][] = [
+      [{ ...ok, days: [] }, 'Choose at least one day. To stop new agents on this host, switch it off instead.'],
+      [{ ...ok, days: [7] }, 'Days must be numbers from 0 (Sunday) to 6.'],
+      [{ ...ok, days: undefined }, 'Days must be numbers from 0 (Sunday) to 6.'],
+      [{ ...ok, start: '9:00' }, 'Times must be HH:MM, e.g. 22:00.'],
+      [{ ...ok, end: undefined }, 'Times must be HH:MM, e.g. 22:00.'],
+      [{ ...ok, timezone: 'Mars/Base' }, '"Mars/Base" isn\'t a time zone. Use a name like Australia/Melbourne.'],
+    ];
+    for (const [body, error] of cases) {
+      const res = await put(body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe(error);
+    }
+    expect((await request(app).put('/api/hosts/9999/schedule').set('cookie', cookie).send(ok)).status).toBe(404);
+    expect((await request(app).put('/api/hosts/1/schedule').set('cookie', cookie).send(ok)).status).toBe(404);
+    expect((await request(app).delete('/api/hosts/9999/schedule').set('cookie', cookie)).status).toBe(404);
+    expect((await request(app).put(`/api/hosts/${id}/schedule`).send(ok)).status).toBeGreaterThanOrEqual(401);
+    const spec = (await request(app).get('/api/openapi.json').set('cookie', cookie)).body;
+    if (spec.paths) expect(Object.keys(spec.paths)).toContain('/hosts/{id}/schedule');
   });
 });
 
@@ -978,7 +1549,7 @@ describe("changing a ticket's status", () => {
   });
 
   it('lists runs waiting to publish apart from the running ones', async () => {
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, publish_retry_at, started_at) VALUES ('r-wait', ?, 'design', 1, 'm', 'subscription', 'publishing', 123, 0)", id);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, publish_retry_at, started_at) VALUES ('r-wait', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'design', 1, 'm', 'subscription', 'publishing', 123, 0)", id);
     try {
       const res = await request(app).get('/api/overview').set('cookie', cookie);
       expect(res.body.running.map((r: { id: string }) => r.id)).not.toContain('r-wait');
@@ -990,7 +1561,7 @@ describe("changing a ticket's status", () => {
 
   it('refuses while an agent works on the ticket', async () => {
     fakeTickets.setLabels = vi.fn();
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES ('r-state', ?, 'design', 1, 'm', 'subscription', 'running', 0)", id);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES ('r-state', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'design', 1, 'm', 'subscription', 'running', 0)", id);
     const res = await put(id, { skip: true });
     expect(res.status).toBe(409);
     expect(res.body.error).toMatch(/Stop it in the run view first/);
@@ -1071,7 +1642,7 @@ describe('dismissing Needs you items', () => {
       return { needs: has(o.needsYou), dismissed: has(o.dismissed) };
     };
     const addRun = (rid: string, at: number) =>
-      run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES (?, ?, 'design', 1, 'm', 'subscription', 'failed', ?)", rid, id, at);
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES (?, ?, (SELECT repo_id FROM tickets WHERE id = ?2), 'design', 1, 'm', 'subscription', 'failed', ?)", rid, id, at);
 
     setLabels(['workshop/stage:implement']);
     expect((await dismiss({ dismissed: true })).status).toBe(409);
@@ -1118,6 +1689,12 @@ describe('dismissing Needs you items', () => {
 });
 
 describe('Needs you in the overview', () => {
+  it("looks up a ticket's latest run by index, not by scanning every run", () => {
+    // A full scan per ticket made the overview, ticket list and ticket totals quadratic and pinned the CPU.
+    const plan = all<{ detail: string }>('EXPLAIN QUERY PLAN SELECT id FROM runs WHERE ticket_id = ? ORDER BY started_at DESC LIMIT 1', 1);
+    expect(plan.map((p) => p.detail).join('\n')).toContain('USING INDEX runs_ticket');
+  });
+
   it('lists each attention state with the same view as the ticket page', async () => {
     const { run, one } = await import('../src/db.ts');
     const id = one<{ id: number }>('SELECT id FROM tickets WHERE number = 4')!.id;
@@ -1150,7 +1727,7 @@ describe('Needs you in the overview', () => {
       await expectAttention(null);
 
       set(['workshop/stage:pr-review']);
-      run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES ('r-needs-active', ?, 'review', 1, 'm', 'subscription', 'running', 1)", id);
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES ('r-needs-active', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'review', 1, 'm', 'subscription', 'running', 1)", id);
       await expectAttention(null);
       run("DELETE FROM runs WHERE id = 'r-needs-active'");
 
@@ -1309,8 +1886,8 @@ describe('ignoring usage limits for a ticket', () => {
 describe('alert links', () => {
   it('points run and ticket alerts at a run, and leaves other alerts unlinked', async () => {
     const tid = one<{ id: number }>('SELECT id FROM tickets WHERE number = 4')!.id;
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES ('r-old', ?, 'design', 1, 'm', 'subscription', 'failed', 1)", tid);
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES ('r-new', ?, 'design', 2, 'm', 'subscription', 'failed', 2)", tid);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES ('r-old', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'design', 1, 'm', 'subscription', 'failed', 1)", tid);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES ('r-new', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'design', 2, 'm', 'subscription', 'failed', 2)", tid);
     for (const [kind, ref] of [['run-detached', 'run:r-old'], ['ticket-failed', `ticket:${tid}`], ['host-offline', 'host:1'], ['gone', 'run:missing']]) {
       run("INSERT INTO alerts (level, kind, message, ref, created_at) VALUES ('error', ?, 'm', ?, 0)", kind, ref);
     }
@@ -1338,7 +1915,7 @@ describe('live streams', () => {
   });
 
   const addRun = (id: string, status: string, lines: number) => {
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES (?, ?, 'design', 1, 'm', 'subscription', ?, 0)", id, ticket, status);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES (?, ?, (SELECT repo_id FROM tickets WHERE id = ?2), 'design', 1, 'm', 'subscription', ?, 0)", id, ticket, status);
     for (let i = 0; i < lines; i++) appendLog(id, { step: 'run', stream: 'stdout', text: `line ${i}` });
   };
   const open = async (path: string) => {
@@ -1405,7 +1982,7 @@ describe('live streams', () => {
   });
 
   it('drops image data from over-long log lines so they stay readable', async () => {
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES ('live-image', ?, 'design', 1, 'm', 'subscription', 'done', 0)", ticket);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES ('live-image', ?, (SELECT repo_id FROM tickets WHERE id = ?1), 'design', 1, 'm', 'subscription', 'done', 0)", ticket);
     const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(100_000) } };
     const event = { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: [image] }] }, tool_use_result: { file: { base64: 'B'.repeat(100_000) } } };
     appendLog('live-image', { step: 'run', stream: 'stdout', text: JSON.stringify(event) });
@@ -1537,7 +2114,7 @@ describe('pausing and resuming a run', () => {
   });
 
   const add = (id: string, status: string) =>
-    run("INSERT INTO runs (id, ticket_id, agent, attempt, model, billing, status, started_at) VALUES (?, ?, 'implement', 1, 'm', 'subscription', ?, 0)", id, ticket, status);
+    run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES (?, ?, (SELECT repo_id FROM tickets WHERE id = ?2), 'implement', 1, 'm', 'subscription', ?, 0)", id, ticket, status);
 
   it('answers 404 for an unknown run', async () => {
     expect((await post('nope', 'pause')).status).toBe(404);
@@ -1563,4 +2140,78 @@ describe('pausing and resuming a run', () => {
     run("UPDATE runs SET status = 'cancelled' WHERE id = 'p-running'");
   });
 
+});
+
+describe('whose tickets', () => {
+  let id = 0;
+  beforeAll(() => {
+    const conn = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('vcs', 'github', 'GH authors', '{}', '', 'ok', 0, 0)").lastInsertRowid);
+    id = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled) VALUES (?, 'me/open', 'main', 'u', 0)", conn).lastInsertRowid);
+  });
+  beforeEach(() => {
+    fakeVcs.findUser = vi.fn(async (_repo: unknown, login: string) => (login === 'ghost' ? null : login.toLowerCase() === 'octocat' ? 'Octocat' : login));
+  });
+  const put = (body: object) => request(app).put(`/api/repos/${id}`).set('cookie', cookie).send(body);
+  const row = () => one<{ authors: string; selected_authors: string; synced_at: string | null; priority: number }>('SELECT * FROM repos WHERE id = ?', id)!;
+
+  it('refuses a mode or handle that makes no sense', async () => {
+    expect((await put({ authors: 'everyone' })).status).toBe(400);
+    expect((await put({ selectedAuthors: ['bad name!'] })).status).toBe(400);
+    expect((await put({ selectedAuthors: 'octocat' })).status).toBe(400);
+    expect(row().authors).toBe('yours');
+  });
+
+  it('writes nothing when a handle is unknown', async () => {
+    const res = await put({ authors: 'selected', selectedAuthors: ['ghost'], priority: 5 });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('GitHub has no user called "ghost".');
+    expect(row()).toMatchObject({ authors: 'yours', selected_authors: '[]', priority: 0 });
+  });
+
+  it("reports a failed lookup as a bad gateway", async () => {
+    fakeVcs.findUser = vi.fn(async () => {
+      throw new Error('rate limited');
+    });
+    const res = await put({ selectedAuthors: ['octocat'] });
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe('Workshop couldn\'t check "octocat" on GitHub: rate limited');
+  });
+
+  it("stores handles with GitHub's spelling, skips lookups for saved ones and resets the sync", async () => {
+    run('UPDATE repos SET synced_at = ? WHERE id = ?', '2026-10-13T00:00:00Z', id);
+    const res = await put({ authors: 'selected', selectedAuthors: ['@octocat', 'OCTOCAT'] });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ authors: 'selected', selectedAuthors: ['Octocat'] });
+    expect(row().synced_at).toBeNull();
+    expect(fakeVcs.findUser).toHaveBeenCalledTimes(1);
+
+    run('UPDATE repos SET synced_at = ? WHERE id = ?', '2026-10-13T00:00:00Z', id);
+    await put({ selectedAuthors: ['octocat', 'hubot'] });
+    expect(fakeVcs.findUser).toHaveBeenCalledTimes(2);
+    expect(fakeVcs.findUser).toHaveBeenLastCalledWith(expect.anything(), 'hubot');
+    expect(JSON.parse(row().selected_authors)).toEqual(['Octocat', 'hubot']);
+
+    run('UPDATE repos SET synced_at = ? WHERE id = ?', '2026-10-13T00:00:00Z', id);
+    await put({ authors: 'selected' });
+    expect(row().synced_at).not.toBeNull();
+  });
+
+  it('lists contributors without your ticket authors', async () => {
+    const before = getSettings().authors;
+    saveSettings({ authors: ['Me'] });
+    onTestFinished(() => void saveSettings({ authors: before }));
+    fakeVcs.contributors = vi.fn(async () => ['me', 'alice']);
+    const res = await request(app).get(`/api/repos/${id}/contributors`).set('cookie', cookie);
+    expect(res.body).toEqual({ logins: ['alice'] });
+  });
+
+  it('answers 502 when contributors cannot be listed, and 404 for an unknown repository', async () => {
+    fakeVcs.contributors = vi.fn(async () => {
+      throw new Error('boom');
+    });
+    const res = await request(app).get(`/api/repos/${id}/contributors`).set('cookie', cookie);
+    expect(res.status).toBe(502);
+    expect(res.body.error).toBe("Workshop couldn't list the contributors: boom");
+    expect((await request(app).get('/api/repos/99999/contributors').set('cookie', cookie)).status).toBe(404);
+  });
 });

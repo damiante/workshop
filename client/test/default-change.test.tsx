@@ -8,7 +8,6 @@ const agent: AgentClassView = {
   label: 'Implementation',
   description: '',
   model: null,
-  modelConnectionId: null,
   effort: null,
   billing: 'subscription',
   prompt: 'Mine.',

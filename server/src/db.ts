@@ -321,6 +321,169 @@ export const MIGRATIONS = [
   ALTER TABLE repos ADD COLUMN rework_on TEXT NOT NULL DEFAULT 'severe'; -- severe, moderate or minor: the lowest code review severity that sends a ticket back
   ALTER TABLE tickets ADD COLUMN follow_ups TEXT; -- JSON: code review findings to open as tickets once the work is pushed to the default branch
   `,
+  // What Workshop works out about a run as it goes, for the Runs page and the ticket totals.
+  `
+  CREATE TABLE IF NOT EXISTS run_stats (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    turns INTEGER,     -- over every session of the run
+    files INTEGER,     -- the ticket's branch against the default branch after the run's push
+    additions INTEGER,
+    deletions INTEGER
+  );
+  `,
+  // Per-ticket run lookups (Needs you, the ticket list, ticket totals) scanned every run without it.
+  `CREATE INDEX runs_ticket ON runs (ticket_id, started_at);`,
+  // Pull requests from other people that you approved (#188). Rows exist only while the approval holds.
+  `
+  ALTER TABLE tickets ADD COLUMN kind TEXT NOT NULL DEFAULT 'issue'; -- 'issue' | 'pr'
+  ALTER TABLE tickets ADD COLUMN head_repo TEXT;                     -- fork full name; null for a same-repo branch
+  ALTER TABLE tickets ADD COLUMN maintainer_can_modify INTEGER;
+  ALTER TABLE tickets ADD COLUMN approved_sha TEXT;                  -- the head commit the approval was for
+  ALTER TABLE tickets ADD COLUMN approved_by TEXT;                   -- the allowed reviewer who approved it
+  `,
+  `
+  ALTER TABLE repos ADD COLUMN authors TEXT NOT NULL DEFAULT 'yours'; -- yours, selected or any: whose tickets this repository works on
+  ALTER TABLE repos ADD COLUMN selected_authors TEXT NOT NULL DEFAULT '[]'; -- JSON logins allowed with 'selected', besides your ticket authors
+  `,
+  `
+  -- Tasks (#102): virtual tickets outside the label workflow, with agents you start on them by hand.
+  -- A run belongs to a ticket or a task. SQLite can't drop NOT NULL in place, so runs is rebuilt;
+  -- It comes after main's migrations, so it carries their columns and the run_stats rows that point at runs.
+  CREATE TEMP TABLE run_stats_keep AS SELECT * FROM run_stats; -- DROP TABLE runs cascades into run_stats
+  CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY,
+    repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    pushed INTEGER NOT NULL DEFAULT 0, -- a run pushed the branch with commits ahead of the base
+    closed_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE runs_new (
+    id TEXT PRIMARY KEY,
+    ticket_id INTEGER REFERENCES tickets(id) ON DELETE CASCADE, -- null for a task run
+    task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE, -- null for a ticket run
+    agent TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'normal',
+    attempt INTEGER NOT NULL,
+    environment_id INTEGER REFERENCES connections(id) ON DELETE SET NULL,
+    model_connection_id INTEGER REFERENCES connections(id) ON DELETE SET NULL,
+    model TEXT NOT NULL,
+    billing TEXT NOT NULL,
+    status TEXT NOT NULL,
+    step TEXT,
+    container_id TEXT,
+    volume TEXT,
+    log_since TEXT,
+    resumes INTEGER NOT NULL DEFAULT 0,
+    exit_code INTEGER,
+    result TEXT,
+    summary TEXT,
+    error TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cost_usd REAL,
+    resets_at INTEGER,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    image TEXT,
+    pause_reason TEXT,
+    pause_requested_at INTEGER,
+    switched_from INTEGER,
+    max_turns INTEGER,
+    timeout_min INTEGER,
+    step_started_at INTEGER,
+    publish_state TEXT,
+    publish_retries INTEGER NOT NULL DEFAULT 0,
+    publish_retry_at INTEGER,
+    publish_failing_since INTEGER,
+    size TEXT,
+    slot TEXT,
+    repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    prompt TEXT, -- a task run's instructions, as you wrote them
+    browser INTEGER NOT NULL DEFAULT 0, -- a task run with the browser image
+    CHECK ((ticket_id IS NULL) = (task_id IS NOT NULL))
+  );
+  -- An inner join: a run whose ticket row is gone is already invisible, and would have no repository.
+  INSERT INTO runs_new (id, ticket_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, log_since, resumes, exit_code, result, summary, error, input_tokens, output_tokens, cost_usd, resets_at, started_at, ended_at, image, pause_reason, pause_requested_at, switched_from, max_turns, timeout_min, step_started_at, publish_state, publish_retries, publish_retry_at, publish_failing_since, size, slot, repo_id)
+    SELECT runs.id, runs.ticket_id, runs.agent, runs.mode, runs.attempt, runs.environment_id, runs.model_connection_id, runs.model, runs.billing, runs.status, runs.step, runs.container_id, runs.volume, runs.log_since, runs.resumes, runs.exit_code, runs.result, runs.summary, runs.error, runs.input_tokens, runs.output_tokens, runs.cost_usd, runs.resets_at, runs.started_at, runs.ended_at, runs.image, runs.pause_reason, runs.pause_requested_at, runs.switched_from, runs.max_turns, runs.timeout_min, runs.step_started_at, runs.publish_state, runs.publish_retries, runs.publish_retry_at, runs.publish_failing_since, runs.size, runs.slot, tickets.repo_id FROM runs JOIN tickets ON tickets.id = runs.ticket_id;
+  DROP TABLE runs;
+  ALTER TABLE runs_new RENAME TO runs;
+  INSERT INTO run_stats SELECT * FROM run_stats_keep WHERE run_id IN (SELECT id FROM runs);
+  DROP TABLE run_stats_keep;
+  CREATE INDEX runs_ticket ON runs (ticket_id, started_at);
+  CREATE INDEX runs_task ON runs (task_id, started_at);
+  CREATE UNIQUE INDEX runs_one_active_per_ticket ON runs(ticket_id)
+    WHERE status IN ('starting', 'running', 'publishing', 'paused');
+  CREATE UNIQUE INDEX runs_one_active_per_task ON runs(task_id)
+    WHERE status IN ('starting', 'running', 'publishing', 'paused');
+  -- Existing installs: the Task agent starts with Implementation's model and billing.
+  INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
+    SELECT 'task', model, effort, billing, 200, 120 FROM agent_classes WHERE name = 'implement';
+  `,
+  `
+  -- API billing caps per Claude connection (were global settings).
+  ALTER TABLE connections ADD COLUMN api_run_cap_usd REAL NOT NULL DEFAULT 5;
+  ALTER TABLE connections ADD COLUMN api_daily_cap_usd REAL NOT NULL DEFAULT 20;
+  UPDATE connections SET
+    api_run_cap_usd = COALESCE((SELECT json_extract(value, '$.apiRunCapUsd') FROM settings WHERE key = 'settings'), 5),
+    api_daily_cap_usd = COALESCE((SELECT json_extract(value, '$.apiDailyCapUsd') FROM settings WHERE key = 'settings'), 20);
+  UPDATE settings SET value = json_remove(value, '$.apiRunCapUsd', '$.apiDailyCapUsd') WHERE key = 'settings';
+  `,
+  `
+  -- The global Scheduled mode is gone (#194): its hours move onto every agent host without a schedule of its own,
+  -- in the instance's time zone, and the instance runs Always on.
+  UPDATE connections SET config = json_set(config, '$.schedule', json_object(
+      'days', json(COALESCE((SELECT value -> '$.days' FROM settings WHERE key = 'settings'), '[0,1,2,3,4,5,6]')),
+      'start', COALESCE((SELECT value ->> '$.start' FROM settings WHERE key = 'settings'), '00:00'),
+      'end', COALESCE((SELECT value ->> '$.end' FROM settings WHERE key = 'settings'), '00:00'),
+      'timezone', NULL))
+    WHERE kind = 'environment' AND json_type(config, '$.schedule') IS NULL
+      AND (SELECT value ->> '$.mode' FROM settings WHERE key = 'settings') = 'scheduled';
+  UPDATE settings SET value = json_set(value, '$.mode', 'always') WHERE key = 'settings' AND value ->> '$.mode' = 'scheduled';
+  UPDATE settings SET value = json_remove(value, '$.days', '$.start', '$.end') WHERE key = 'settings';
+  `,
+  `
+  -- A task run can wait ('queued') for a host slot or a limit that resets, and still counts as the task's active run.
+  ALTER TABLE runs ADD COLUMN queue_reason TEXT;
+  DROP INDEX runs_one_active_per_task;
+  CREATE UNIQUE INDEX runs_one_active_per_task ON runs(task_id)
+    WHERE status IN ('queued', 'starting', 'running', 'publishing', 'paused');
+  `,
+  `
+  -- Tasks can open a pull request for their branch (#169).
+  ALTER TABLE tasks ADD COLUMN open_pr INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE tasks ADD COLUMN pr_number INTEGER;
+  ALTER TABLE tasks ADD COLUMN pr_url TEXT;
+  `,
+  `
+  -- Merging pull requests from other people (#189).
+  ALTER TABLE tickets ADD COLUMN reviewed_sha TEXT;          -- the commit your approval was for; approved_sha moves past it only by Workshop's own update
+  ALTER TABLE tickets ADD COLUMN update_requested_sha TEXT;  -- approved_sha when Workshop asked the contributor to update their branch
+  `,
+  `
+  ALTER TABLE tasks ADD COLUMN skills TEXT NOT NULL DEFAULT '[]'; -- JSON names of the shipped skills every run on the task loads
+  `,
+  `
+  -- A task run's ticket batch (#204): what the agent left in .workshop-tickets/, validated.
+  CREATE TABLE run_batches (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    tickets TEXT NOT NULL,     -- JSON BatchTicket[]: load order when valid, file order otherwise
+    errors TEXT,               -- JSON string[]; null when the batch is valid
+    load TEXT NOT NULL DEFAULT '{}', -- JSON { [ticket id]: BatchTicketLoad }, filled when it's loaded (#168 part 3)
+    created_at INTEGER NOT NULL
+  );
+  `,
+  // Pull requests from other people you approved in Workshop rather than with a GitHub review (#190).
+  `
+  ALTER TABLE tickets ADD COLUMN approved_here INTEGER NOT NULL DEFAULT 0;
+  `,
+  // Outside pull requests Workshop can't push to are merged through a carry branch and pull request (#192).
+  `
+  ALTER TABLE tickets ADD COLUMN carry TEXT; -- JSON Carry: Workshop's carry branch and pull request for an outside pull request it can't push to
+  `,
 ];
 
 export let db: DatabaseSync;

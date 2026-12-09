@@ -7,8 +7,11 @@ import {
   blockersOf,
   editLabels,
   getTicket,
+  dropOutsidePull,
   isAllowedAuthor,
+  isOutsidePull,
   labelsOf,
+  partsOf,
   linkCount,
   linkRef,
   priorityGraph,
@@ -17,6 +20,7 @@ import {
   setBlockers,
   setLinks,
   sourceFor,
+  storeOutsidePull,
   vcsFor,
   type RepoRow,
   type TicketRow,
@@ -24,7 +28,7 @@ import {
 import type { RemoteTicket } from '../providers/types.ts';
 import { label, moveTo, parseLabels } from '../workflow/labels.ts';
 import { raiseAlert } from '../alerts.ts';
-import { cleanUpClosedIssue, finishMerged, stopAfterClosedPr } from './merge.ts';
+import { cleanUpClosedIssue, finishMerged, reviewedCommits, stopAfterClosedPr, trustHead } from './merge.ts';
 import { stopRun } from './runner.ts';
 import { isRateLimited, isTransient } from './gates.ts';
 
@@ -43,8 +47,10 @@ export async function syncRepo(repo: RepoRow) {
   const checking: number[] = [];
   try {
     await storeChanged(repo, changed, checking);
+    await closeFinishedSplits(repo);
     const complete = await syncBlockers(repo, changed);
     await syncReviews(repo);
+    await syncOutsidePulls(repo);
     if (complete) run('UPDATE repos SET synced_at = ? WHERE id = ?', started, repo.id);
   } finally {
     // A failed or rate-limited sync leaves the stored holds as they were, as before this set existed.
@@ -57,7 +63,7 @@ export async function syncRepo(repo: RepoRow) {
 /** Upserts the listed tickets, stopping runs on tickets that were closed or skipped, and tidies up closed ones. */
 async function storeChanged(repo: RepoRow, changed: RemoteTicket[], checking: number[]) {
   for (const t of changed) {
-    if (!isAllowedAuthor(t.author)) continue;
+    if (!isAllowedAuthor(t.author, repo)) continue;
     const existing = one<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND number = ?', repo.id, t.number);
     // Removing workshop/failed is how you ask Workshop to try again.
     const retry = existing && labelsOf(existing).includes(label.failed) && !t.labels.includes(label.failed);
@@ -97,6 +103,31 @@ async function storeChanged(repo: RepoRow, changed: RemoteTicket[], checking: nu
         // The row is already closed, so this isn't retried; the alert says what to tidy by hand.
         raiseAlert('warning', 'close-cleanup', `Couldn't tidy up after ${repo.full_name}#${t.number} was closed: ${(err as Error).message}`, `ticket:${existing.id}`);
       }
+    }
+  }
+}
+
+/**
+ * A ticket Workshop broke into smaller ones is finished when every one of them is closed: Workshop then closes it,
+ * so tickets that wait for it are released. Before the blockers are read, so they are released in the same sync.
+ * A part that was itself broken down closes the same way first, and its parent on a later sync.
+ */
+export async function closeFinishedSplits(repo: RepoRow) {
+  const parents = all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND state = 'open' AND parts IS NOT NULL AND parts != '[]'", repo.id);
+  for (const t of parents) {
+    if (!labelsOf(t).includes(label.split)) continue; // still being opened, or you took the label off to keep it
+    const parts = partsOf(t);
+    const closed = parts.filter((p) => one<{ state: string }>('SELECT state FROM tickets WHERE repo_id = ? AND number = ?', repo.id, p.number)?.state === 'closed');
+    if (!parts.length || closed.length !== parts.length) continue;
+    try {
+      const source = sourceFor(repo);
+      await source.close(repoRef(repo), t.number);
+      run("UPDATE tickets SET state = 'closed' WHERE id = ?", t.id);
+      deleteMedia(t.id);
+      publish('tickets');
+      await source.comment(repoRef(repo), t.number, `Every ticket this one was broken into is closed (${parts.map((p) => `#${p.number}`).join(', ')}), so Workshop closed it.`);
+    } catch (err) {
+      raiseAlert('warning', 'split-close', `Couldn't close ${repo.full_name}#${t.number} after its parts were finished: ${(err as Error).message}`, `ticket:${t.id}`);
     }
   }
 }
@@ -150,7 +181,7 @@ async function syncBlockers(repo: RepoRow, changed: RemoteTicket[]): Promise<boo
   const seen = new Set(holds.map((t) => t.id));
   const recounts = recount.filter((t) => !seen.has(t.id) && seen.add(t.id));
   const backfill = all<TicketRow>(
-    "SELECT * FROM tickets WHERE repo_id = ? AND links_checked_at IS NULL ORDER BY state = 'closed', number DESC LIMIT ?",
+    "SELECT * FROM tickets WHERE repo_id = ? AND kind = 'issue' AND links_checked_at IS NULL ORDER BY state = 'closed', number DESC LIMIT ?",
     repo.id,
     LINK_BACKFILL_PER_SYNC + seen.size,
   ).filter((t) => !seen.has(t.id)).slice(0, LINK_BACKFILL_PER_SYNC);
@@ -198,7 +229,7 @@ async function syncReviews(repo: RepoRow) {
   const vcs = vcsFor(repo);
   const ref = repoRef(repo);
   const authors = getSettings().authors;
-  const tickets = all<TicketRow>('SELECT * FROM tickets WHERE repo_id = ? AND pr_number IS NOT NULL', repo.id);
+  const tickets = all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND pr_number IS NOT NULL AND kind = 'issue'", repo.id);
   let touched = false;
   for (const t of tickets) {
     try {
@@ -208,7 +239,10 @@ async function syncReviews(repo: RepoRow) {
       if (state.stage === 'pr-review' && state.needsInfo && t.state === 'open') continue;
       const pr = await vcs.pullRequestState(ref, t.pr_number!, authors);
       // Recorded first, so "Needs you" reflects the review even before the label change lands.
-      const status = pr.state === 'open' ? (pr.decision ?? 'review') : pr.state;
+      // A known conflict on a ticket waiting to merge stays: the queue starts the Merge agent on it, and the
+      // review decision would hide it. Requested changes still win, since they send the ticket back.
+      const keepConflict = state.stage === 'merge' && t.pr_status === 'conflict' && pr.decision !== 'changes_requested';
+      const status = pr.state === 'open' ? (keepConflict ? 'conflict' : (pr.decision ?? 'review')) : pr.state;
       if (status !== t.pr_status) touched = true;
       run('UPDATE tickets SET pr_status = ? WHERE id = ?', status, t.id);
       let move: ReturnType<typeof moveTo> | null = null;
@@ -227,6 +261,75 @@ async function syncReviews(repo: RepoRow) {
       // One failing pull request mustn't stop the others from being checked.
       console.warn(`Couldn't check the pull request of ${repo.full_name}#${t.number}: ${(err as Error).message}`);
     }
+  }
+  if (touched) publish('tickets');
+}
+
+/** The `updated_at` last read for each open pull request from someone else, by `repo id#number`: reviews are re-read only when it changes. */
+export const seenPulls = new Map<string, string>();
+
+/**
+ * Pull requests from other people that you approved. A pull request is approved when the latest approving or
+ * changes-requested review of its current head commit, by one of your authors, is an approval. The row exists only
+ * while that holds: it's dropped when the head moves, changes are requested, or the pull request is closed. Workshop's
+ * own pull requests (branches under `workshop/`, task branches `workshop/task-*` included) are skipped by branch, not author: with a token they're yours.
+ */
+async function syncOutsidePulls(repo: RepoRow) {
+  const vcs = vcsFor(repo);
+  const ref = repoRef(repo);
+  const authors = getSettings().authors;
+  const pulls = await vcs.listPullRequests(ref);
+  const open = new Set(pulls.map((p) => p.number));
+  let touched = false;
+  /** Takes off Workshop's labels and drops the row, if there is one. */
+  const lose = async (number: number, labels: string[], row: TicketRow | undefined) => {
+    if (await dropOutsidePull(repo, number, labels, row)) touched = true;
+  };
+  for (const pull of pulls) {
+    if (!isOutsidePull(pull)) continue;
+    const key = `${repo.id}#${pull.number}`;
+    try {
+      const row = one<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND number = ? AND kind = 'pr'", repo.id, pull.number);
+      if (row && pull.headSha !== row.approved_sha && !(await trustHead(row, pull.headSha))) {
+        await lose(pull.number, pull.labels, row);
+        seenPulls.delete(key);
+        continue;
+      }
+      if (pull.updatedAt === (row?.updated_at ?? seenPulls.get(key))) {
+        if (row) await editLabels(row, [label.stage('merge')], []); // retries a label edit that failed last time
+        continue;
+      }
+      if (row?.approved_here) {
+        // Approved in Workshop: no GitHub review backs it. Adding the label changed updated_at, so refresh the row and keep it.
+        const stored = storeOutsidePull(repo, pull, { by: null, here: true });
+        touched = true;
+        await editLabels(stored, [label.stage('merge')], []);
+        seenPulls.set(key, pull.updatedAt);
+        continue;
+      }
+      const approver = await vcs.approvedBy(ref, pull.number, row ? reviewedCommits(row) : [pull.headSha], authors);
+      if (approver) {
+        const stored = storeOutsidePull(repo, pull, { by: approver, here: false });
+        touched = true;
+        await editLabels(stored, [label.stage('merge')], []);
+      } else if (row) await lose(pull.number, pull.labels, row);
+      else await lose(pull.number, pull.labels, undefined); // a label someone added by hand, with no approval behind it
+      seenPulls.set(key, pull.updatedAt);
+    } catch (err) {
+      console.warn(`Couldn't check the pull request ${repo.full_name}#${pull.number}: ${(err as Error).message}`);
+    }
+  }
+  // Closed, or merged by someone else: nothing of Workshop's stays on it.
+  for (const row of all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND kind = 'pr' AND state = 'open'", repo.id)) {
+    if (open.has(row.number)) continue;
+    try {
+      await lose(row.number, labelsOf(row), row);
+    } catch (err) {
+      console.warn(`Couldn't clear the labels of ${repo.full_name}#${row.number}: ${(err as Error).message}`);
+      run('DELETE FROM tickets WHERE id = ?', row.id); // it's gone on GitHub: don't keep the row
+      touched = true;
+    }
+    seenPulls.delete(`${repo.id}#${row.number}`);
   }
   if (touched) publish('tickets');
 }

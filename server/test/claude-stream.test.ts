@@ -27,6 +27,12 @@ const SUCCESS = {
 const read = (...events: unknown[]) => events.reduce<ClaudeRun>((run, e) => readClaudeLine(run, typeof e === 'string' ? e : JSON.stringify(e)), {});
 
 describe('readClaudeLine', () => {
+  it('reads the skills from the init message, or its slash commands', () => {
+    expect(read({ type: 'system', subtype: 'init', session_id: 's', skills: ['example'], slash_commands: ['compact'] }).skills).toEqual(['example']);
+    expect(read({ type: 'system', subtype: 'init', session_id: 's', slash_commands: ['compact', 'example'] }).skills).toEqual(['compact', 'example']);
+    expect(read({ type: 'system', subtype: 'init', session_id: 's' }).skills).toBeUndefined();
+  });
+
   it('collects session, usage windows, activity and the result', () => {
     const run = read(
       { type: 'system', subtype: 'init', session_id: 's1', model: 'claude-haiku-5-5' },
@@ -78,6 +84,14 @@ describe('readClaudeLine', () => {
       expect(read(SUCCESS).result).toMatchObject({ inputTokens: 6 + 35984 + 35447, outputTokens: 597 });
       expect(read({ ...SUCCESS, modelUsage: {} }).result).toMatchObject({ inputTokens: 71437, outputTokens: 597 });
     });
+  });
+
+  it("takes the turn count from the result, and counts the agent's own responses when there is none", () => {
+    expect(read({ ...SUCCESS, num_turns: 42 }).result).toMatchObject({ turns: 42 });
+    expect(read(SUCCESS).result!.turns).toBeUndefined();
+    const reply = (id: string, parent?: string) => ({ type: 'assistant', parent_tool_use_id: parent ?? null, message: { id, usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: 'text', text: 'x' }] } });
+    // One response printed twice, a subagent's response, then another of the agent's own.
+    expect(read(reply('m1'), reply('m1'), reply('s1', 't9'), reply('m2')).ownResponses).toBe(2);
   });
 
   it('keeps the reported result when later turns of the session end without one', () => {

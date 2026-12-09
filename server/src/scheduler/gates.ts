@@ -1,4 +1,4 @@
-import { AGENT_SIZES, type AgentSize, type AllowanceView, type Limits, type Topic, type Push, type RepoSelection, type Settings, type UsageWindow } from '../api-types.ts';
+import { AGENT_SIZES, type AgentSize, type AllowanceView, type HostSchedule, type Limits, type Topic, type Push, type RepoSelection, type Settings, type UsageWindow } from '../api-types.ts';
 import { label, nextStep, parseLabels, type Step } from '../workflow/labels.ts';
 
 /** Whether Workshop may work on a ticket: always for a whole-backlog repository, otherwise only when nominated. */
@@ -33,7 +33,7 @@ const toMinutes = (hhmm: string) => {
 };
 
 /** start === end means all day; start > end spans midnight and belongs to the day it starts on. */
-export function withinHours(s: Pick<Settings, 'days' | 'start' | 'end' | 'timezone'>, now: Date): boolean {
+export function withinHours(s: Omit<HostSchedule, 'timezone'> & { timezone: string }, now: Date): boolean {
   const { day, minutes } = localTime(now, s.timezone);
   const start = toMinutes(s.start);
   const end = toMinutes(s.end);
@@ -42,10 +42,13 @@ export function withinHours(s: Pick<Settings, 'days' | 'start' | 'end' | 'timezo
   return (s.days.includes(day) && minutes >= start) || (s.days.includes((day + 6) % 7) && minutes < end);
 }
 
-export function modeBlock(s: Settings, now: Date): string | null {
-  if (s.mode === 'paused') return 'Workshop is paused';
-  if (s.mode === 'scheduled' && !withinHours(s, now)) return 'Outside operating hours';
-  return null;
+/** A host with no schedule is always in it. A schedule without a time zone uses the instance's. */
+export function hostInSchedule(schedule: HostSchedule | null | undefined, timeZone: string, now: Date): boolean {
+  return !schedule || withinHours({ ...schedule, timezone: schedule.timezone ?? timeZone }, now);
+}
+
+export function modeBlock(s: Pick<Settings, 'mode'>): string | null {
+  return s.mode === 'paused' ? 'Workshop is paused' : null;
 }
 
 export function formatTime(ms: number, timeZone: string, now = Date.now()): string {
@@ -113,8 +116,8 @@ export function pickSubscription(pool: { id: number; block: string | null; faili
   return pool[0] ? { id: pool[0].id, block: pool[0].block } : null;
 }
 
-export function apiCapBlock(spentTodayUsd: number, s: Settings): string | null {
-  return spentTodayUsd >= s.apiDailyCapUsd ? `API spend today $${spentTodayUsd.toFixed(2)} reached the $${s.apiDailyCapUsd} daily cap` : null;
+export function apiCapBlock(spentTodayUsd: number, dailyCapUsd: number, name: string): string | null {
+  return spentTodayUsd >= dailyCapUsd ? `${name}'s API spend today $${spentTodayUsd.toFixed(2)} reached its $${dailyCapUsd} daily limit` : null;
 }
 
 export interface HostLoad {
@@ -122,6 +125,8 @@ export interface HostLoad {
   healthy: boolean;
   /** Switched on for new agents. Off keeps the host connected and its running agents going. */
   available: boolean;
+  /** Inside the host's schedule, so it may take new agents now; true with no schedule. Separate from `available`. */
+  inSchedule: boolean;
   /** Slots and running agents by size. Small and large are present only when the host keeps slots for them. */
   pools: Partial<Record<AgentSize, Pool>> & { standard: Pool };
 }
@@ -155,14 +160,14 @@ export function freeSlot(h: Pick<HostLoad, 'pools'>, size: AgentSize): AgentSize
 }
 
 /**
- * Where an agent of this size starts: a healthy, available host and the pool it holds there. Its own
+ * Where an agent of this size starts: a healthy, available host that is inside its schedule and the pool it holds there. Its own
  * pool on any host comes first (the host with the most free, then the lowest id). Only when every one
  * is full does it borrow the next larger pool, then the one after. A borrower skips a pool that a
  * larger ready candidate (a size in `waiting`) could use on that host, as its own or by borrowing,
  * so the larger job gets a contested slot first. Same-size and smaller candidates don't hold it back.
  */
 export function place(hosts: HostLoad[], size: AgentSize = 'standard', waiting: AgentSize[] = []): { hostId: number; slot: AgentSize } | null {
-  const usable = hosts.filter((h) => h.healthy && h.available);
+  const usable = hosts.filter((h) => h.healthy && h.available && h.inSchedule);
   for (let round = 0; round < AGENT_SIZES.length; round++) {
     const options = usable.flatMap((h) => {
       const slot = slotsFor(h, size)[round];
@@ -281,18 +286,18 @@ export function pushRefusal(t: { labels: string[]; open: boolean; running: boole
 
 /** What changes with the clock alone, as fingerprints: compared between ticks to know what to announce. */
 export interface ClockState {
-  withinHours: boolean;
   blocks: string;
   queue: string;
+  hosts: string;
 }
 
 /** Topics whose views changed since the previous tick without any write announcing it. */
 export function clockTopics(prev: ClockState | null, next: ClockState): Topic[] {
   if (!prev) return [];
   const out: Topic[] = [];
-  if (prev.withinHours !== next.withinHours) out.push('settings');
   if (prev.blocks !== next.blocks) out.push('allowance');
   if (prev.queue !== next.queue) out.push('tickets');
+  if (prev.hosts !== next.hosts) out.push('connections');
   return out;
 }
 
