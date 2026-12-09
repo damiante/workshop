@@ -42,6 +42,7 @@ import {
   sourceFor,
   splitDepth,
   vcsFor,
+  type Carry,
   type Raised,
   type RepoRow,
   type TicketRow,
@@ -55,7 +56,7 @@ import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
 import { check } from '../http/util.ts';
 import { ALLOWANCE_MAX_AGE_MS, formatTime, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
-import { advanceMerge } from './merge.ts';
+import { advanceMerge, carryBranch } from './merge.ts';
 import { checkRaiseRate, MAX_RAISED_BODY, MAX_RAISED_TITLE, sameTitle, score, storeCreated } from './raise.ts';
 
 export { checkRaiseRate };
@@ -384,7 +385,11 @@ async function publishSpec(ctx: Ctx) {
   // Read fresh, because approved_sha may have moved since the run started.
   const outside = ctx.ticket?.kind === 'pr' ? getTicket(ctx.ticket.id) : null;
   const vcs = vcsFor(ctx.repo);
-  const access = outside
+  // Where Workshop can't push to the head, the merge commit goes to a carry branch in the base repository.
+  const carry = outside ? carryBranch(outside, ctx.repo) : null;
+  const access = carry
+    ? await vcs.gitAccess(repoRef(ctx.repo), true)
+    : outside
     ? await vcs.gitAccessForPullRequest(repoRef(ctx.repo), { headRepo: outside.head_repo, maintainerCanModify: outside.maintainer_can_modify === 1 })
     : await vcs.gitAccess(repoRef(ctx.repo), true);
   return {
@@ -394,6 +399,7 @@ async function publishSpec(ctx: Ctx) {
       BRANCH: branchFor(ctx),
       BASE_BRANCH: ctx.repo.default_branch,
       ...(outside ? { APPROVED_SHA: outside.approved_sha ?? '' } : {}),
+      ...(carry ? { CARRY_BRANCH: carry, HEAD_REF: `refs/pull/${outside!.pr_number}/head` } : {}),
       GIT_NAME: access.name,
       GIT_EMAIL: access.email,
     },
@@ -678,6 +684,8 @@ interface Pushed {
   rescued?: string;
   /** An outside pull request: publish pushed nothing, because the branch moved or the work isn't one merge commit on the approved head. */
   refused?: 'moved' | 'shape';
+  /** An outside pull request Workshop can't push to: the carry branch the merge commit went to. */
+  carried?: string;
 }
 
 /**
@@ -982,7 +990,19 @@ async function publishRun(ctx: Ctx) {
     }
     if (exitCode !== 0) throw new Error(`Pushing ${branch} failed (exit ${exitCode}). See the run log.`);
     // Workshop's own merge commit on top of the approved commit is approved too; a contributor's push never moves it.
-    if (t.kind === 'pr' && pushed.before && pushed.after) run('UPDATE tickets SET approved_sha = ? WHERE id = ? AND approved_sha = ?', pushed.after, t.id, pushed.before);
+    if (t.kind === 'pr' && pushed.before && pushed.after && !pushed.carried) run('UPDATE tickets SET approved_sha = ? WHERE id = ? AND approved_sha = ?', pushed.after, t.id, pushed.before);
+  }
+  if (pushed.carried) {
+    const carried = pushed.carried;
+    await step('carry', async () => {
+      const pr = await vcsFor(ctx.repo).openPullRequest(repo, {
+        branch: carried,
+        title: `${t.title} (carries #${t.number})`,
+        body: `Carries #${t.number} by @${t.author}, with its conflicts with \`${ctx.repo.default_branch}\` resolved by Workshop's Merge agent.\n\nWorkshop merges this with a merge commit, so #${t.number}'s commits land as they are and GitHub can mark it merged. Don't push to this branch: Workshop rebuilds it from the approved commit.`,
+      });
+      const stored: Carry = { branch: carried, sha: pushed.after!, pr: pr.number, url: pr.url };
+      run('UPDATE tickets SET carry = ? WHERE id = ?', JSON.stringify(stored), t.id);
+    });
   }
   if (plan.handOff) {
     await step('handoff', async () => {

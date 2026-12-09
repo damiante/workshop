@@ -448,8 +448,11 @@ describe('GitHub pinned merge and update', () => {
     const m = setup({ merged: true });
     await m.app.merge(repo, 7);
     expect(m.request.mock.calls[0][1]).not.toHaveProperty('sha');
+    expect(m.request.mock.calls[0][1]).toMatchObject({ merge_method: 'squash' });
     await m.app.merge(repo, 7, 'aaa');
-    expect(m.request.mock.calls[1][1]).toMatchObject({ sha: 'aaa' });
+    expect(m.request.mock.calls[1][1]).toMatchObject({ sha: 'aaa', merge_method: 'squash' });
+    await m.app.merge(repo, 7, 'aaa', 'merge');
+    expect(m.request.mock.calls[2][1]).toMatchObject({ merge_method: 'merge' });
     const u = setup({});
     await u.app.updateBranch(repo, 7);
     expect(u.request.mock.calls[0][1]).not.toHaveProperty('expected_head_sha');

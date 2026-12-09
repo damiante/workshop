@@ -18,7 +18,7 @@ import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAl
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
 import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
-import { advanceMerge, outsidePushBlock } from './merge.ts';
+import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, queueRun, resume, startQueued, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
 
@@ -875,8 +875,6 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
     let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
-    // Someone else's pull request whose head Workshop can't push to never runs the agent, so it never holds the lane.
-    if (!reason) reason = outsidePushBlock(t, repo);
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
     const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);

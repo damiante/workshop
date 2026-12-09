@@ -480,6 +480,10 @@ export const MIGRATIONS = [
   `
   ALTER TABLE tickets ADD COLUMN approved_here INTEGER NOT NULL DEFAULT 0;
   `,
+  // Outside pull requests Workshop can't push to are merged through a carry branch and pull request (#192).
+  `
+  ALTER TABLE tickets ADD COLUMN carry TEXT; -- JSON Carry: Workshop's carry branch and pull request for an outside pull request it can't push to
+  `,
 ];
 
 export let db: DatabaseSync;

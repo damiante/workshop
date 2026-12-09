@@ -285,6 +285,42 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
       expect(git(fork, 'rev-list', '--count', `${approved}..${out.after}`)).toBe('2');
     });
 
+    describe('carrying to a branch in the base repository', () => {
+      const carry = () => ({ ...pull(), PUSH_URL: remote, CARRY_BRANCH: 'workshop/pr-5' });
+      const carried = () => git(remote, 'rev-parse', 'refs/heads/workshop/pr-5');
+
+      it('pushes the merge commit to the carry branch and leaves the contributor ref alone', () => {
+        expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+        resolve();
+        const r = step('publish', carry());
+        expect(r.status).toBe(0);
+        const out = JSON.parse(r.stdout.trim().split('\n').at(-1)!);
+        expect(out).toMatchObject({ before: approved, carried: 'workshop/pr-5' });
+        expect(carried()).toBe(out.after);
+        expect(git(remote, 'rev-parse', `${out.after}^1`)).toBe(approved);
+        expect(git(remote, 'rev-parse', 'refs/pull/5/head')).toBe(approved);
+        expect(forkTip()).toBe(approved);
+      });
+
+      it('refuses, and pushes nothing, when the pull request head moved', () => {
+        expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+        resolve();
+        git(remote, 'update-ref', 'refs/pull/5/head', git(remote, 'rev-parse', 'refs/heads/main'));
+        const r = step('publish', carry());
+        expect(r.status).toBe(4);
+        expect(JSON.parse(r.stdout.trim().split('\n').at(-1)!)).toEqual({ refused: 'moved' });
+        expect(spawnSync('git', ['rev-parse', '--verify', '-q', 'refs/heads/workshop/pr-5'], { cwd: remote }).status).not.toBe(0);
+      });
+
+      it('overwrites an existing carry branch', () => {
+        git(remote, 'update-ref', 'refs/heads/workshop/pr-5', git(remote, 'rev-parse', 'refs/heads/main'));
+        expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+        resolve();
+        expect(step('publish', carry()).status).toBe(0);
+        expect(git(remote, 'rev-parse', 'refs/heads/workshop/pr-5^1')).toBe(approved);
+      });
+    });
+
     it('publish refuses an extra commit on top of the merge', () => {
       expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
       resolve();
