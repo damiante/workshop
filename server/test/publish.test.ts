@@ -22,7 +22,6 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
       encoding: 'utf8',
       env: {
         ...process.env,
-        ...extra,
         WORKSHOP_DIR: work,
         REPO_URL: remote,
         CLEAN_URL: 'https://example.invalid/me/app.git',
@@ -31,6 +30,7 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
         BASE_BRANCH: 'main',
         GIT_NAME: 't',
         GIT_EMAIL: 't@t',
+        ...extra,
       },
     });
   const commit = (cwd: string, file: string, text: string) => {
@@ -224,5 +224,124 @@ describe.skipIf(!hasGit)('entrypoint publish (real git)', () => {
     const out = JSON.parse(r.stdout.trim().split('\n').at(-1)!);
     expect(out.before).toBe(theirs);
     expect(out.after).toBe(theirs);
+  });
+
+  describe('someone else\'s pull request', () => {
+    let approved: string;
+    let fork: string;
+    const pull = () => ({ HEAD_REF: 'refs/pull/5/head', APPROVED_SHA: approved });
+    /** The contributor's commit lives only in refs/pull/5/head, as a fork's does; the fork has it on its own branch. */
+    beforeEach(() => {
+      const c = path.join(dir, 'contrib');
+      git(dir, 'clone', '-q', remote, c);
+      git(c, 'checkout', '-q', '-b', 'contrib', 'origin/main');
+      commit(c, 'a.txt', 'contributor\n');
+      approved = git(c, 'rev-parse', 'HEAD');
+      fork = path.join(dir, 'fork.git');
+      git(dir, 'init', '-q', '--bare', '-b', 'main', fork);
+      git(c, 'push', '-q', fork, `HEAD:refs/heads/${BRANCH}`);
+      git(c, 'push', '-q', remote, 'HEAD:refs/heads/tmp');
+      git(remote, 'update-ref', 'refs/pull/5/head', approved);
+      git(remote, 'branch', '-q', '-D', 'tmp');
+      const seed = path.join(dir, 'seed');
+      commit(seed, 'a.txt', 'base\n');
+      git(seed, 'push', '-q', 'origin', 'main');
+    });
+    /** What the Merge agent leaves: the base merged into the approved head, conflict resolved. */
+    const resolve = () => {
+      const repo = repoDir();
+      spawnSync('git', ['merge', '-q', '--no-edit', 'origin/main'], { cwd: repo });
+      fs.writeFileSync(path.join(repo, 'a.txt'), 'both\n');
+      git(repo, 'add', '-A');
+      git(repo, 'commit', '-q', '--no-edit');
+    };
+    const forkTip = () => git(fork, 'rev-parse', `refs/heads/${BRANCH}`);
+
+    it('prepare fetches refs/pull/<n>/head and leaves the base conflict for the agent', () => {
+      const r = step('prepare', { ...pull(), MERGE_BASE: '1' });
+      expect(r.status).toBe(0);
+      expect(git(repoDir(), 'rev-parse', 'HEAD')).toBe(approved);
+      expect(r.stdout).toContain('conflicts');
+    });
+
+    it('prepare refuses a head that is not the approved commit', () => {
+      const r = step('prepare', { HEAD_REF: 'refs/pull/5/head', APPROVED_SHA: 'a'.repeat(40) });
+      expect(r.status).toBe(4);
+      expect(r.stderr).toContain('refusing');
+    });
+
+    it('publish pushes one merge commit to the fork and reports it', () => {
+      expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+      resolve();
+      fs.writeFileSync(path.join(repoDir(), 'a.txt'), 'both, edited\n');
+      const r = step('publish', { ...pull(), PUSH_URL: fork });
+      expect(r.status).toBe(0);
+      const out = JSON.parse(r.stdout.trim().split('\n').at(-1)!);
+      expect(out.before).toBe(approved);
+      expect(out.after).toBe(forkTip());
+      expect(git(fork, 'rev-parse', `${out.after}^1`)).toBe(approved);
+      // The leftover edit went into the merge commit rather than a new commit.
+      expect(git(fork, 'show', `${out.after}:a.txt`)).toBe('both, edited');
+      expect(git(fork, 'rev-list', '--count', `${approved}..${out.after}`)).toBe('2');
+    });
+
+    describe('carrying to a branch in the base repository', () => {
+      const carry = () => ({ ...pull(), PUSH_URL: remote, CARRY_BRANCH: 'workshop/pr-5' });
+      const carried = () => git(remote, 'rev-parse', 'refs/heads/workshop/pr-5');
+
+      it('pushes the merge commit to the carry branch and leaves the contributor ref alone', () => {
+        expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+        resolve();
+        const r = step('publish', carry());
+        expect(r.status).toBe(0);
+        const out = JSON.parse(r.stdout.trim().split('\n').at(-1)!);
+        expect(out).toMatchObject({ before: approved, carried: 'workshop/pr-5' });
+        expect(carried()).toBe(out.after);
+        expect(git(remote, 'rev-parse', `${out.after}^1`)).toBe(approved);
+        expect(git(remote, 'rev-parse', 'refs/pull/5/head')).toBe(approved);
+        expect(forkTip()).toBe(approved);
+      });
+
+      it('refuses, and pushes nothing, when the pull request head moved', () => {
+        expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+        resolve();
+        git(remote, 'update-ref', 'refs/pull/5/head', git(remote, 'rev-parse', 'refs/heads/main'));
+        const r = step('publish', carry());
+        expect(r.status).toBe(4);
+        expect(JSON.parse(r.stdout.trim().split('\n').at(-1)!)).toEqual({ refused: 'moved' });
+        expect(spawnSync('git', ['rev-parse', '--verify', '-q', 'refs/heads/workshop/pr-5'], { cwd: remote }).status).not.toBe(0);
+      });
+
+      it('overwrites an existing carry branch', () => {
+        git(remote, 'update-ref', 'refs/heads/workshop/pr-5', git(remote, 'rev-parse', 'refs/heads/main'));
+        expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+        resolve();
+        expect(step('publish', carry()).status).toBe(0);
+        expect(git(remote, 'rev-parse', 'refs/heads/workshop/pr-5^1')).toBe(approved);
+      });
+    });
+
+    it('publish refuses an extra commit on top of the merge', () => {
+      expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+      resolve();
+      commit(repoDir(), 'b.txt', 'x\n');
+      const r = step('publish', { ...pull(), PUSH_URL: fork });
+      expect(r.status).toBe(4);
+      expect(JSON.parse(r.stdout.trim().split('\n').at(-1)!)).toEqual({ refused: 'shape' });
+      expect(forkTip()).toBe(approved);
+    });
+
+    it("publish refuses when the contributor pushed meanwhile, and leaves their commit", () => {
+      expect(step('prepare', { ...pull(), MERGE_BASE: '1' }).status).toBe(0);
+      resolve();
+      const c = path.join(dir, 'contrib');
+      commit(c, 'z.txt', 'new\n');
+      git(c, 'push', '-q', fork, `HEAD:refs/heads/${BRANCH}`);
+      const theirs = forkTip();
+      const r = step('publish', { ...pull(), PUSH_URL: fork });
+      expect(r.status).toBe(4);
+      expect(JSON.parse(r.stdout.trim().split('\n').at(-1)!)).toEqual({ refused: 'moved' });
+      expect(forkTip()).toBe(theirs);
+    });
   });
 });

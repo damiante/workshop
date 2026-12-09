@@ -1,9 +1,9 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentSize, AgentName, Billing, LogEntry, PauseReason, RunStatus, RunView, TaskResult } from './api-types.ts';
+import type { BatchTicket, AgentSize, AgentName, Billing, LogEntry, PauseReason, RunStatus, RunView, TaskResult } from './api-types.ts';
 import { config } from './config.ts';
-import { all, one } from './db.ts';
+import { all, one, run } from './db.ts';
 
 export interface RunRow {
   id: string;
@@ -72,16 +72,20 @@ export const RUNNING_SQL = "status IN ('starting', 'running', 'publishing')";
 export const getRun = (id: string) => one<RunRow>('SELECT * FROM runs WHERE id = ?', id);
 
 export const VIEW_SQL = `
-  SELECT runs.*, s.turns, s.files, s.additions, s.deletions, (SELECT COUNT(*) FROM media m WHERE m.run_id = runs.id) AS media_count, t.number, t.title, t.url AS ticket_url, k.title AS task_title, r.full_name, c.name AS env_name
+  SELECT runs.*, s.turns, s.files, s.additions, s.deletions, (SELECT COUNT(*) FROM media m WHERE m.run_id = runs.id) AS media_count, b.tickets AS batch_tickets, b.errors AS batch_errors, b.load AS batch_load, t.number, t.title, t.url AS ticket_url, k.title AS task_title, r.full_name, c.name AS env_name
   FROM runs
   LEFT JOIN tickets t ON t.id = runs.ticket_id
   LEFT JOIN tasks k ON k.id = runs.task_id
   JOIN repos r ON r.id = runs.repo_id
   LEFT JOIN connections c ON c.id = runs.environment_id
-  LEFT JOIN run_stats s ON s.run_id = runs.id`;
+  LEFT JOIN run_stats s ON s.run_id = runs.id
+  LEFT JOIN run_batches b ON b.run_id = runs.id`;
 
 export type ViewRow = RunRow & { turns: number | null; files: number | null; additions: number | null; deletions: number | null } & {
   media_count: number;
+  batch_tickets: string | null;
+  batch_errors: string | null;
+  batch_load: string | null;
   number: number | null;
   title: string | null;
   ticket_url: string | null;
@@ -138,6 +142,7 @@ export function toView(r: ViewRow): RunView {
     pauseReason: r.pause_reason,
     pauseRequested: (r.status === 'starting' || r.status === 'running') && r.pause_requested_at != null,
     mediaCount: r.media_count,
+    batch: r.batch_tickets === null ? null : { tickets: JSON.parse(r.batch_tickets), errors: JSON.parse(r.batch_errors ?? '[]'), load: JSON.parse(r.batch_load ?? '{}') },
     maxTurns: r.max_turns,
     timeoutMin: r.timeout_min,
     stepStartedAt: r.step_started_at,
@@ -213,4 +218,15 @@ export const linesFrom = (runId: string, container: string) => readLog(runId).fi
 export function deleteLog(runId: string) {
   counts.delete(runId);
   fs.rmSync(logPath(runId), { force: true });
+}
+
+/** Stores a task run's ticket batch with its errors (none when valid) and an empty load state. */
+export function saveBatch(runId: string, batch: { tickets: BatchTicket[]; errors: string[] }) {
+  run(
+    "INSERT OR REPLACE INTO run_batches (run_id, tickets, errors, load, created_at) VALUES (?, ?, ?, '{}', ?)",
+    runId,
+    JSON.stringify(batch.tickets),
+    batch.errors.length ? JSON.stringify(batch.errors) : null,
+    Date.now(),
+  );
 }

@@ -144,6 +144,13 @@ export interface MergeRules {
   unknown: string[];
 }
 
+/** Where an outside pull request's head lives. */
+export interface OutsidePull {
+  /** The fork's full name; null for a branch in the base repository. */
+  headRepo: string | null;
+  maintainerCanModify: boolean;
+}
+
 export interface BranchState {
   ahead: number;
   behind: number;
@@ -161,6 +168,10 @@ export interface VcsHost {
   findUser(repo: RepoRef, login: string): Promise<string | null>;
   createBranch(repo: RepoRef, branch: string, ticket: { number: number; nodeId?: string }): Promise<void>;
   gitAccess(repo: RepoRef, write: boolean): Promise<GitAccess>;
+  /** Why Workshop can't push to this pull request's head branch, phrased to follow "because"; null when it can. A reason means Workshop carries the pull request on a branch of its own instead. */
+  pullRequestPushBlock(pr: OutsidePull): string | null;
+  /** Write access whose url points at the repository the pull request's head lives in. Throws when `pullRequestPushBlock` gives a reason. */
+  gitAccessForPullRequest(repo: RepoRef, pr: OutsidePull): Promise<GitAccess>;
   fileUrl(repo: RepoRef, branch: string, path: string): string;
   /** The files directly inside folder `path` on `ref`, by name (subfolders are skipped). Null when the folder doesn't exist. */
   readFolder(repo: RepoRef, ref: string, path: string): Promise<Record<string, Buffer> | null>;
@@ -182,8 +193,8 @@ export interface VcsHost {
   requestReview(repo: RepoRef, number: number, login: string): Promise<void>;
   /** Merge the base branch into the PR branch server-side (no conflicts). With `expectedHeadSha`, refused when the head has moved. */
   updateBranch(repo: RepoRef, number: number, expectedHeadSha?: string): Promise<void>;
-  /** Squash-merge. With `sha`, refused (merged: false) when the head isn't that commit. */
-  merge(repo: RepoRef, number: number, sha?: string): Promise<{ merged: boolean; message?: string }>;
+  /** Squash-merge by default; `'merge'` makes a merge commit. With `sha`, refused (merged: false) when the head isn't that commit. */
+  merge(repo: RepoRef, number: number, sha?: string, method?: 'squash' | 'merge'): Promise<{ merged: boolean; message?: string; sha?: string; url?: string }>;
   /** Whether `sha` is GitHub's update of a pull request from `from`, made by Workshop: a merge with `from` as first parent, signed by GitHub, authored by Workshop's account. */
   isOwnUpdate(repo: RepoRef, sha: string, from: string): Promise<boolean>;
   /** How `branch` stands against the default branch, with the first line of each of its own commits, oldest first. */

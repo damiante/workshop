@@ -236,6 +236,34 @@ describe('GitHub with a personal access token', () => {
     });
   });
 
+  it("pushes to a pull request's fork with a classic token, to the fork's own URL", async () => {
+    const { app } = gh({ 'GET /user': { login: 'me', id: 42 } });
+    const fork = { headRepo: 'friend/app', maintainerCanModify: true };
+    expect(app.pullRequestPushBlock(fork)).toBeNull();
+    await expect(app.gitAccessForPullRequest(repo, fork)).resolves.toEqual({
+      url: 'https://x-access-token:ghp_secret@github.com/friend/app.git',
+      cleanUrl: 'https://github.com/friend/app.git',
+      name: 'me',
+      email: '42+me@users.noreply.github.com',
+    });
+    await expect(app.gitAccessForPullRequest(repo, { headRepo: null, maintainerCanModify: false })).resolves.toMatchObject({ url: 'https://x-access-token:ghp_secret@github.com/me/app.git' });
+  });
+
+  it('reports why it cannot push to a fork', async () => {
+    const { app } = gh({});
+    expect(app.pullRequestPushBlock({ headRepo: null, maintainerCanModify: false })).toBeNull();
+    expect(app.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: false })).toMatch(/doesn't allow edits/);
+    const fine = new GitHubApp({ auth: 'token', appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] }, { token: 'github_pat_x' });
+    expect(fine.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: true })).toMatch(/fine-grained/);
+    await expect(fine.gitAccessForPullRequest(repo, { headRepo: 'friend/app', maintainerCanModify: true })).rejects.toThrow(/can't push/);
+  });
+
+  it('cannot push to a fork as an App', () => {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations: [1] }, { privateKey: 'unused' });
+    expect(app.pullRequestPushBlock({ headRepo: 'friend/app', maintainerCanModify: true })).toMatch(/GitHub App can't push to forks/);
+    expect(app.pullRequestPushBlock({ headRepo: null, maintainerCanModify: false })).toBeNull();
+  });
+
   it('takes your comment review on the latest commit as requesting changes', async () => {
     expect(await decision([review('COMMENTED')])).toBe('changes_requested');
     expect(await decision([review('COMMENTED', 'me', 'older')])).toBeNull();
@@ -420,8 +448,11 @@ describe('GitHub pinned merge and update', () => {
     const m = setup({ merged: true });
     await m.app.merge(repo, 7);
     expect(m.request.mock.calls[0][1]).not.toHaveProperty('sha');
+    expect(m.request.mock.calls[0][1]).toMatchObject({ merge_method: 'squash' });
     await m.app.merge(repo, 7, 'aaa');
-    expect(m.request.mock.calls[1][1]).toMatchObject({ sha: 'aaa' });
+    expect(m.request.mock.calls[1][1]).toMatchObject({ sha: 'aaa', merge_method: 'squash' });
+    await m.app.merge(repo, 7, 'aaa', 'merge');
+    expect(m.request.mock.calls[2][1]).toMatchObject({ merge_method: 'merge' });
     const u = setup({});
     await u.app.updateBranch(repo, 7);
     expect(u.request.mock.calls[0][1]).not.toHaveProperty('expected_head_sha');

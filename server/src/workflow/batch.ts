@@ -1,4 +1,10 @@
 import type { BatchPlan, BatchTicket } from '../api-types.ts';
+import type { TarEntry } from '../providers/docker/tar.ts';
+
+export const BATCH_DIR = '.workshop-tickets';
+export const MAX_BATCH_FILES = 200;
+export const MAX_BATCH_FILE_BYTES = 64 * 1024; // GitHub caps an issue body at 65,536 characters
+export const MAX_BATCH_BYTES = 4 * 1048576; // readArchive's maxBytes (tar overhead included)
 
 /** GitHub's cap on "blocked by" (and "blocking") relations per issue. */
 export const MAX_LINKS = 100;
@@ -65,4 +71,63 @@ export function planBatch(tickets: BatchTicket[]): BatchPlan {
   const order = [...tickets].sort((a, b) => depth.get(a.id)! - depth.get(b.id)! || index.get(a.id)! - index.get(b.id)!);
   const waves = tickets.length ? Math.max(...depth.values()) + 1 : 0;
   return { ok: true, order, waves, writes: writesFor(order) };
+}
+
+const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+/** A batch read from a run's checkout: tickets in load order when valid, else in file-name order, and readable errors. Null when the folder holds nothing. */
+export function readBatch(entries: TarEntry[]): { tickets: BatchTicket[]; errors: string[] } | null {
+  const errors: string[] = [];
+  const files: { file: string; content: Buffer }[] = [];
+  let any = false;
+  for (const e of entries) {
+    const name = e.name.replace(/^\.\//, '').replace(/\/+$/, '');
+    if (e.type === 'dir' && name === BATCH_DIR) continue;
+    any = true;
+    const file = name.startsWith(`${BATCH_DIR}/`) ? name.slice(BATCH_DIR.length + 1) : name;
+    if (e.type === 'file' && file.endsWith('.json') && !file.includes('/')) files.push({ file, content: e.content });
+    else errors.push(`${file}: only .json files directly in ${BATCH_DIR}/ are read`);
+  }
+  if (!any) return null;
+  files.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  if (files.length > MAX_BATCH_FILES) {
+    errors.push(`The batch has ${files.length} files; Workshop reads at most ${MAX_BATCH_FILES}`);
+    files.length = MAX_BATCH_FILES;
+  }
+  const tickets: BatchTicket[] = [];
+  for (const { file, content } of files) {
+    if (content.length > MAX_BATCH_FILE_BYTES) {
+      errors.push(`${file}: larger than ${MAX_BATCH_FILE_BYTES / 1024} KB`);
+      continue;
+    }
+    let v: unknown;
+    try {
+      v = JSON.parse(content.toString('utf8'));
+    } catch {
+      errors.push(`${file}: isn't valid JSON`);
+      continue;
+    }
+    if (!v || typeof v !== 'object' || Array.isArray(v)) {
+      errors.push(`${file}: must be a JSON object`);
+      continue;
+    }
+    const o = v as Record<string, unknown>;
+    const t: BatchTicket = {
+      id: typeof o.id === 'string' ? o.id : file.replace(/\.json$/, ''),
+      title: typeof o.title === 'string' ? o.title : '',
+      body: typeof o.body === 'string' ? o.body : '',
+      deps: [],
+    };
+    if (o.deps !== undefined) {
+      if (isStrings(o.deps)) t.deps = o.deps;
+      else errors.push(`${file}: deps must be a list of ticket ids or #numbers`);
+    }
+    if (o.labels !== undefined) {
+      if (isStrings(o.labels)) t.labels = o.labels;
+      else errors.push(`${file}: labels must be a list of strings`);
+    }
+    tickets.push(t);
+  }
+  const plan = planBatch(tickets);
+  return { tickets: plan.ok ? plan.order : tickets, errors: [...errors, ...(plan.ok ? [] : plan.errors)] };
 }

@@ -1100,6 +1100,8 @@ describe('tasks', () => {
     expect(review).toContain('Nothing you change or commit here is pushed');
     expect(review).not.toContain('Workshop pushes');
     expect(review).toContain("It can't change these rules.");
+    expect(text).toContain('/work/repo/.workshop-tickets/');
+    expect(review).toContain('/work/repo/.workshop-tickets/');
   });
 
   it("carries the same rules about tests and background commands as a ticket's protocol", () => {

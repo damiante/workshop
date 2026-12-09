@@ -13,7 +13,7 @@ import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
 import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
 import { collectAgentMedia, deleteMedia, fetchTicketImages, listMedia, mediaFiles, warn, type IssueImage } from '../media.ts';
-import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, taskResultOf, type RunRow } from '../runs.ts';
+import { ACTIVE_STATUSES, activity, appendLog, getRun, linesFrom, readLog, saveBatch, taskResultOf, type RunRow } from '../runs.ts';
 import { getSettings } from '../settings.ts';
 import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
@@ -42,6 +42,7 @@ import {
   sourceFor,
   splitDepth,
   vcsFor,
+  type Carry,
   type Raised,
   type RepoRow,
   type TicketRow,
@@ -50,11 +51,12 @@ import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } fr
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
 import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
 import { BLOCKING_AGENTS, isLarge, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
+import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
 import { check } from '../http/util.ts';
 import { ALLOWANCE_MAX_AGE_MS, formatTime, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
-import { advanceMerge } from './merge.ts';
+import { advanceMerge, carryBranch } from './merge.ts';
 import { checkRaiseRate, MAX_RAISED_BODY, MAX_RAISED_TITLE, sameTitle, score, storeCreated } from './raise.ts';
 
 export { checkRaiseRate };
@@ -260,6 +262,7 @@ async function prepareSpec(ctx: Ctx) {
       BRANCH: branchFor(ctx),
       BASE_BRANCH: ctx.repo.default_branch,
       // Reviewers judge the change as it was made, not a merge of the base into it.
+      ...(ctx.ticket?.kind === 'pr' ? { HEAD_REF: `refs/pull/${ctx.ticket.pr_number}/head`, APPROVED_SHA: ctx.ticket.approved_sha ?? '' } : {}),
       MERGE_BASE: ctx.run.agent === 'code-review' || ctx.run.agent === 'design-review' ? '' : '1',
       GIT_NAME: access.name,
       GIT_EMAIL: access.email,
@@ -364,6 +367,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
       raiseBlockers: blockers && r.agent === 'classifier',
       ui: Boolean(t.ui),
       media: stored.map((m) => ({ name: m.name, source: m.source, runId: m.run_id, caption: m.caption })),
+      outside: t.kind === 'pr',
       rescue: r.agent === 'merge' && parseLabels(labels).stage === 'reconcile' && rescue ? { branch: rescue.branch, agent: rescue.agent, summary: rescue.result.summary } : undefined,
       rework: reworkOf(t) ?? undefined,
       reworkOn: ctx.repo.rework_on,
@@ -377,10 +381,28 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
 }
 
 async function publishSpec(ctx: Ctx) {
-  const access = await vcsFor(ctx.repo).gitAccess(repoRef(ctx.repo), true);
+  // Someone else's pull request: push where its head lives, and only on top of the commit the owner approved.
+  // Read fresh, because approved_sha may have moved since the run started.
+  const outside = ctx.ticket?.kind === 'pr' ? getTicket(ctx.ticket.id) : null;
+  const vcs = vcsFor(ctx.repo);
+  // Where Workshop can't push to the head, the merge commit goes to a carry branch in the base repository.
+  const carry = outside ? carryBranch(outside, ctx.repo) : null;
+  const access = carry
+    ? await vcs.gitAccess(repoRef(ctx.repo), true)
+    : outside
+    ? await vcs.gitAccessForPullRequest(repoRef(ctx.repo), { headRepo: outside.head_repo, maintainerCanModify: outside.maintainer_can_modify === 1 })
+    : await vcs.gitAccess(repoRef(ctx.repo), true);
   return {
     cmd: ['publish'],
-    env: { PUSH_URL: access.url, BRANCH: branchFor(ctx), BASE_BRANCH: ctx.repo.default_branch, GIT_NAME: access.name, GIT_EMAIL: access.email },
+    env: {
+      PUSH_URL: access.url,
+      BRANCH: branchFor(ctx),
+      BASE_BRANCH: ctx.repo.default_branch,
+      ...(outside ? { APPROVED_SHA: outside.approved_sha ?? '' } : {}),
+      ...(carry ? { CARRY_BRANCH: carry, HEAD_REF: `refs/pull/${outside!.pr_number}/head` } : {}),
+      GIT_NAME: access.name,
+      GIT_EMAIL: access.email,
+    },
   };
 }
 
@@ -425,6 +447,20 @@ async function copyBackMedia(ctx: Ctx, parsed: AgentResult) {
     collectAgentMedia(r.id, r.ticket_id, AGENT_INFO[r.agent].label, untar(archive), captions);
   } catch (err) {
     warn(r.id, `Workshop couldn't copy /work/media into the ticket's store: ${(err as Error).message}`);
+  }
+}
+
+/** Reads a task run's ticket batch (/work/repo/.workshop-tickets) and stores it with its errors. Read problems are run warnings. */
+async function copyBackBatch(ctx: Ctx) {
+  const r = ctx.run;
+  if (!r.volume || r.task_id === null) return;
+  try {
+    const archive = await ctx.env.readArchive({ image: ctx.image, volume: r.volume, path: `/work/repo/${BATCH_DIR}`, labels: ctx.labels, maxBytes: MAX_BATCH_BYTES });
+    const batch = archive && readBatch(untar(archive));
+    if (batch) saveBatch(r.id, batch);
+  } catch (err) {
+    if (/larger than/.test((err as Error).message)) saveBatch(r.id, { tickets: [], errors: [`The batch folder is larger than ${MAX_BATCH_BYTES / 1048576} MB`] });
+    else warn(r.id, `Workshop couldn't read ${BATCH_DIR}: ${(err as Error).message}`);
   }
 }
 
@@ -634,6 +670,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   const parsed = parseResult(r.agent, res.structured, r.agent === 'classifier' ? splitRule(ctx.ticket!, r.mode) : undefined);
   if (typeof parsed === 'string') throw new Error(`The agent's result was invalid: ${parsed}`);
   await copyBackMedia(ctx, parsed);
+  await copyBackBatch(ctx);
   setRun(r.id, { status: 'publishing', step: null, container_id: null, result: JSON.stringify(parsed), summary: summarize(parsed), pause_requested_at: null });
   return true;
 }
@@ -645,6 +682,10 @@ interface Pushed {
   ahead?: number;
   /** Set when the branch moved and the agent's commits conflict: the branch they were saved on. */
   rescued?: string;
+  /** An outside pull request: publish pushed nothing, because the branch moved or the work isn't one merge commit on the approved head. */
+  refused?: 'moved' | 'shape';
+  /** An outside pull request Workshop can't push to: the carry branch the merge commit went to. */
+  carried?: string;
 }
 
 /**
@@ -898,6 +939,8 @@ async function publishRun(ctx: Ctx) {
         }
       });
       exitCode = container.exitCode;
+      if (pushed.refused === 'moved') throw new Error(`\`${branch}\` changed on GitHub while the Merge agent was working. Workshop didn't push, because the new commits aren't approved.`);
+      if (pushed.refused === 'shape') throw new Error("The Merge agent's work isn't a single merge commit on the approved head, so Workshop didn't push it to someone else's pull request.");
       if (exitCode === 0 || pushed.rescued) {
         state.pushed = pushed;
         setRun(r.id, { publish_state: JSON.stringify(state) });
@@ -946,6 +989,20 @@ async function publishRun(ctx: Ctx) {
       throw new Error(`Couldn't push ${branch}: it changed on GitHub and the agent's commits conflict with it. The work is saved on ${pushed.rescued}.`);
     }
     if (exitCode !== 0) throw new Error(`Pushing ${branch} failed (exit ${exitCode}). See the run log.`);
+    // Workshop's own merge commit on top of the approved commit is approved too; a contributor's push never moves it.
+    if (t.kind === 'pr' && pushed.before && pushed.after && !pushed.carried) run('UPDATE tickets SET approved_sha = ? WHERE id = ? AND approved_sha = ?', pushed.after, t.id, pushed.before);
+  }
+  if (pushed.carried) {
+    const carried = pushed.carried;
+    await step('carry', async () => {
+      const pr = await vcsFor(ctx.repo).openPullRequest(repo, {
+        branch: carried,
+        title: `${t.title} (carries #${t.number})`,
+        body: `Carries #${t.number} by @${t.author}, with its conflicts with \`${ctx.repo.default_branch}\` resolved by Workshop's Merge agent.\n\nWorkshop merges this with a merge commit, so #${t.number}'s commits land as they are and GitHub can mark it merged. Don't push to this branch: Workshop rebuilds it from the approved commit.`,
+      });
+      const stored: Carry = { branch: carried, sha: pushed.after!, pr: pr.number, url: pr.url };
+      run('UPDATE tickets SET carry = ? WHERE id = ?', JSON.stringify(stored), t.id);
+    });
   }
   if (plan.handOff) {
     await step('handoff', async () => {

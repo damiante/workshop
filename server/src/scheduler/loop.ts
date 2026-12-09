@@ -875,8 +875,6 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
     let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
-    // Guard until OPR-04: the Merge agent can't work on someone else's pull request yet. It still takes its turn in the lane above.
-    if (!reason && t.kind === 'pr') reason = "Workshop's Merge agent doesn't resolve conflicts on pull requests from other people yet";
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
     const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);

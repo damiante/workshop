@@ -2,6 +2,7 @@ import { App, Octokit } from 'octokit';
 import type { Installation, ProviderInfo } from '../../api-types.ts';
 import { imageKey, isGitHubImageUrl } from '../../workflow/media.ts';
 import type {
+  OutsidePull,
   BranchState,
   GitAccess,
   ImageRef,
@@ -448,6 +449,21 @@ export class GitHubApp implements VcsHost, TicketSource {
     };
   }
 
+  pullRequestPushBlock(pr: OutsidePull): string | null {
+    if (pr.headRepo === null) return null;
+    if (!pr.maintainerCanModify) return "the fork doesn't allow edits from maintainers";
+    if (!this.user) return "the Workshop GitHub App can't push to forks outside its installation";
+    if (this.token?.startsWith('github_pat_')) return "fine-grained personal access tokens can't push to other people's forks; a classic token can";
+    return null;
+  }
+
+  async gitAccessForPullRequest(repo: RepoRef, pr: OutsidePull): Promise<GitAccess> {
+    const block = this.pullRequestPushBlock(pr);
+    if (block) throw new Error(`Workshop can't push to this pull request's fork: ${block}.`);
+    if (pr.headRepo === null) return this.gitAccess(repo, true);
+    return { url: `https://x-access-token:${this.token}@github.com/${pr.headRepo}.git`, cleanUrl: `https://github.com/${pr.headRepo}.git`, ...(await this.commitIdentity(repo)) };
+  }
+
   private async commitIdentity(repo: RepoRef) {
     if (!this.identity && this.user) {
       const { data } = await this.user.request('GET /user');
@@ -630,11 +646,11 @@ export class GitHubApp implements VcsHost, TicketSource {
     }
   }
 
-  async merge(repo: RepoRef, number: number, sha?: string) {
+  async merge(repo: RepoRef, number: number, sha?: string, method: 'squash' | 'merge' = 'squash') {
     const kit = await this.kit(repo);
     try {
-      const { data } = await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', { ...split(repo), pull_number: number, merge_method: 'squash', ...(sha ? { sha } : {}) });
-      return { merged: data.merged, message: data.message };
+      const { data } = await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', { ...split(repo), pull_number: number, merge_method: method, ...(sha ? { sha } : {}) });
+      return { merged: data.merged, message: data.message, ...(data.merged ? { sha: data.sha, url: `https://github.com/${repo.fullName}/commit/${data.sha}` } : {}) };
     } catch (err) {
       if ([405, 409, 422].includes(status(err) ?? 0)) return { merged: false, message: (err as Error).message };
       throw err;
