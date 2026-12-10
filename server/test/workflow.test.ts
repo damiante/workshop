@@ -3,7 +3,7 @@ import { addNeeds, agentSize, applyEdits, branchFor, describeStep, labelDiff, im
 import { parseResult, schemaFor, taskSchemaFor, type ClassifierResult, type Finding, type Rescue } from '../src/workflow/schemas.ts';
 import { effectiveFindings, followUpBody, MAX_FINDINGS_SHOWN, MAX_REWORKS, planTransition, reviewSection, stageForRework, type PlanContext } from '../src/workflow/transitions.ts';
 import { capabilitiesOf, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
-import { planBatch } from '../src/workflow/batch.ts';
+import { limitWaitMs, nextWriteAt, PER_HOUR, PER_MINUTE, planBatch } from '../src/workflow/batch.ts';
 import type { BatchTicket } from '../src/api-types.ts';
 import { isDuplicate, keywords, similarity } from '../src/workflow/similar.ts';
 import { taskBranch, taskDocPath, taskTitle } from '../src/tasks.ts';
@@ -1310,5 +1310,36 @@ describe('planBatch (validate and order a ticket batch)', () => {
   it('reports a missing title or body', () => {
     expect(errorsOf([t('a', [], { title: ' ' })])).toEqual(['a: needs a title']);
     expect(errorsOf([t('a', [], { body: '' })])).toEqual(['a: needs a body']);
+  });
+});
+
+describe('nextWriteAt (GitHub write limits)', () => {
+  const NOW = 10_000_000;
+  const every = (n: number, gap: number) => Array.from({ length: n }, (_, i) => NOW - (n - i) * gap);
+  it('goes at once under both limits', () => {
+    expect(nextWriteAt([], NOW)).toBe(NOW);
+    expect(nextWriteAt(every(PER_MINUTE - 1, 100), NOW)).toBe(NOW);
+  });
+  it('waits for the oldest write of the last minute at the minute limit', () => {
+    const sent = every(PER_MINUTE, 100);
+    expect(nextWriteAt(sent, NOW)).toBe(sent[0] + 60_000);
+  });
+  it('waits for the oldest write of the hour at the hour limit', () => {
+    const sent = every(PER_HOUR, 7000);
+    expect(nextWriteAt(sent, NOW)).toBe(sent[0] + 3600_000);
+  });
+  it('ignores writes older than an hour', () => {
+    const old = Array.from({ length: PER_HOUR }, (_, i) => NOW - 3600_001 - i);
+    expect(nextWriteAt(old.reverse(), NOW)).toBe(NOW);
+  });
+});
+
+describe('limitWaitMs (waiting out a GitHub refusal)', () => {
+  it('uses retry-after first, then x-ratelimit-reset, then backoff', () => {
+    expect(limitWaitMs({ 'retry-after': '120', 'x-ratelimit-reset': '9999999' }, 1000, 0)).toBe(121_000);
+    expect(limitWaitMs({ 'x-ratelimit-reset': '1100' }, 1_000_000, 3)).toBe(100_000 + 1000);
+    expect(limitWaitMs({}, 0, 0)).toBe(61_000);
+    expect(limitWaitMs({}, 0, 2)).toBe(241_000);
+    expect(limitWaitMs({}, 0, 9)).toBe(15 * 60_000 + 1000);
   });
 });

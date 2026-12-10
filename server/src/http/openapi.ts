@@ -209,7 +209,14 @@ const schemas: Record<string, Schema> = {
   RunBatch: object({
     tickets: { ...array(ref('BatchTicket')), description: 'In load order when the batch is valid, otherwise in file-name order.' },
     errors: { ...array(str), description: "Why the batch can't be loaded; empty when it's valid." },
-    load: { type: 'object', additionalProperties: object({ number: int }, []), description: 'Load state by ticket id. Empty until loading exists.' },
+    load: {
+      type: 'object',
+      additionalProperties: object({ number: int, url: str, creating: int, linked: array(str), released: bool }, []),
+      description: 'Load state by ticket id: the issue each became, the deps linked so far, and whether workshop/skip was removed. Empty until loading starts.',
+    },
+    status: { ...enumOf('idle', 'loading', 'loaded', 'failed'), description: "'idle' until POST /tasks/{id}/runs/{runId}/tickets starts the load." },
+    error: { ...nullable(str), description: 'Why the last load stopped.' },
+    waitingUntil: { ...nullable(int), description: "Epoch ms. Set while the load waits out GitHub's limits." },
   }),
   Finding: object(
     {
@@ -653,6 +660,16 @@ const paths: Record<string, Record<string, Op>> = {
         "Starts another agent on a task now, with optional instructions (answers to the last agent's questions, or what to do next). The agent sees the task and every earlier run's instructions and report. One agent at a time per task, counting a queued one. If it only waits for a free host slot or a limit that resets, the 202 run has status 'queued' and a queueReason, and starts ahead of ticket work, oldest first; cancel it with POST /runs/{id}/stop. A closed task, a missing model or connection, no hosts, or an agent already active or queued refuses it (409).",
       params: ['id'],
       body: object({ agent: ref('TaskAgent'), prompt: nullable(str), browser: bool }, ['agent']),
+      status: '202',
+      ok: ref('RunView'),
+      errors: [400, 403, 404, 409],
+    },
+  },
+  '/tasks/{id}/runs/{runId}/tickets': {
+    post: {
+      summary:
+        "Loads a task run's stored ticket batch onto GitHub, in the stored order (least dependent first). Per ticket Workshop creates the issue with workshop/skip and its labels, adds a 'blocked by' link for each dep (the new issue for a batch id, the issue for a #N), then removes workshop/skip. Each step is recorded, so a restart or a repeat call after status 'failed' resumes without duplicates. Writes are held under about 450 an hour and 70 a minute, and GitHub's own limits are waited out (RunBatch.waitingUntil). The 202 returns at once; follow progress in RunView.batch. Refused: 400 when the run left no batch or the batch has errors, 409 while the run is active, while the batch is loading and once it is loaded. Needs a write token.",
+      params: ['id', 'runId'],
       status: '202',
       ok: ref('RunView'),
       errors: [400, 403, 404, 409],

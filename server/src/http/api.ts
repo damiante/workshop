@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router, type Request } from 'express';
 import { acceptDefault, agentViews, updateAgent } from '../agents.ts';
+import { startLoad } from '../batches.ts';
 import { allowanceOf, allowanceViews, apiCapViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
 import type { AgentClassView, OutsidePullView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
 import { all, one, run } from '../db.ts';
@@ -390,6 +391,21 @@ apiRouter.post('/tasks/:id/runs', async (req, res) => {
   const id = await startTaskRun({ task, agent, prompt: prompt || null, browser: browserFlag(b.browser) });
   kick();
   res.status(202).json(runView(id));
+});
+
+/** Loads a task run's ticket batch onto GitHub: least dependent first, each held with workshop/skip until linked. */
+apiRouter.post('/tasks/:id/runs/:runId/tickets', (req, res) => {
+  const task = taskOf(req.params.id);
+  const r = getRun(req.params.runId);
+  check(r && r.task_id === task.id, 'Run not found.', 404);
+  check(!ACTIVE_STATUSES.includes(r!.status), 'The run is still going. Load its tickets once it finishes.', 409);
+  const batch = one<{ errors: string | null; load_status: string }>('SELECT errors, load_status FROM run_batches WHERE run_id = ?', r!.id);
+  check(batch, 'This run left no ticket batch.');
+  check(batch!.errors === null, "This batch has errors, so Workshop can't load it. Ask the agent to fix them in another run.");
+  check(batch!.load_status !== 'loading', 'The tickets are already loading.', 409);
+  check(batch!.load_status !== 'loaded', 'These tickets are already on GitHub.', 409);
+  void startLoad(r!.id);
+  res.status(202).json(runView(r!.id));
 });
 
 apiRouter.put('/tasks/:id/closed', (req, res) => {

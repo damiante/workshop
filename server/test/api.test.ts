@@ -21,6 +21,8 @@ import { sweepExpiredTokens } from '../src/http/tokens.ts';
 // The ticket source is faked, so label edits can be recorded or made to fail, and the code host's branch rules.
 const fakeTickets = vi.hoisted(() => ({ setLabels: null as any, createTicket: null as any }));
 const fakeVcs = vi.hoisted(() => ({ mergeRules: null as any, contributors: null as any, findUser: null as any, listPullRequests: null as any, pullRequest: null as any }));
+const started = vi.hoisted(() => [] as string[]);
+vi.mock('../src/batches.ts', async (importOriginal) => ({ ...(await importOriginal<object>()), startLoad: (id: string) => (started.push(id), Promise.resolve()) }));
 vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   ticketsOf: () => fakeTickets,
@@ -1358,6 +1360,73 @@ describe('tasks', () => {
     expect((await request(app).put(`/api/tasks/${task}/open-pull-request`).set(auth).send({ openPullRequest: true })).status).toBe(403);
     expect((await request(app).get('/api/tasks').set(auth)).status).toBe(200);
     expect((await request(app).get(`/api/tasks/${task}`).set(auth)).status).toBe(200);
+  });
+
+  describe('loading a ticket batch', () => {
+    const tickets = JSON.stringify([{ id: 'a', title: 'A', body: 'Do a', deps: [] }]);
+    const url = (id: string, taskId = task) => `/api/tasks/${taskId}/runs/${id}/tickets`;
+    const go = (id: string, taskId = task) => request(app).post(url(id, taskId)).set('cookie', cookie);
+    const batch = (id: string, errors: string | null = null, status = 'idle') => run('INSERT OR REPLACE INTO run_batches (run_id, tickets, errors, load_status, created_at) VALUES (?, ?, ?, ?, 1)', id, tickets, errors, status);
+
+    beforeEach(() => {
+      started.length = 0;
+      run('DELETE FROM run_batches');
+    });
+
+    it('refuses an unknown task, an unknown run and a run from another task', async () => {
+      batch('task-run-1');
+      expect((await go('task-run-1', 99999)).status).toBe(404);
+      expect((await go('nope')).status).toBe(404);
+      expect((await go('task-run-1', closedTask)).body.error).toBe('Run not found.');
+    });
+
+    it('refuses a run that is still going', async () => {
+      batch('task-run-2');
+      const res = await go('task-run-2');
+      expect(res.status).toBe(409);
+      expect(res.body.error).toBe('The run is still going. Load its tickets once it finishes.');
+    });
+
+    it('refuses a run with no batch, and a batch with errors', async () => {
+      let res = await go('task-run-1');
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('This run left no ticket batch.');
+      batch('task-run-1', JSON.stringify(['a: unknown dependency z']));
+      res = await go('task-run-1');
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/has errors/);
+      expect(started).toEqual([]);
+    });
+
+    it('refuses a batch that is loading or loaded', async () => {
+      batch('task-run-1', null, 'loading');
+      expect((await go('task-run-1')).body.error).toBe('The tickets are already loading.');
+      expect((await go('task-run-1')).status).toBe(409);
+      batch('task-run-1', null, 'loaded');
+      const res = await go('task-run-1');
+      expect(res.status).toBe(409);
+      expect(res.body.error).toBe('These tickets are already on GitHub.');
+      expect(started).toEqual([]);
+    });
+
+    it('refuses a read-only token', async () => {
+      batch('task-run-1');
+      const token = (await request(app).post('/api/tokens').set('cookie', cookie).send({ name: 'load', scope: 'read' })).body.token;
+      const res = await request(app).post(url('task-run-1')).set({ authorization: `Bearer ${token}` });
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe('This API token is read-only.');
+      expect(started).toEqual([]);
+    });
+
+    it('starts the load of a valid batch, and again after a failure', async () => {
+      batch('task-run-1');
+      const res = await go('task-run-1');
+      expect(res.status).toBe(202);
+      expect(res.body.batch).toMatchObject({ status: 'idle', errors: [], error: null, waitingUntil: null });
+      batch('task-run-1', null, 'failed');
+      expect((await go('task-run-1')).status).toBe(202);
+      expect(started).toEqual(['task-run-1', 'task-run-1']);
+    });
   });
 });
 

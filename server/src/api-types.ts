@@ -860,11 +860,20 @@ export interface BatchTicket {
   labels?: string[];
 }
 
-/** How loading one batch ticket went. Empty until loading exists (#168 part 3). */
+/** How loading one batch ticket went. */
 export interface BatchTicketLoad {
   /** The issue it became. */
   number?: number;
+  url?: string;
+  /** When the create was sent, until its number is stored: a restart looks for the issue instead of opening another. */
+  creating?: number;
+  /** Deps linked so far: batch ids or #numbers. */
+  linked?: string[];
+  /** workshop/skip removed, so Workshop works on it. */
+  released?: boolean;
 }
+
+export type BatchLoadStatus = 'idle' | 'loading' | 'loaded' | 'failed';
 
 /** The ticket batch a task run left in .workshop-tickets/. */
 export interface RunBatch {
@@ -874,6 +883,11 @@ export interface RunBatch {
   errors: string[];
   /** Load state by ticket id. */
   load: Record<string, BatchTicketLoad>;
+  status: BatchLoadStatus;
+  /** Why the last load stopped. */
+  error: string | null;
+  /** Set while the load waits for GitHub's limits: when it may go on. */
+  waitingUntil: number | null;
 }
 
 /** The result of validating a batch: the load order (least dependent first), or readable errors. */
