@@ -42,6 +42,7 @@ import {
   sourceFor,
   splitDepth,
   vcsFor,
+  type Carry,
   type Raised,
   type RepoRow,
   type TicketRow,
@@ -55,7 +56,7 @@ import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
 import { check } from '../http/util.ts';
 import { ALLOWANCE_MAX_AGE_MS, formatTime, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
-import { advanceMerge } from './merge.ts';
+import { advanceMerge, carryBranch } from './merge.ts';
 import { checkRaiseRate, MAX_RAISED_BODY, MAX_RAISED_TITLE, sameTitle, score, storeCreated } from './raise.ts';
 
 export { checkRaiseRate };
@@ -84,6 +85,12 @@ export const PAUSE_GRACE_MS = 10 * 60_000;
  * `claude -p` can linger after its result, and the result is all Workshop needs, so it then stops the container.
  */
 export const RESULT_GRACE_MS = 5_000;
+/**
+ * How long it may stay up after the result while a background task is still listed and the agent says nothing more.
+ * A task that finishes can wake the agent for a later result, so this is longer; but a server the agent left running
+ * never finishes, and would otherwise hold the slot until the run's time limit.
+ */
+export const RESULT_TASKS_GRACE_MS = 3 * 60_000;
 const driving = new Set<string>();
 export const isDriving = (id: string) => driving.has(id);
 /** Running agents' "a pause was just requested" callbacks, so a request acts at once when the agent is between turns. */
@@ -384,7 +391,11 @@ async function publishSpec(ctx: Ctx) {
   // Read fresh, because approved_sha may have moved since the run started.
   const outside = ctx.ticket?.kind === 'pr' ? getTicket(ctx.ticket.id) : null;
   const vcs = vcsFor(ctx.repo);
-  const access = outside
+  // Where Workshop can't push to the head, the merge commit goes to a carry branch in the base repository.
+  const carry = outside ? carryBranch(outside, ctx.repo) : null;
+  const access = carry
+    ? await vcs.gitAccess(repoRef(ctx.repo), true)
+    : outside
     ? await vcs.gitAccessForPullRequest(repoRef(ctx.repo), { headRepo: outside.head_repo, maintainerCanModify: outside.maintainer_can_modify === 1 })
     : await vcs.gitAccess(repoRef(ctx.repo), true);
   return {
@@ -394,6 +405,7 @@ async function publishSpec(ctx: Ctx) {
       BRANCH: branchFor(ctx),
       BASE_BRANCH: ctx.repo.default_branch,
       ...(outside ? { APPROVED_SHA: outside.approved_sha ?? '' } : {}),
+      ...(carry ? { CARRY_BRANCH: carry, HEAD_REF: `refs/pull/${outside!.pr_number}/head` } : {}),
       GIT_NAME: access.name,
       GIT_EMAIL: access.email,
     },
@@ -531,6 +543,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   let trailing: NodeJS.Timeout | undefined;
   // Stops the container once the result is in, nothing is running in the background, and the rest of the output has had time to flush.
   let lingering: NodeJS.Timeout | undefined;
+  let lingeringFor = 0;
   // A new session records the limits it starts with; a re-attach keeps the ones it has.
   if (!(r.step === 'run' && r.container_id)) {
     setRun(r.id, { max_turns: agent.max_turns, timeout_min: agent.timeout_min });
@@ -545,6 +558,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     (text, replayed) => {
       const before = claude.activity;
       const hadResult = !!claude.result;
+      const lastResult = claude.result;
       const hadSkills = !!claude.skills;
       readClaudeLine(claude, text);
       if (!hadSkills && claude.skills && ctx.task) {
@@ -591,19 +605,35 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
         }
       }
       // Once the result is in and nothing the agent started is still running, stop the container: `claude -p`
-      // would otherwise wait on it. While a task is listed, a later result may replace this one, so wait.
+      // would otherwise wait on it. While a task is listed, a later result may replace this one, so wait longer,
+      // counting from the last thing the agent said: a task that wakes it starts the wait again, and one that
+      // never ends (a server left running) doesn't hold the slot.
       // Also after a re-attach: a container that never exited is still holding the slot. Once a new turn starts
       // after the result, wait for that turn's own result: stopping it mid-way would publish the stale one.
-      if (claude.result && !claude.superseded && !claude.backgroundTasks?.length) {
+      if (claude.superseded) {
+        clearTimeout(lingering);
+        lingering = undefined;
+      } else if (claude.result) {
+        const wait = claude.backgroundTasks?.length ? RESULT_TASKS_GRACE_MS : RESULT_GRACE_MS;
+        const spoke = claude.result !== lastResult || text.startsWith('{"type":"assistant"');
+        if (lingering && (wait !== lingeringFor || (spoke && wait === RESULT_TASKS_GRACE_MS))) {
+          clearTimeout(lingering);
+          lingering = undefined;
+        }
+        lingeringFor = wait;
         lingering ??= setTimeout(() => {
           const id = getRun(r.id)?.container_id;
           if (!id) return;
-          appendLog(r.id, { step: 'workshop', stream: 'stdout', text: 'Workshop stopped the container: the agent had returned its result, but Claude Code was still running.' });
+          appendLog(r.id, {
+            step: 'workshop',
+            stream: 'stdout',
+            text:
+              wait === RESULT_TASKS_GRACE_MS
+                ? 'Workshop stopped the container: the agent had returned its result, and a background command it left running never finished.'
+                : 'Workshop stopped the container: the agent had returned its result, but Claude Code was still running.',
+          });
           void ctx.env.kill(id).catch(() => {});
-        }, RESULT_GRACE_MS);
-      } else if (lingering) {
-        clearTimeout(lingering);
-        lingering = undefined;
+        }, wait);
       }
     },
     timeoutMin * 60_000,
@@ -678,6 +708,8 @@ interface Pushed {
   rescued?: string;
   /** An outside pull request: publish pushed nothing, because the branch moved or the work isn't one merge commit on the approved head. */
   refused?: 'moved' | 'shape';
+  /** An outside pull request Workshop can't push to: the carry branch the merge commit went to. */
+  carried?: string;
 }
 
 /**
@@ -982,7 +1014,19 @@ async function publishRun(ctx: Ctx) {
     }
     if (exitCode !== 0) throw new Error(`Pushing ${branch} failed (exit ${exitCode}). See the run log.`);
     // Workshop's own merge commit on top of the approved commit is approved too; a contributor's push never moves it.
-    if (t.kind === 'pr' && pushed.before && pushed.after) run('UPDATE tickets SET approved_sha = ? WHERE id = ? AND approved_sha = ?', pushed.after, t.id, pushed.before);
+    if (t.kind === 'pr' && pushed.before && pushed.after && !pushed.carried) run('UPDATE tickets SET approved_sha = ? WHERE id = ? AND approved_sha = ?', pushed.after, t.id, pushed.before);
+  }
+  if (pushed.carried) {
+    const carried = pushed.carried;
+    await step('carry', async () => {
+      const pr = await vcsFor(ctx.repo).openPullRequest(repo, {
+        branch: carried,
+        title: `${t.title} (carries #${t.number})`,
+        body: `Carries #${t.number} by @${t.author}, with its conflicts with \`${ctx.repo.default_branch}\` resolved by Workshop's Merge agent.\n\nWorkshop merges this with a merge commit, so #${t.number}'s commits land as they are and GitHub can mark it merged. Don't push to this branch: Workshop rebuilds it from the approved commit.`,
+      });
+      const stored: Carry = { branch: carried, sha: pushed.after!, pr: pr.number, url: pr.url };
+      run('UPDATE tickets SET carry = ? WHERE id = ?', JSON.stringify(stored), t.id);
+    });
   }
   if (plan.handOff) {
     await step('handoff', async () => {

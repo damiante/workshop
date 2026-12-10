@@ -646,11 +646,11 @@ export class GitHubApp implements VcsHost, TicketSource {
     }
   }
 
-  async merge(repo: RepoRef, number: number, sha?: string) {
+  async merge(repo: RepoRef, number: number, sha?: string, method: 'squash' | 'merge' = 'squash') {
     const kit = await this.kit(repo);
     try {
-      const { data } = await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', { ...split(repo), pull_number: number, merge_method: 'squash', ...(sha ? { sha } : {}) });
-      return { merged: data.merged, message: data.message };
+      const { data } = await kit.request('PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge', { ...split(repo), pull_number: number, merge_method: method, ...(sha ? { sha } : {}) });
+      return { merged: data.merged, message: data.message, ...(data.merged ? { sha: data.sha, url: `https://github.com/${repo.fullName}/commit/${data.sha}` } : {}) };
     } catch (err) {
       if ([405, 409, 422].includes(status(err) ?? 0)) return { merged: false, message: (err as Error).message };
       throw err;

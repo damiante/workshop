@@ -182,6 +182,7 @@ const schemas: Record<string, Schema> = {
     billing: ref('Billing'),
     status: ref('RunStatus'),
     queueReason: nullable(str),
+    browser: bool,
     step: nullable(str),
     summary: nullable(str),
     activity: nullable(str),
