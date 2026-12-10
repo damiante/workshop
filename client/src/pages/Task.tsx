@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router';
 import type { AgentName, Finding, RunView, TaskView } from '../../../server/src/api-types.ts';
 import { api, useApi, useNow } from '../api.ts';
 import { Markdown } from '../components/Markdown.tsx';
+import { TicketBatch } from '../components/TicketBatch.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
 import { replyBody, replyTarget } from '../reply.ts';
 import { AGENT_LABEL, clock, duration, isActive, taskState } from '../format.ts';
@@ -33,7 +34,7 @@ function Findings({ findings }: { findings: Finding[] }) {
   );
 }
 
-function RunBlock({ run, n, now }: { run: RunView; n: number; now: number }) {
+function RunBlock({ taskId, run, n, now }: { taskId: number; run: RunView; n: number; now: number }) {
   // The agent's reported outcome, once it has one: "Needs your answer" says more than the run's "Done".
   const status = taskState({ closed: false, latest: run });
   const r = run.result;
@@ -95,6 +96,7 @@ function RunBlock({ run, n, now }: { run: RunView; n: number; now: number }) {
           {run.error && <span style={{ color: 'var(--error-text)', overflowWrap: 'anywhere' }}>{run.error}</span>}
         </>
       )}
+      <TicketBatch taskId={taskId} run={run} />
     </li>
   );
 }
@@ -240,7 +242,7 @@ export function Task() {
         {t.runs.length ? (
           <ol className="list lifecycle">
             {t.runs.map((r, i) => (
-              <RunBlock key={r.id} run={r} n={i + 1} now={now} />
+              <RunBlock key={r.id} taskId={t.id} run={r} n={i + 1} now={now} />
             ))}
           </ol>
         ) : (
