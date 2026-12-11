@@ -2,8 +2,9 @@ import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router';
 import type { AgentName, TaskSummary, TasksView, TaskView } from '../../../server/src/api-types.ts';
 import { api, useApi, useNow } from '../api.ts';
-import { ErrorNote, Panel, Status } from '../components/ui.tsx';
+import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
 import { AGENT_LABEL, ago, taskState } from '../format.ts';
+import { PLANNER_SKILL, planTaskBody } from '../plan.ts';
 
 const REPO_KEY = 'workshop-task-repo';
 
@@ -89,6 +90,55 @@ function TaskTable({ tasks, now }: { tasks: TaskSummary[]; now: number }) {
   );
 }
 
+/** Plan a feature: a Task agent with the feature-planner skill and a pull request for the plan. */
+function PlanFeature({ repos, initialRepoId, onClose }: { repos: TasksView['repos']; initialRepoId: string; onClose: () => void }) {
+  const navigate = useNavigate();
+  const [repoId, setRepoId] = useState(initialRepoId);
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setProblem(null);
+    localStorage.setItem(REPO_KEY, repoId);
+    api<TaskView>('/tasks', { body: planTaskBody(Number(repoId), text) })
+      .then((task) => navigate(`/tasks/${task.id}`), (err: Error) => { setProblem(err.message); setBusy(false); });
+  };
+  return (
+    <Modal title="Plan a feature" onClose={onClose}>
+      <form className="stack" onSubmit={submit}>
+        <label className="field">
+          <span>Repository</span>
+          <select value={repoId} onChange={(e) => setRepoId(e.target.value)}>
+            {repos.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.fullName}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span>Describe the project or feature</span>
+          <textarea rows={8} value={text} onChange={(e) => setText(e.target.value)} maxLength={20_000} required autoFocus />
+        </label>
+        <p className="small muted">
+          Starts a Task agent with the feature-planner skill. It asks its questions on the task page, commits the plan to the task's branch and opens a pull request for it. You create the tickets from the task page once you approve them.
+        </p>
+        <ErrorNote error={problem} />
+        <div className="row">
+          <button type="submit" className="primary" disabled={busy || !text.trim()}>
+            {busy ? 'Starting…' : 'Start planning'}
+          </button>
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 export function Tasks() {
   const { data, error } = useApi<TasksView>('/tasks', ['tasks', 'runs', 'repos']);
   const now = useNow();
@@ -100,6 +150,7 @@ export function Tasks() {
   const [browser, setBrowser] = useState(false);
   const [skills, setSkills] = useState<string[]>([]);
   const [openPr, setOpenPr] = useState(false);
+  const [planning, setPlanning] = useState(false);
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   if (!data) return <ErrorNote error={error} />;
@@ -115,6 +166,7 @@ export function Tasks() {
       .then((task) => navigate(`/tasks/${task.id}`), (err: Error) => setProblem(err.message))
       .finally(() => setStarting(false));
   };
+  const canPlan = data.repos.length > 0 && data.skills.some((s) => s.name === PLANNER_SKILL);
   const open = data.tasks.filter((t) => !t.closed);
   const closed = data.tasks.filter((t) => t.closed);
 
@@ -122,7 +174,7 @@ export function Tasks() {
     <div className="stack">
       <h1>Tasks</h1>
       <ErrorNote error={error} />
-      <Panel title="New task">
+      <Panel title="New task" action={canPlan && <button onClick={() => setPlanning(true)}>Plan a feature</button>}>
         {data.repos.length ? (
           <form className="panel-body stack" onSubmit={start}>
             <label className="field">
@@ -178,6 +230,7 @@ export function Tasks() {
           </p>
         )}
       </Panel>
+      {planning && <PlanFeature repos={data.repos} initialRepoId={repoId} onClose={() => setPlanning(false)} />}
       <Panel title="Open tasks">{open.length ? <TaskTable tasks={open} now={now} /> : <p className="empty">No open tasks. Describe one above to start an agent.</p>}</Panel>
       {closed.length > 0 && (
         <Panel title="Closed tasks">

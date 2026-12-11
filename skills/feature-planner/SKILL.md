@@ -27,6 +27,34 @@ The extra machinery below (capability matchers, gate issues, a watcher) is for t
 
 ---
 
+## Running inside Workshop
+
+You are running inside Workshop if your prompt has a "Workshop protocol (fixed)" section and you work in `/work/repo` on a
+`workshop/task-…` branch. Then this section overrides the rest of the skill wherever they disagree. Plan quality, ticket
+sizing, the body template and `check` still apply.
+
+- **No token, no GitHub.** You have no Workshop API token and no GitHub access. Skip "Workshop settings to check", and never
+  run `publish.mjs publish` or `gates`. Use `git log`, `git grep` and the repository instead of `gh`. You can't list open
+  issues, so ask the owner which existing issues the plan builds on, and only use `"#123"` deps they give you.
+- **Questions and approvals go through `needs_info`.** Nobody answers mid-run. Where the skill says to ask or to get the
+  go-ahead (pinning the description, settling `PLAN.md`, approving the tickets), stop and return `needs_info` with the
+  questions, and put what the owner should review in the summary. Their reply arrives as the next run's instructions.
+- **Keep state on the task branch.** Write `docs/plans/<slug>/STATE.md`, `PLAN.md` and `tickets/*.json` and commit them
+  every run: the next run starts from the same branch. Read `STATE.md` first when it exists. Don't write `manifest.json`.
+- **The plan reaches the default branch through the task's pull request.** Workshop opens it when you push commits. Link
+  the plan in ticket bodies by its repository path (`docs/plans/<slug>/PLAN.md`), which works once that pull request
+  merges. Say in your final summary that the pull request should merge before the tickets are created.
+- **Handing over tickets.** Run `node <skill>/scripts/publish.mjs check docs/plans/<slug>/tickets` and show the order and
+  waves in your summary. When the owner approves, copy the ticket files (not `manifest.json`) into
+  `/work/repo/.workshop-tickets/`, don't commit that folder, and return `done`. Workshop validates the batch, and the owner
+  creates the tickets with **Create tickets** on the task page. Workshop links and releases them least dependent first, as
+  `publish` would. If the owner asks for changes later, edit `tickets/`, commit, and write the folder again.
+- **Batch limits.** Every ticket needs a non-empty `body`. At most 200 tickets of 64 KB each. No gate tickets (`"gate": true`
+  isn't supported by Workshop's batch loader). A plan that needs gates or more than 200 tickets is out of reach here: say so
+  and suggest running the skill from Claude Code outside Workshop.
+
+---
+
 ## Phase 1: Plan
 
 1. **Pin down the description with the user.** Ask only what changes the plan: the outcome, what's out of scope, and the

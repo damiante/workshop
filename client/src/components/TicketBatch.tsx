@@ -15,7 +15,7 @@ function stage(l: BatchTicketLoad | undefined, t: BatchTicket) {
   return t.deps.every((d) => l.linked?.includes(d)) ? 'Linked' : 'Created';
 }
 
-export function TicketBatch({ taskId, run }: { taskId: number | string; run: RunView }) {
+export function TicketBatch({ taskId, run, pullRequestUrl }: { taskId: number | string; run: RunView; pullRequestUrl?: string | null }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const b = run.batch;
@@ -58,6 +58,15 @@ export function TicketBatch({ taskId, run }: { taskId: number | string; run: Run
           </ul>
           <span className="small muted">Ask the agent to fix them: reply below or start another agent.</span>
         </>
+      )}
+      {pullRequestUrl && (view === 'ready' || view === 'failed') && (
+        <span className="small">
+          This task has a{' '}
+          <a href={pullRequestUrl} target="_blank" rel="noreferrer">
+            pull request
+          </a>
+          . If it isn't merged yet, merge it first: the tickets may point at files it adds, such as the plan.
+        </span>
       )}
       {view === 'ready' && (
         <div className="row">

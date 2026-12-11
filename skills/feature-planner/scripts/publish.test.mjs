@@ -1,7 +1,10 @@
-// node --test docs/skill/feature-planner/scripts/
+// node --test skills/feature-planner/scripts/publish.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { plan, requestsFor } from './publish.mjs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { loadTickets, plan, requestsFor } from './publish.mjs';
 
 const t = (id, deps = [], extra = {}) => ({ id, title: `[${id}] ${id}`, body: '', deps, labels: [], file: `${id}.json`, ...extra });
 
@@ -32,4 +35,15 @@ test('links to issues already on GitHub without creating them', () => {
   assert.deepEqual(errors, []);
   assert.deepEqual(order.map((x) => x.id), ['A', 'B']);
   assert.equal(requestsFor(order), 1 + 3 + 4);
+});
+
+test('accepts a batch written the Workshop way', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'batch-'));
+  const ticket = (id, deps, labels) => ({ id, title: `Ticket ${id}`, body: `Part of docs/plans/x/PLAN.md: ${id}`, deps, labels });
+  writeFileSync(join(dir, '02-b.json'), JSON.stringify(ticket('b', ['a', '#123'], ['workshop/size:s'])));
+  writeFileSync(join(dir, '01-a.json'), JSON.stringify(ticket('a', ['#123'], [])));
+  writeFileSync(join(dir, '03-c.json'), JSON.stringify(ticket('c', ['b'], [])));
+  const { order, errors } = plan(loadTickets(dir));
+  assert.deepEqual(errors, []);
+  assert.deepEqual(order.map((x) => x.id), ['a', 'b', 'c']);
 });

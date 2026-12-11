@@ -34,7 +34,7 @@ function Findings({ findings }: { findings: Finding[] }) {
   );
 }
 
-function RunBlock({ taskId, run, n, now }: { taskId: number; run: RunView; n: number; now: number }) {
+function RunBlock({ taskId, run, n, now, pullRequestUrl }: { taskId: number; run: RunView; n: number; now: number; pullRequestUrl?: string | null }) {
   // The agent's reported outcome, once it has one: "Needs your answer" says more than the run's "Done".
   const status = taskState({ closed: false, latest: run });
   const r = run.result;
@@ -96,7 +96,7 @@ function RunBlock({ taskId, run, n, now }: { taskId: number; run: RunView; n: nu
           {run.error && <span style={{ color: 'var(--error-text)', overflowWrap: 'anywhere' }}>{run.error}</span>}
         </>
       )}
-      <TicketBatch taskId={taskId} run={run} />
+      <TicketBatch taskId={taskId} run={run} pullRequestUrl={pullRequestUrl} />
     </li>
   );
 }
@@ -242,7 +242,7 @@ export function Task() {
         {t.runs.length ? (
           <ol className="list lifecycle">
             {t.runs.map((r, i) => (
-              <RunBlock key={r.id} taskId={t.id} run={r} n={i + 1} now={now} />
+              <RunBlock key={r.id} taskId={t.id} run={r} n={i + 1} now={now} pullRequestUrl={t.pullRequestUrl} />
             ))}
           </ol>
         ) : (

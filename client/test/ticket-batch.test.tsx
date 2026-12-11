@@ -18,7 +18,7 @@ const base: RunBatch = {
   error: null,
   waitingUntil: null,
 };
-const render = (batch: Partial<RunBatch> | null) => renderToStaticMarkup(<TicketBatch taskId={1} run={{ id: 7, batch: batch && { ...base, ...batch } } as unknown as RunView} />);
+const render = (batch: Partial<RunBatch> | null, pullRequestUrl?: string) => renderToStaticMarkup(<TicketBatch taskId={1} pullRequestUrl={pullRequestUrl} run={{ id: 7, batch: batch && { ...base, ...batch } } as unknown as RunView} />);
 const url = (n: number) => `https://github.com/o/r/issues/${n}`;
 
 describe('TicketBatch', () => {
@@ -53,6 +53,14 @@ describe('TicketBatch', () => {
     const html = render({ status: 'loaded', load: { a: { number: 11, url: url(11), released: true }, b: { number: 12, url: url(12), released: true }, c: { number: 13, url: url(13), released: true } } });
     for (const n of [11, 12, 13]) expect(html).toContain(`#${n}`);
     expect(html).toContain('Created on GitHub');
+  });
+  it('tells the owner to merge the pull request first', () => {
+    const pr = 'https://github.com/o/r/pull/9';
+    const html = render({}, pr);
+    expect(html).toContain('merge it first');
+    expect(html).toContain(`href="${pr}"`);
+    expect(render({})).not.toContain('merge it first');
+    expect(render({ status: 'loaded' }, pr)).not.toContain('merge it first');
   });
   it('renders nothing without a batch', () => {
     expect(render(null)).toBe('');
