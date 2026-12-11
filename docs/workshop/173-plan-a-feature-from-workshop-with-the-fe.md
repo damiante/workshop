@@ -78,6 +78,6 @@ None. No schema, API, OpenAPI or `api-types.ts` change: the form uses the existi
 ## Risks and open questions
 
 - **Whether the agent actually follows the skill** depends on Claude Code loading it from `/work/.claude/skills`; the explicit first line in the task body is the hedge. Not verifiable in CI.
-- **`taskProtocolText` still says "It doesn't open a pull request"** (`server/src/workflow/prompts.ts:144`), which is stale for tasks with `openPullRequest` on and may confuse the planner. Fixing it is prompt plumbing outside this ticket's files; the skill's Workshop section states that a pull request opens, which the agent will read too. Worth a `noticed` follow-up.
+- **`taskProtocolText` still says "It doesn't open a pull request"** (`server/src/workflow/prompts.ts:137`), which is stale for tasks with `openPullRequest` on and may confuse the planner. Fixing it is prompt plumbing outside this ticket's files; the skill's Workshop section states that a pull request opens, which the agent will read too. Worth a `noticed` follow-up.
 - **The merge-first note can't tell an open pull request from a merged one** (see Approach 4). Acceptable for now; it is worded conditionally.
 - The skill's long `description` shows under the New task form's Skills checkboxes; it's one line of muted text, so fine, but check it wraps at 390px.
