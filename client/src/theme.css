@@ -1326,3 +1326,29 @@ a.turn-no:hover {
     margin-top: 4px;
   }
 }
+
+.batch-tickets {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.batch-tickets > li {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 6px 10px;
+  overflow-wrap: anywhere;
+}
+.batch-tickets summary {
+  cursor: pointer;
+  padding: 4px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.batch-tickets .batch-body {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
