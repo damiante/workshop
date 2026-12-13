@@ -50,7 +50,7 @@ import {
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
 import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
-import { BLOCKING_AGENTS, isLarge, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
+import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
@@ -776,6 +776,16 @@ const mayRaise = (repo: RepoRow, t: TicketRow, agent: AgentName) => Boolean(repo
 const mayRaiseBlockers = (repo: RepoRow, t: TicketRow, agent: AgentName) =>
   Boolean(repo.raise_tickets) && (agent === 'classifier' || BLOCKING_AGENTS.includes(agent)) && !labelsOf(t).includes(label.raised);
 
+/** Raises a warning for each environment problem the agent reported. Repeats of one stay a single alert until acknowledged. */
+function raiseHarnessProblems(ctx: Ctx, t: TicketRow, result: AgentResult) {
+  const problems = (result as WorkResult).harness_problems ?? [];
+  for (const p of problems.slice(0, MAX_HARNESS_PROBLEMS)) {
+    const detail = p.detail?.trim() ? ` ${p.detail.trim()}` : '';
+    const message = `${AGENT_INFO[ctx.run.agent].label} agent on #${t.number} in ${ctx.repo.full_name} reported a ${p.kind} problem: ${p.what.trim()}.${detail}`;
+    raiseAlert('warning', 'harness-problem', message, `${p.kind}:${p.what.trim().toLowerCase()}`);
+  }
+}
+
 /**
  * Opens a ticket for each thing the agent noticed outside its ticket, and returns the ones this run opened.
  * Each is recorded as soon as it exists, so a publish retried after a GitHub failure doesn't open it twice; one
@@ -1114,6 +1124,11 @@ async function publishRun(ctx: Ctx) {
   }
   if (plan.deleteBranch) await vcs.deleteBranch(repo, plan.deleteBranch).catch((err) => warn(r.id, `Workshop couldn't delete ${plan.deleteBranch}: ${(err as Error).message}`));
   if (plan.clearRescue) run('UPDATE tickets SET rescue = NULL WHERE id = ?', t.id);
+  try {
+    raiseHarnessProblems(ctx, t, result);
+  } catch (err) {
+    warn(r.id, `Workshop couldn't raise an alert for the harness problems: ${(err as Error).message}`);
+  }
   const raised = await raiseNoticed(ctx, t, result);
   await step('labels', () => editLabels(t, plan.add, [...plan.remove, label.running]));
   const comment = [plan.comment, partsLine, blockersLine(made), raisedLine(raised)].filter(Boolean).join('\n\n');

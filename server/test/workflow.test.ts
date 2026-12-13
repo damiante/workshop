@@ -942,6 +942,14 @@ describe('code review', () => {
     expect(schemaFor('implement', { noticed: true })).toHaveProperty('properties.noticed.items.required', ['title', 'body']);
     expect(schemaFor('code-review', { noticed: true })).toHaveProperty('properties.findings');
     expect(schemaFor('classifier', { noticed: true })).not.toHaveProperty('properties.noticed');
+    expect(schemaFor('classifier')).not.toHaveProperty('properties.harness_problems');
+    expect(schemaFor('code-review')).toHaveProperty('properties.harness_problems.maxItems', 5);
+    const ok = { outcome: 'done', summary: 's' };
+    const hp = { kind: 'image', what: 'git' };
+    expect(parseResult('implement', { ...ok, harness_problems: [{ ...hp, detail: 'd' }] })).toMatchObject({ harness_problems: [hp] });
+    for (const bad of [[{ ...hp, kind: 'other' }], [{ ...hp, what: 'x'.repeat(201) }], [{ ...hp, detail: 'x'.repeat(1001) }], [{ kind: 'image' }], Array(6).fill(hp), 'git']) {
+      expect(parseResult('implement', { ...ok, harness_problems: bad })).toMatch(/harness_problems must be/);
+    }
     expect(parseResult('implement', { outcome: 'done', summary: 's', noticed: [{ title: 't', body: 'b' }] })).toMatchObject({ noticed: [{ title: 't' }] });
     expect(parseResult('implement', { outcome: 'done', summary: 's', noticed: [{ title: 't' }] })).toBe('noticed must be a list of { title, body }.');
   });

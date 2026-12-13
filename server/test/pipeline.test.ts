@@ -3978,6 +3978,40 @@ describe('tickets for what agents notice', () => {
   });
 });
 
+describe('harness problems', () => {
+  const problems = [{ kind: 'missing-tool', what: 'ripgrep', detail: 'rg: command not found' }];
+  const env = (hp: unknown) => new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.', harness_problems: hp })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+  const alerts = () => all<{ message: string; level: string }>("SELECT message, level FROM alerts WHERE kind = 'harness-problem' AND ack_at IS NULL");
+
+  afterEach(() => run("DELETE FROM alerts WHERE kind = 'harness-problem'"));
+
+  it('raises one warning, and a repeat raises none while it is unacknowledged', async () => {
+    fake.env = env(problems);
+    expect((await settle(go())).status).toBe('succeeded');
+    expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 3, [label.stage('code-review')], [label.stage('implement'), label.running]);
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]).toMatchObject({ level: 'warning', message: expect.stringContaining('missing-tool problem: ripgrep') });
+    expect(alerts()[0].message).toContain('#3');
+    expect(alerts()[0].message).toContain('Implementation');
+
+    run('DELETE FROM runs');
+    run("UPDATE tickets SET labels = ? WHERE id = 1", JSON.stringify([label.size('s'), label.stage('implement')]));
+    fake.env = env([{ ...problems[0], what: 'Ripgrep' }]);
+    expect((await settle(go())).status).toBe('succeeded');
+    expect(alerts()).toHaveLength(1);
+    expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 3, [label.stage('code-review')], [label.stage('implement'), label.running]);
+  });
+
+  it('offers the field in the schema and the rules', async () => {
+    fake.env = env([]);
+    await settle(go());
+    const started = fake.env.started.find((s: { cmd?: string[] }) => s.cmd?.[0] === 'run')!.files!;
+    expect(JSON.parse(String(started['.workshop/schema.json'])).properties.harness_problems).toMatchObject({ type: 'array' });
+    expect(String(started['.workshop/system.md'])).toContain('"harness_problems"');
+    expect(alerts()).toHaveLength(0);
+  });
+});
+
 describe('raising blockers', () => {
   const prerequisite = { title: 'Save outcome modifiers', body: 'The engine needs a hook that changes a save outcome.' };
   const file = (e: InstanceType<typeof FakeEnv>, name: string) => String(e.started.find((s) => s.cmd?.[0] === 'run')!.files![name]);
