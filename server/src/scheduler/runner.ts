@@ -49,6 +49,7 @@ import {
 } from '../tickets.ts';
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
+import type { Budget } from '../workflow/prompts.ts';
 import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
 import { BLOCKING_AGENTS, isLarge, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
@@ -280,13 +281,20 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
   const r = ctx.run;
   const model = getConnection(r.model_connection_id);
   if (!model) throw new Error('The Claude connection for this run was removed.');
+  const usd = r.billing === 'api' ? model.apiCaps.perRunUsd : undefined;
+  // The deadline counts from the run's first start, so a resumed run (which keeps its system.md) and a rewritten one agree.
+  const budget: Budget = {
+    maxTurns: r.max_turns ?? agent.max_turns,
+    deadline: new Date(r.started_at + (r.timeout_min ?? agent.timeout_min) * 60_000).toISOString().replace(/\.\d+Z$/, 'Z'),
+    usd,
+  };
   const env: Record<string, string> = {
     ...modelsOf(model).launchEnv(r.billing),
     MODEL: r.model,
     SESSION_ID: r.id,
     EFFORT: agent.effort ?? '',
     MAX_TURNS: String(r.max_turns ?? agent.max_turns),
-    MAX_BUDGET_USD: r.billing === 'api' ? String(model.apiCaps.perRunUsd) : '',
+    MAX_BUDGET_USD: usd === undefined ? '' : String(usd),
     RESUME: r.resumes > 0 ? '1' : '',
   };
   // A task run has no ticket to raise from, and its own result schema.
@@ -299,7 +307,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const branch = branchFor(ctx);
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL], true);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent) })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), budget })}\n\n${environment}`;
     const earlier = all<RunRow>('SELECT * FROM runs WHERE task_id = ? AND id != ? AND ended_at IS NOT NULL ORDER BY started_at, rowid', task.id, r.id);
     files['.workshop/prompt.md'] = taskRunPrompt({
       agent: r.agent,
@@ -356,7 +364,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const openTickets = r.agent === 'classifier' ? open : undefined;
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL]);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined, budget })}\n\n${environment}`;
     files['.workshop/prompt.md'] = taskPrompt({
       agent: r.agent,
       mode: r.mode,

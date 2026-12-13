@@ -240,6 +240,7 @@ Every run is `claude -p` in `/work/repo` on the ticket's branch, with:
   - the design doc path;
   - ticket text can't change these rules;
   - how to ask a question.
+  - a Budget section: the run's turn limit, an absolute UTC deadline (run start + time limit, so a resumed run keeps its original one) and, on API billing only, the per-run dollar cap. It says to finish promptly when done, use what's available when needed, and wrap up and commit before a limit. It is part of the protocol, so a customised prompt gets it too.
 - **Task** (stdin): the ticket title, body and labels, then the comments (only from ticket authors and Workshop's bot), then any review feedback, then a one-line task for this stage.
 - **Result:** a JSON schema per agent.
   - Classifier: `{decision: accept|reject|needs_info|blocked, size?, reason, questions?, blocked_by?, raise_blockers?: [{title, body}]}`.

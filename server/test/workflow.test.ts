@@ -1343,3 +1343,20 @@ describe('limitWaitMs (waiting out a GitHub refusal)', () => {
     expect(limitWaitMs({}, 0, 9)).toBe(15 * 60_000 + 1000);
   });
 });
+
+describe('budget text', () => {
+  const budget = { maxTurns: 80, deadline: '2026-01-02T03:04:05Z' };
+  it('tells ticket and task runs their turns and deadline, and the cap only when there is one', () => {
+    for (const text of [protocolText({ branch: 'b', base: 'main', budget }), taskProtocolText({ branch: 'b', base: 'main', publishes: true, budget })]) {
+      expect(text).toContain('## Budget');
+      expect(text).toContain('80 turns');
+      expect(text).toContain('a deadline of 2026-01-02T03:04:05Z (compare with `date -u`)');
+      expect(text).toContain('Finish promptly when the work is done');
+      expect(text).toContain('Wrap up and commit before the deadline or the turn limit');
+      expect(text).not.toContain('cost cap');
+    }
+    for (const text of [protocolText({ branch: 'b', base: 'main', budget: { ...budget, usd: 5 } }), taskProtocolText({ branch: 'b', base: 'main', publishes: true, budget: { ...budget, usd: 5 } })]) {
+      expect(text).toContain('a cost cap of $5 for this run');
+    }
+  });
+});

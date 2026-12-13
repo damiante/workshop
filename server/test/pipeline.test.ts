@@ -703,6 +703,41 @@ describe('runner', () => {
       }
     });
 
+    it("writes the run's real limits and deadline into system.md, with the cap only on API billing", async () => {
+      setApiCaps(ids.model, { perRunUsd: 2.5, dailyUsd: 20 });
+      try {
+        const system = async (billing: 'api' | 'subscription') => {
+          const { env } = killable([DONE]);
+          fake.env = env;
+          const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing })!;
+          await settle(id);
+          const r = getRun(id)!;
+          const text = env.spec('run')!.files!['.workshop/system.md'] as string;
+          expect(text).toContain(`${r.max_turns} turns`);
+          expect(text).toContain(`a deadline of ${new Date(r.started_at + r.timeout_min! * 60_000).toISOString().replace(/\.\d+Z$/, 'Z')} (compare`);
+          return text;
+        };
+        expect(await system('api')).toContain('a cost cap of $2.5 for this run');
+        expect(await system('subscription')).not.toContain('cost cap');
+      } finally {
+        setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 20 });
+      }
+    });
+
+    it('keeps the budget when the agent prompt is customised', async () => {
+      updateAgent('implement', { prompt: 'Be brief.' });
+      try {
+        const { env } = killable([DONE]);
+        fake.env = env;
+        await settle(go());
+        const text = env.spec('run')!.files!['.workshop/system.md'] as string;
+        expect(text).toContain('Be brief.');
+        expect(text).toContain('## Budget');
+      } finally {
+        updateAgent('implement', { prompt: '' });
+      }
+    });
+
     it('stops anyway after the grace period when a tool call stays open', async () => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       try {
