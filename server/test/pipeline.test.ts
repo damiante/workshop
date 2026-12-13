@@ -1495,6 +1495,39 @@ describe('runner', () => {
     expect(fake.tickets.setLabels).toHaveBeenCalledWith(expect.anything(), 3, [label.size('m'), label.stage('design')], [label.running]);
     expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('sized this ticket **M**'));
   });
+
+  describe('pipeline shape', () => {
+    const shape = () => one<{ pipeline_shape: string | null }>('SELECT pipeline_shape FROM tickets WHERE id = 1')!.pipeline_shape;
+    beforeEach(() => {
+      run("UPDATE tickets SET pipeline_shape = NULL, pr_number = NULL WHERE id = 1");
+      run("UPDATE repos SET pipeline_shape = 'staged'");
+    });
+    const classify = async (res: object, mode?: 'delta') => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result(res)] });
+      expect((await settle(go('classifier', mode))).status).toBe('succeeded');
+    };
+
+    it("is copied onto the ticket when it's accepted, and a later setting change leaves it alone", async () => {
+      run("UPDATE tickets SET labels = '[]' WHERE id = 1");
+      run("UPDATE repos SET pipeline_shape = 'build'");
+      await classify({ decision: 'accept', size: 'm', reason: 'Touches the theme system.' });
+      expect(shape()).toBe('build');
+      run("UPDATE repos SET pipeline_shape = 'staged'");
+      expect(shape()).toBe('build');
+      run('UPDATE tickets SET pr_number = 7, labels = ? WHERE id = 1', JSON.stringify([label.size('s'), label.stage('reclassify')]));
+      await classify({ decision: 'accept', size: 's', reason: 'Small change.' }, 'delta');
+      expect(shape()).toBe('build');
+    });
+
+    it('fills a missing shape when changes are re-sized, and stays empty when the ticket is not accepted', async () => {
+      run("UPDATE tickets SET labels = '[]' WHERE id = 1");
+      await classify({ decision: 'reject', reason: 'Not code.' });
+      expect(shape()).toBeNull();
+      run('UPDATE tickets SET pr_number = 7, labels = ? WHERE id = 1', JSON.stringify([label.size('s'), label.stage('reclassify')]));
+      await classify({ decision: 'accept', size: 's', reason: 'Small change.' }, 'delta');
+      expect(shape()).toBe('staged');
+    });
+  });
 });
 
 /** Waits until a run has put off publishing after a GitHub failure and is no longer being driven. */

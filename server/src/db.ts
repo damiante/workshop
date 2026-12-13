@@ -490,6 +490,11 @@ export const MIGRATIONS = [
   ALTER TABLE run_batches ADD COLUMN load_error TEXT;                          -- why the last load stopped
   ALTER TABLE run_batches ADD COLUMN load_wait_until INTEGER;                  -- set while waiting for GitHub's limits
   `,
+  `
+  -- How a ticket is built (#229): staged (design, implementation) or build (one Build agent).
+  ALTER TABLE repos ADD COLUMN pipeline_shape TEXT NOT NULL DEFAULT 'staged';
+  ALTER TABLE tickets ADD COLUMN pipeline_shape TEXT; -- the repository's shape when the Classifier accepted it; null on older rows means staged
+  `,
 ];
 
 export let db: DatabaseSync;

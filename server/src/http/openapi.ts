@@ -305,6 +305,7 @@ const schemas: Record<string, Schema> = {
     state: enumOf('open', 'closed'),
     labels: array(str),
     size: nullable(ref('Size')),
+    pipelineShape: { ...nullable(enumOf('staged', 'build')), description: 'How this ticket is built, fixed when it was classified; null until then.' },
     stage: nullable(ref('Stage')),
     needsInfo: bool,
     skipped: bool,
