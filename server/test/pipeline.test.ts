@@ -18,7 +18,7 @@ vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   modelsOf: (c: unknown) => fake.modelsFor?.(c) ?? fake.models,
 }));
 
-const { seedAgents, updateAgent } = await import('../src/agents.ts');
+const { seedAgents, updateAgent, getAgent } = await import('../src/agents.ts');
 const { allowanceOf, closeWeeks, forgetRates, recordLimit, recordProbe } = await import('../src/allowance.ts');
 const { allowanceBlock } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
@@ -5481,10 +5481,10 @@ describe('tasks', () => {
   const pushed = (report: object, res = done()) => ({ prepare: ['ok'], run: [RATE, res], publish: [line(report)] });
   const fresh = () => recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
   const logOf = (id: string) => readLog(id).filter((e) => e.step === 'workshop').map((e) => e.text);
-  const create = (p: { agent?: AgentName; browser?: boolean; openPr?: boolean; skills?: string[] } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, openPullRequest: p.openPr ?? false, skills: p.skills ?? [] });
+  const create = (p: { agent?: AgentName; browser?: boolean; openPr?: boolean; skills?: string[]; model?: string } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, openPullRequest: p.openPr ?? false, skills: p.skills ?? [], model: p.model ?? null });
   const runsOf = (taskId: number) => all<{ id: string }>('SELECT id FROM runs WHERE task_id = ? ORDER BY started_at, rowid', taskId).map((r) => r.id);
   const setLimitsSlots = (slots: number) => run("UPDATE connections SET config = json_set(config, '$.slots', ?) WHERE id = ?", slots, ids.env);
-  const follow = (taskId: number, agent: AgentName, prompt: string | null = null, browser = false) => startTaskRun({ task: getTask(taskId)!, agent, prompt, browser });
+  const follow = (taskId: number, agent: AgentName, prompt: string | null = null, browser = false, model: string | null = null) => startTaskRun({ task: getTask(taskId)!, agent, prompt, browser, model });
 
   beforeEach(() => {
     setConnectionStatus(ids.env, 'ok');
@@ -6056,6 +6056,39 @@ describe('tasks', () => {
       }
     });
 
+    it("runs on the model chosen at launch, and keeps the agent's own when none is", async () => {
+      fake.env = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      const chosen = await create({ model: 'claude-sonnet-5-5' });
+      expect(getRun(runsOf(chosen)[0])).toMatchObject({ model: 'claude-sonnet-5-5', model_choice: 'claude-sonnet-5-5' });
+      expect(getAgent('task').model).toBe('claude-opus-5-5');
+      await settle(runsOf(chosen)[0]);
+      fake.env = new FakeEnv(pushed({ before: '', after: 'b', ahead: 0 }));
+      const plain = await create();
+      expect(getRun(runsOf(plain)[0])).toMatchObject({ model: 'claude-opus-5-5', model_choice: null });
+      await settle(runsOf(plain)[0]);
+    });
+
+    it('keeps the chosen model when a queued run starts', async () => {
+      hang();
+      const first = await create();
+      const second = await create({ model: 'claude-sonnet-5-5' });
+      const [queuedId] = runsOf(second);
+      expect(getRun(queuedId)).toMatchObject({ status: 'queued', model: 'claude-sonnet-5-5', model_choice: 'claude-sonnet-5-5' });
+      await stopRun(runsOf(first)[0], 'Stopped from Workshop.', false);
+      allocate(getSettings(), Date.now());
+      expect(getRun(queuedId)).toMatchObject({ status: 'starting', model: 'claude-sonnet-5-5', model_choice: 'claude-sonnet-5-5' });
+      run("UPDATE runs SET status = 'cancelled' WHERE task_id = ?", second);
+    });
+
+    it('refuses a chosen model the agent\'s billing has no connection for', async () => {
+      updateAgent('task', { billing: 'api' });
+      try {
+        await expect(create({ model: 'claude-sonnet-5-5' })).rejects.toThrow(/No connection with an API key offers claude-sonnet-5-5/);
+      } finally {
+        updateAgent('task', { billing: 'subscription' });
+      }
+    });
+
     it('counts a queued run as active, and cancelling it frees the task', async () => {
       hang();
       const first = await create();
@@ -6143,7 +6176,7 @@ describe('tasks', () => {
     });
 
     it('refuses an unknown repository and agents that are not for tasks', async () => {
-      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false, skills: [] })).rejects.toThrow('Repository not found.');
+      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false, skills: [], model: null })).rejects.toThrow('Repository not found.');
       await expect(create({ agent: 'classifier' })).rejects.toThrow('Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.');
     });
 

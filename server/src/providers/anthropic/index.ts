@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { Billing, ProviderInfo, UsageWindow } from '../../api-types.ts';
 import type { ModelInfo, ModelProvider } from '../types.ts';
+import { classOf } from '../openai/index.ts';
 
 export interface AnthropicConfig {
   /** Comma-separated extra model IDs. */
@@ -12,6 +13,7 @@ export interface AnthropicSecret {
   apiKey?: string;
 }
 
+/** Oldest and smallest first, newest and largest last: `byQuality` reads the order, so keep new models at the end. */
 export const KNOWN_MODELS: ModelInfo[] = [
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
   { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
@@ -19,6 +21,19 @@ export const KNOWN_MODELS: ModelInfo[] = [
   { id: 'claude-fable-5-1', label: 'Claude Fable 5.1' },
   { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
 ];
+
+/** Model ids best first: large before standard before small, newest first within a class, custom ids after the known ones. */
+export function byQuality(ids: string[]): string[] {
+  const rank = ['large', 'standard', 'small'];
+  const key = (id: string) => {
+    const at = KNOWN_MODELS.findIndex((m) => m.id === id);
+    return [rank.indexOf(classOf(id)), at < 0 ? 1 : 0, at < 0 ? 0 : -at];
+  };
+  return ids
+    .map((id, i) => ({ id, i, k: key(id) }))
+    .sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.i - b.i)
+    .map((x) => x.id);
+}
 
 export const anthropicInfo: ProviderInfo = {
   id: 'anthropic',

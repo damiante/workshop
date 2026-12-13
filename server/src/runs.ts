@@ -16,6 +16,8 @@ export interface RunRow {
   prompt: string | null;
   /** A task run that asked for the browser image (0 or 1). */
   browser: number;
+  /** The model chosen when a task run was started (#224); null uses the agent's own. */
+  model_choice: string | null;
   agent: AgentName;
   mode: 'normal' | 'delta';
   attempt: number;
@@ -132,6 +134,7 @@ export function toView(r: ViewRow): RunView {
     status: r.status,
     queueReason: r.queue_reason,
     browser: r.browser === 1,
+    modelChoice: r.model_choice,
     step: r.step,
     summary: r.summary,
     activity: activity.get(r.id) ?? null,

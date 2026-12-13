@@ -201,7 +201,7 @@ async function refreshOnce() {
 /** Starts queued task runs, oldest first and ahead of tickets, and keeps the reason of those still waiting current. */
 function startQueuedRuns() {
   for (const r of all<RunRow>("SELECT * FROM runs WHERE status = 'queued' ORDER BY started_at, rowid")) {
-    const gate = taskGate(r.agent, getRepo(r.repo_id)!, Boolean(r.browser));
+    const gate = taskGate(r.agent, getRepo(r.repo_id)!, Boolean(r.browser), r.model_choice);
     if (!gate.blockedBy) {
       startQueued(r.id, { environmentId: gate.hostId!, size: gate.size, slot: gate.slot!, modelConnectionId: gate.modelConnectionId!, model: gate.model!, billing: gate.billing });
       continue;
@@ -699,28 +699,30 @@ interface Gate {
  * order that can run it, the API cap or a subscription's allowance. Hosts aren't part of it: they're placed after
  * every candidate is known. Returns the first reason the agent waits, if any.
  */
-function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spentToday: (connectionId: number) => number): Gate {
+function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spentToday: (connectionId: number) => number, chosen: string | null = null): Gate {
   const cls = getAgent(agent);
   const name = AGENT_INFO[agent].label;
   const billing = cls.billing;
-  if (!cls.model) return { blockedBy: `Choose a model for ${name} on the Agents page`, modelConnectionId: null, model: cls.model, billing };
+  // A task run may name its model; otherwise the agent class's own.
+  const want = chosen ?? cls.model;
+  if (!want) return { blockedBy: `Choose a model for ${name} on the Agents page`, modelConnectionId: null, model: want, billing };
   // The agent names only a model: the connection is the first in your order that can run it.
   let useConnection: { id: number } | null = null;
-  let model: string | null = cls.model;
+  let model: string | null = want;
   let blockedBy: string | null = null;
   if (billing === 'api') {
-    const pick = apiConnectionFor(cls.model, spentToday);
+    const pick = apiConnectionFor(want, spentToday);
     useConnection = pick ? { id: pick.id } : null;
-    blockedBy = pick ? pick.block : `No connection with an API key offers ${cls.model} for ${name}. Add a key on the Connections page`;
+    blockedBy = pick ? pick.block : `No connection with an API key offers ${want} for ${name}. Add a key on the Connections page`;
   } else {
     // Your subscriptions in your order, whoever provides them: the first that can take this run does, on its
     // own model of the same class as the agent's.
-    const pick = pickSubscription(offering(subs, cls.model, agent));
+    const pick = pickSubscription(offering(subs, want, agent));
     if (pick) {
       useConnection = { id: pick.id };
       blockedBy = pick.block;
-      model = subs.find((c) => c.id === pick.id)?.pair?.(cls.model) ?? cls.model;
-    } else if (subs.length) blockedBy = `No Claude subscription that isn't paused offers ${cls.model}. Resume one on the Connections page`;
+      model = subs.find((c) => c.id === pick.id)?.pair?.(want) ?? want;
+    } else if (subs.length) blockedBy = `No Claude subscription that isn't paused offers ${want}. Resume one on the Connections page`;
     else if (listConnections('model').some((c) => modelsOf(c).billing().includes('subscription'))) blockedBy = 'Every Claude subscription is paused. Resume one on the Connections page';
     else blockedBy = `No connection has a subscription token for ${name}. Add one on the Connections page`;
   }
@@ -732,12 +734,12 @@ function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spe
  * slot placed the way Start now places a ticket. The operation mode and hours never hold a task run: you started it.
  * A ticket the scheduler would start meanwhile keep the larger slots they could use, as they do from each other.
  */
-function taskGate(agent: AgentName, repo: RepoRow, browser: boolean): Gate & { hostId: number | null; size: AgentSize; slot: AgentSize | null; queueable: boolean } {
+function taskGate(agent: AgentName, repo: RepoRow, browser: boolean, model: string | null): Gate & { hostId: number | null; size: AgentSize; slot: AgentSize | null; queueable: boolean } {
   const s = getSettings();
   const now = Date.now();
   // On a task the browser flag alone picks the browser image (and so a large slot), whatever the agent.
   const size = agentSize('task', parseLabels([]), browser);
-  const gate = agentGate(agent, subscriptions(s, now), (id) => apiSpendSince(startOfDay(now, s.timezone), id));
+  const gate = agentGate(agent, subscriptions(s, now), (id) => apiSpendSince(startOfDay(now, s.timezone), id), model);
   let { blockedBy } = gate;
   // Reasons that clear by themselves: a connection's allowance or cap, GitHub's rate limit, a busy host.
   let queueable = blockedBy !== null && gate.modelConnectionId !== null;
@@ -768,8 +770,8 @@ export const MAX_TASK_PROMPT = 20_000;
  * The gates for an agent on a task, now. A closed gate refuses it (409) unless it only waits for a slot or a limit to reset; then the run is queued. A stale allowance
  * reading is read again first, so an idle instance doesn't refuse with "Checking allowance".
  */
-async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean) {
-  let gate = taskGate(agent, repo, browser);
+async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean, model: string | null) {
+  let gate = taskGate(agent, repo, browser, model);
   if (gate.blockedBy === 'Checking allowance' && gate.modelConnectionId) {
     try {
       // A check already running (the tick's, or Refresh) is shared, so this waits for it rather than refusing meanwhile.
@@ -777,7 +779,7 @@ async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean) {
     } catch (err) {
       throw new HttpError(409, `Can't start the agent yet: Workshop couldn't read your Claude usage (${(err as Error).message.replace(/\.+$/, '')}).`);
     }
-    gate = taskGate(agent, repo, browser);
+    gate = taskGate(agent, repo, browser, model);
   }
   check(!gate.blockedBy || gate.queueable, `Can't start the agent yet: ${gate.blockedBy}.`, 409);
   return gate;
@@ -788,18 +790,18 @@ async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean) {
  * at a time per task. When it only waits for a host slot or a limit to reset, the run is queued instead and the
  * allocation pass starts it. Returns the run id.
  */
-export async function startTaskRun(p: { task: TaskRow; agent: AgentName; prompt: string | null; browser: boolean }): Promise<string> {
+export async function startTaskRun(p: { task: TaskRow; agent: AgentName; prompt: string | null; browser: boolean; model: string | null }): Promise<string> {
   check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
   check(!p.task.closed_at, 'Reopen this task to start another agent.', 409);
   check(!activeTaskRunId(p.task.id), 'An agent is already working on this task.', 409);
   const repo = getRepo(p.task.repo_id)!;
-  const gate = await openTaskGate(p.agent, repo, p.browser);
+  const gate = await openTaskGate(p.agent, repo, p.browser, p.model);
   // The gate may have waited, and the task may have been closed meanwhile. No await from here to the insert,
   // so closing the task can't miss the new run.
   const task = getTask(p.task.id);
   check(task && !task.closed_at, 'Reopen this task to start another agent.', 409);
   const id = gate.blockedBy
-    ? queueRun({ taskId: task.id, repoId: task.repo_id, prompt: p.prompt, browser: p.browser, agent: p.agent, size: gate.size, model: gate.model!, billing: gate.billing, reason: gate.blockedBy })
+    ? queueRun({ taskId: task.id, repoId: task.repo_id, prompt: p.prompt, browser: p.browser, agent: p.agent, size: gate.size, model: gate.model!, modelChoice: p.model, billing: gate.billing, reason: gate.blockedBy })
     : launch({
     ticketId: null,
     taskId: task.id,
@@ -814,6 +816,7 @@ export async function startTaskRun(p: { task: TaskRow; agent: AgentName; prompt:
     slot: gate.slot!,
     modelConnectionId: gate.modelConnectionId!,
     model: gate.model!,
+    modelChoice: p.model,
     billing: gate.billing,
   });
   check(id, 'An agent is already working on this task.', 409);
@@ -826,14 +829,14 @@ export const TASK_AGENT_ERROR = `Choose one of these agents: ${TASK_AGENTS.map((
  * Creates a task on a repository and starts its first agent. The gate is checked before anything is stored,
  * so a refusal leaves no task behind. The first run may come back queued. Returns the task id.
  */
-export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean; openPullRequest: boolean; skills: string[] }): Promise<number> {
+export async function newTask(p: { repoId: number; title: string; body: string; agent: AgentName; browser: boolean; openPullRequest: boolean; skills: string[]; model: string | null }): Promise<number> {
   const repo = getRepo(p.repoId);
   check(repo, 'Repository not found.', 404);
   check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
-  await openTaskGate(p.agent, repo, p.browser);
+  await openTaskGate(p.agent, repo, p.browser, p.model);
   const task = createTask({ repoId: repo.id, title: p.title, body: p.body, openPr: p.openPullRequest, skills: p.skills });
   try {
-    await startTaskRun({ task, agent: p.agent, prompt: null, browser: p.browser });
+    await startTaskRun({ task, agent: p.agent, prompt: null, browser: p.browser, model: p.model });
   } catch (err) {
     deleteTask(task.id);
     throw err;

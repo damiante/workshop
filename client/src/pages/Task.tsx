@@ -7,7 +7,7 @@ import { TicketBatch } from '../components/TicketBatch.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
 import { replyBody, replyTarget } from '../reply.ts';
 import { AGENT_LABEL, clock, duration, isActive, taskState } from '../format.ts';
-import { AgentSelect, BrowserBox, PullRequestBox } from './Tasks.tsx';
+import { AgentSelect, BrowserBox, ModelSelect, PullRequestBox, useModelChoice } from './Tasks.tsx';
 
 const SEVERITY: Record<Finding['severity'], string> = { severe: 'Severe', moderate: 'Moderate', minor: 'Minor' };
 
@@ -135,6 +135,7 @@ function StartAgent({ task, agents }: { task: TaskView; agents: AgentName[] }) {
   const [agent, setAgent] = useState<AgentName | null>(null);
   const [prompt, setPrompt] = useState('');
   const [browser, setBrowser] = useState(false);
+  const model = useModelChoice();
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const chosen = agent ?? task.latest?.agent ?? 'task';
@@ -145,13 +146,14 @@ function StartAgent({ task, agents }: { task: TaskView; agents: AgentName[] }) {
     e.preventDefault();
     setStarting(true);
     setProblem(null);
-    api<RunView>(`/tasks/${task.id}/runs`, { body: { agent: chosen, prompt, browser } })
+    api<RunView>(`/tasks/${task.id}/runs`, { body: { agent: chosen, prompt, browser, model: model.value } })
       .then(() => setPrompt(''), (err: Error) => setProblem(err.message))
       .finally(() => setStarting(false));
   };
   return (
     <form className="panel-body stack" onSubmit={start}>
       <AgentSelect agents={agents} value={chosen} onChange={setAgent} />
+      <ModelSelect {...model} onChange={model.setPicked} />
       <label className="field">
         <span>Instructions (optional)</span>
         <textarea rows={5} value={prompt} onChange={(e) => setPrompt(e.target.value)} maxLength={20_000} placeholder="Answer the questions above, or say what to do next" />

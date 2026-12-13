@@ -490,6 +490,9 @@ export const MIGRATIONS = [
   ALTER TABLE run_batches ADD COLUMN load_error TEXT;                          -- why the last load stopped
   ALTER TABLE run_batches ADD COLUMN load_wait_until INTEGER;                  -- set while waiting for GitHub's limits
   `,
+  `
+  ALTER TABLE runs ADD COLUMN model_choice TEXT; -- a task run's model chosen at launch (#224); null uses the agent's own
+  `,
 ];
 
 export let db: DatabaseSync;
