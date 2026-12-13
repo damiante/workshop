@@ -4002,6 +4002,14 @@ describe('harness problems', () => {
     expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 3, [label.stage('code-review')], [label.stage('implement'), label.running]);
   });
 
+  it('raises the alert even when the run fails', async () => {
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'failed', summary: 'No toolchain.', harness_problems: problems })] });
+    const done = await settle(go());
+    expect(done.status).toBe('failed');
+    expect(done.summary ?? done.error).toContain('No toolchain.');
+    expect(alerts()).toHaveLength(1);
+  });
+
   it('offers the field in the schema and the rules', async () => {
     fake.env = env([]);
     await settle(go());

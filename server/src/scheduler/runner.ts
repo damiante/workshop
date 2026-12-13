@@ -695,6 +695,12 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   if (typeof parsed === 'string') throw new Error(`The agent's result was invalid: ${parsed}`);
   await copyBackMedia(ctx, parsed);
   await copyBackBatch(ctx);
+  // Raised before publishing, so a run that then fails (or can't publish) still reports its environment problems.
+  try {
+    raiseHarnessProblems(ctx, parsed);
+  } catch (err) {
+    warn(r.id, `Workshop couldn't raise an alert for the harness problems: ${(err as Error).message}`);
+  }
   setRun(r.id, { status: 'publishing', step: null, container_id: null, result: JSON.stringify(parsed), summary: summarize(parsed), pause_requested_at: null });
   return true;
 }
@@ -777,11 +783,11 @@ const mayRaiseBlockers = (repo: RepoRow, t: TicketRow, agent: AgentName) =>
   Boolean(repo.raise_tickets) && (agent === 'classifier' || BLOCKING_AGENTS.includes(agent)) && !labelsOf(t).includes(label.raised);
 
 /** Raises a warning for each environment problem the agent reported. Repeats of one stay a single alert until acknowledged. */
-function raiseHarnessProblems(ctx: Ctx, t: TicketRow, result: AgentResult) {
+function raiseHarnessProblems(ctx: Ctx, result: AgentResult) {
   const problems = (result as WorkResult).harness_problems ?? [];
   for (const p of problems.slice(0, MAX_HARNESS_PROBLEMS)) {
     const detail = p.detail?.trim() ? ` ${p.detail.trim()}` : '';
-    const message = `${AGENT_INFO[ctx.run.agent].label} agent on #${t.number} in ${ctx.repo.full_name} reported a ${p.kind} problem: ${p.what.trim()}.${detail}`;
+    const message = `${AGENT_INFO[ctx.run.agent].label} agent on ${ctx.ticket ? `#${ctx.ticket.number}` : 'a task'} in ${ctx.repo.full_name} reported a ${p.kind} problem: ${p.what.trim()}.${detail}`;
     raiseAlert('warning', 'harness-problem', message, `${p.kind}:${p.what.trim().toLowerCase()}`);
   }
 }
@@ -1124,11 +1130,6 @@ async function publishRun(ctx: Ctx) {
   }
   if (plan.deleteBranch) await vcs.deleteBranch(repo, plan.deleteBranch).catch((err) => warn(r.id, `Workshop couldn't delete ${plan.deleteBranch}: ${(err as Error).message}`));
   if (plan.clearRescue) run('UPDATE tickets SET rescue = NULL WHERE id = ?', t.id);
-  try {
-    raiseHarnessProblems(ctx, t, result);
-  } catch (err) {
-    warn(r.id, `Workshop couldn't raise an alert for the harness problems: ${(err as Error).message}`);
-  }
   const raised = await raiseNoticed(ctx, t, result);
   await step('labels', () => editLabels(t, plan.add, [...plan.remove, label.running]));
   const comment = [plan.comment, partsLine, blockersLine(made), raisedLine(raised)].filter(Boolean).join('\n\n');
