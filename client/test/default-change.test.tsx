@@ -18,6 +18,10 @@ const agent: AgentClassView = {
   protocol: '',
   maxTurns: 100,
   timeoutMin: 60,
+  reviewedModel: null,
+  reviewedClaudeCode: null,
+  claudeCode: null,
+  drift: [],
 };
 const render = (a: Partial<AgentClassView>) => renderToStaticMarkup(<DefaultChange agent={{ ...agent, ...a }} onDismiss={() => {}} onReset={() => {}} />);
 

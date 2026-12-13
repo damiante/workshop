@@ -490,6 +490,13 @@ export const MIGRATIONS = [
   ALTER TABLE run_batches ADD COLUMN load_error TEXT;                          -- why the last load stopped
   ALTER TABLE run_batches ADD COLUMN load_wait_until INTEGER;                  -- set while waiting for GitHub's limits
   `,
+  `
+  -- What each agent's instructions and limits were last reviewed for (#227); null until its first Claude run records them.
+  ALTER TABLE agent_classes ADD COLUMN reviewed_model TEXT;
+  ALTER TABLE agent_classes ADD COLUMN reviewed_cc_version TEXT;
+  ALTER TABLE agent_classes ADD COLUMN drift_alerted TEXT; -- "<model> <version>" last raised as an agent-drift alert
+  ALTER TABLE runs ADD COLUMN cc_version TEXT;             -- Claude Code version from the session's init event; null for Codex and older runs
+  `,
 ];
 
 export let db: DatabaseSync;

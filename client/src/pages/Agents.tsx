@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import type { AgentClassView, Billing, ModelOption } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
 import { DefaultChange } from '../components/DefaultChange.tsx';
+import { ReviewedFor } from '../components/ReviewedFor.tsx';
 import { ErrorNote, Panel } from '../components/ui.tsx';
 
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -36,14 +37,16 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
     }
   };
 
-  const dismiss = async () => {
+  const post = async (action: string) => {
     setError(null);
     try {
-      await api(`/agents/${agent.name}/accept-default`, { method: 'POST' });
+      await api(`/agents/${agent.name}/${action}`, { method: 'POST' });
     } catch (err) {
       setError((err as Error).message);
     }
   };
+  const dismiss = () => post('accept-default');
+  const review = () => post('mark-reviewed');
 
   return (
     <Panel title={agent.label} action={<span className="small muted">{agent.description}</span>}>
@@ -101,6 +104,7 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
             <input type="number" min={5} max={1440} value={draft.timeoutMin} onChange={(e) => set({ timeoutMin: Number(e.target.value) })} />
           </label>
         </div>
+        <ReviewedFor agent={agent} onReview={review} />
         {draft.prompt !== agent.defaultPrompt && <DefaultChange agent={agent} onDismiss={dismiss} onReset={() => set({ prompt: agent.defaultPrompt })} />}
         <label className="field">
           <span>Instructions</span>

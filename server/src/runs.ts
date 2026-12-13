@@ -22,6 +22,8 @@ export interface RunRow {
   environment_id: number | null;
   model_connection_id: number | null;
   model: string;
+  /** Claude Code's version, from the session's init event; null for Codex and older runs. */
+  cc_version: string | null;
   billing: Billing;
   status: RunStatus;
   step: 'prepare' | 'run' | 'publish' | null;

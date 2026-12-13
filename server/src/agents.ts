@@ -17,6 +17,11 @@ export interface AgentRow {
   prompt_alerted: string | null;
   max_turns: number;
   timeout_min: number;
+  /** The model and Claude Code version the instructions and limits were last reviewed for; null until the first Claude run. */
+  reviewed_model: string | null;
+  reviewed_cc_version: string | null;
+  /** "<model> <version>" last raised as an agent-drift alert. */
+  drift_alerted: string | null;
 }
 
 // The split suggested in the requirements; applied when the first Claude connection is added.
@@ -40,8 +45,23 @@ export const getAgent = (name: AgentName) => one<AgentRow>('SELECT * FROM agent_
 
 export const promptFor = (row: AgentRow) => row.prompt ?? DEFAULT_PROMPTS[row.name];
 
+/** The newest Claude Code version seen on each agent's runs. */
+function latestVersions() {
+  const rows = all<{ agent: AgentName; cc_version: string }>('SELECT agent, cc_version, MAX(started_at) FROM runs WHERE cc_version IS NOT NULL GROUP BY agent');
+  return new Map(rows.map((r) => [r.agent, r.cc_version]));
+}
+
+/** What differs from the reviewed values; nothing is compared until both sides are known. */
+export function driftOf(row: Pick<AgentRow, 'model' | 'reviewed_model' | 'reviewed_cc_version'>, version: string | null): ('model' | 'claudeCode')[] {
+  const drift: ('model' | 'claudeCode')[] = [];
+  if (row.reviewed_model && row.model && row.reviewed_model !== row.model) drift.push('model');
+  if (row.reviewed_cc_version && version && row.reviewed_cc_version !== version) drift.push('claudeCode');
+  return drift;
+}
+
 export function agentViews(): AgentClassView[] {
   const rows = all<AgentRow>('SELECT * FROM agent_classes');
+  const versions = latestVersions();
   return AGENT_NAMES.map((name) => {
     const row = rows.find((r) => r.name === name)!;
     return {
@@ -62,6 +82,10 @@ export function agentViews(): AgentClassView[] {
           : protocolText({ branch: 'workshop/<number>-<title>', base: '<default branch>', publishes: publishes(name), review: name === 'code-review' ? 'severe' : undefined }),
       maxTurns: row.max_turns,
       timeoutMin: row.timeout_min,
+      reviewedModel: row.reviewed_model,
+      reviewedClaudeCode: row.reviewed_cc_version,
+      claudeCode: versions.get(name) ?? null,
+      drift: driftOf(row, versions.get(name) ?? null),
     };
   });
 }
@@ -92,6 +116,35 @@ export function updateAgent(name: AgentName, patch: Partial<Omit<AgentClassView,
 export function acceptDefault(name: AgentName) {
   run('UPDATE agent_classes SET prompt_base = ? WHERE name = ? AND prompt IS NOT NULL', DEFAULT_PROMPTS[name], name);
   clearAlert('prompt-default', name);
+  publish('agents');
+}
+
+/**
+ * Compares a Claude run's model and Claude Code version with what the agent was reviewed for. The first run records them;
+ * a later difference raises one agent-drift alert per distinct drift, and a match clears it.
+ */
+export function checkDrift(name: AgentName, model: string, version: string) {
+  run('UPDATE agent_classes SET reviewed_model = COALESCE(reviewed_model, ?), reviewed_cc_version = COALESCE(reviewed_cc_version, ?) WHERE name = ?', model, version, name);
+  const row = getAgent(name);
+  if (row.reviewed_model === model && row.reviewed_cc_version === version) {
+    clearAlert('agent-drift', name);
+    run('UPDATE agent_classes SET drift_alerted = NULL WHERE name = ?', name);
+  } else if (row.drift_alerted !== `${model} ${version}`) {
+    raiseAlert(
+      'warning',
+      'agent-drift',
+      `${AGENT_INFO[name].label} ran on ${model} with Claude Code ${version}, but its instructions and limits were last reviewed for ${row.reviewed_model} with Claude Code ${row.reviewed_cc_version}. Check them on the Agents page, then mark them as reviewed.`,
+      name,
+    );
+    run('UPDATE agent_classes SET drift_alerted = ? WHERE name = ?', `${model} ${version}`, name);
+  }
+  publish('agents');
+}
+
+/** Records the configured model and the latest Claude Code version as what the agent's instructions and limits were reviewed for. */
+export function markReviewed(name: AgentName) {
+  run('UPDATE agent_classes SET reviewed_model = model, reviewed_cc_version = ?, drift_alerted = NULL WHERE name = ?', latestVersions().get(name) ?? null, name);
+  clearAlert('agent-drift', name);
   publish('agents');
 }
 

@@ -18,7 +18,8 @@ vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   modelsOf: (c: unknown) => fake.modelsFor?.(c) ?? fake.models,
 }));
 
-const { seedAgents, updateAgent } = await import('../src/agents.ts');
+const { agentViews, getAgent, markReviewed, seedAgents, updateAgent } = await import('../src/agents.ts');
+const { clearAlert } = await import('../src/alerts.ts');
 const { allowanceOf, closeWeeks, forgetRates, recordLimit, recordProbe } = await import('../src/allowance.ts');
 const { allowanceBlock } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
@@ -7061,5 +7062,67 @@ describe('outside pull requests', () => {
         run('DELETE FROM tickets WHERE number = 41');
       }
     });
+  });
+});
+
+describe('agent drift', () => {
+  const init = (version?: string) => line({ type: 'system', subtype: 'init', session_id: 's', ...(version ? { claude_code_version: version } : {}) });
+  const alerts = () => all<{ id: number; ref: string; ack_at: number | null }>("SELECT id, ref, ack_at FROM alerts WHERE kind = 'agent-drift' AND ack_at IS NULL");
+  const runWith = async (version?: string) => {
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [init(version), result({ outcome: 'done', summary: 'ok', tests: 'ok' })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+    const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: getAgent('implement').model ?? 'claude-sonnet-5-5', billing: 'subscription' })!;
+    await settle(id);
+    return id;
+  };
+  beforeEach(() => {
+    run('DELETE FROM alerts');
+    run("UPDATE agent_classes SET reviewed_model = NULL, reviewed_cc_version = NULL, drift_alerted = NULL, model = 'claude-sonnet-5-5'");
+  });
+
+  it('records the model and version on the first run without alerting', async () => {
+    const id = await runWith('2.1.1');
+    expect(one<{ cc_version: string }>('SELECT cc_version FROM runs WHERE id = ?', id)?.cc_version).toBe('2.1.1');
+    expect(getAgent('implement')).toMatchObject({ reviewed_model: 'claude-sonnet-5-5', reviewed_cc_version: '2.1.1' });
+    expect(alerts()).toHaveLength(0);
+  });
+
+  it('alerts once per drift, and clears when the version matches again', async () => {
+    await runWith('2.1.1');
+    await runWith('2.2.0');
+    expect(alerts()).toMatchObject([{ ref: 'implement' }]);
+    expect(agentViews().find((a) => a.name === 'implement')).toMatchObject({ claudeCode: '2.2.0', drift: ['claudeCode'] });
+    clearAlert('agent-drift', 'implement');
+    await runWith('2.2.0');
+    expect(all("SELECT id FROM alerts WHERE kind = 'agent-drift'")).toHaveLength(1);
+    expect(alerts()).toHaveLength(0);
+    await runWith('2.3.0');
+    expect(alerts()).toHaveLength(1);
+    await runWith('2.1.1');
+    expect(alerts()).toHaveLength(0);
+  });
+
+  it('alerts when the model changes', async () => {
+    await runWith('2.1.1');
+    updateAgent('implement', { model: 'claude-opus-5-5' });
+    await runWith('2.1.1');
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()).toMatchObject([{ ref: 'implement' }]);
+  });
+
+  it('is cleared by marking the agent as reviewed', async () => {
+    await runWith('2.1.1');
+    await runWith('2.2.0');
+    expect(alerts()).toHaveLength(1);
+    markReviewed('implement');
+    expect(alerts()).toHaveLength(0);
+    expect(getAgent('implement')).toMatchObject({ reviewed_model: 'claude-sonnet-5-5', reviewed_cc_version: '2.2.0' });
+    await runWith('2.2.0');
+    expect(alerts()).toHaveLength(0);
+  });
+
+  it('records nothing for a run whose session reports no version', async () => {
+    const id = await runWith();
+    expect(one<{ cc_version: string | null }>('SELECT cc_version FROM runs WHERE id = ?', id)?.cc_version).toBeNull();
+    expect(getAgent('implement')).toMatchObject({ reviewed_model: null, reviewed_cc_version: null });
   });
 });

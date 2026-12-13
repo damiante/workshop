@@ -96,6 +96,8 @@ export interface ClaudeRun {
   sessionId?: string;
   /** The skills (or commands) Claude Code listed in its init message, if it listed any. */
   skills?: string[];
+  /** Claude Code's version, from its init message. */
+  claudeCodeVersion?: string;
   result?: {
     subtype: string;
     isError: boolean;
@@ -210,6 +212,7 @@ export function readClaudeLine(run: ClaudeRun, line: string): ClaudeRun {
         // Skills show up as `skills`, and as slash commands.
         const listed = [event.skills, event.slash_commands].find((l) => Array.isArray(l) && l.every((s) => typeof s === 'string'));
         if (listed) run.skills = listed;
+        if (typeof event.claude_code_version === 'string') run.claudeCodeVersion = event.claude_code_version;
         if (run.result) run.superseded = true;
       }
       if (event.subtype === 'api_retry') run.apiError = event.error;

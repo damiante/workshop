@@ -129,6 +129,14 @@ export interface AgentClassView {
   protocol: string;
   maxTurns: number;
   timeoutMin: number;
+  /** The model the instructions and limits were last reviewed for; null until the first Claude run records it. */
+  reviewedModel: string | null;
+  /** The Claude Code version they were last reviewed for. */
+  reviewedClaudeCode: string | null;
+  /** The Claude Code version this agent's latest run used. */
+  claudeCode: string | null;
+  /** What differs from the reviewed values now. */
+  drift: ('model' | 'claudeCode')[];
 }
 
 export interface ModelOption {
