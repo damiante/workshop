@@ -249,6 +249,7 @@ const schemas: Record<string, Schema> = {
     branchUrl: { ...nullable(str), description: 'Set once Workshop pushed the branch with commits on it.' },
     skills: { ...array(str), description: 'The names of the shipped skills every run on the task loads.' },
     openPullRequest: { ...bool, description: 'Workshop opens or updates a pull request when a run pushes commits.' },
+    bypassLimits: { ...bool, description: "Agents on the task ignore your 5-hour, weekly and burndown limits; limits Claude reports still hold them. Cleared when it closes." },
     pullRequestUrl: { ...nullable(str), description: 'The pull request Workshop opened for the branch, if any.' },
     createdAt: int,
     updatedAt: int,
@@ -264,6 +265,7 @@ const schemas: Record<string, Schema> = {
     branchUrl: nullable(str),
     skills: array(str),
     openPullRequest: bool,
+    bypassLimits: bool,
     pullRequestUrl: nullable(str),
     createdAt: int,
     updatedAt: int,
@@ -691,6 +693,16 @@ const paths: Record<string, Record<string, Op>> = {
       body: object({ openPullRequest: bool }),
       ok: ref('TaskView'),
       errors: [400, 403, 404],
+    },
+  },
+  '/tasks/{id}/bypass-limits': {
+    put: {
+      summary:
+        'Lets every agent on this task start, run and resume past your subscription usage limits, or removes that. Send { "bypassLimits": true | false }. Limits Claude reports, the API key\'s daily limit and host slots still apply. Refused (409) on a closed task; cleared when the task closes.',
+      params: ['id'],
+      body: object({ bypassLimits: bool }),
+      ok: ref('TaskView'),
+      errors: [400, 403, 404, 409],
     },
   },
   '/ticket-totals': { get: { summary: 'One line per ticket agents have worked on, finished ones included: what its runs added up to and its final diff. Newest work first.', ok: array(ref('TicketTotals')) } },

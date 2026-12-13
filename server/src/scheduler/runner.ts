@@ -492,6 +492,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   const overThreshold = () => {
     if (r.billing !== 'subscription' || claude.result) return null;
     if (ctx.ticket?.bypass_limits) return null; // you let this ticket past your limits
+    if (ctx.task && getTask(ctx.task.id)?.bypass_limits) return null; // or this task, maybe after it started
     const s = getSettings();
     const now = Date.now();
     const stored = r.model_connection_id ? allowanceOf(r.model_connection_id) : null;

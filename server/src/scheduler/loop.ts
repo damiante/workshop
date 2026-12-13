@@ -201,7 +201,7 @@ async function refreshOnce() {
 /** Starts queued task runs, oldest first and ahead of tickets, and keeps the reason of those still waiting current. */
 function startQueuedRuns() {
   for (const r of all<RunRow>("SELECT * FROM runs WHERE status = 'queued' ORDER BY started_at, rowid")) {
-    const gate = taskGate(r.agent, getRepo(r.repo_id)!, Boolean(r.browser));
+    const gate = taskGate(r.agent, getRepo(r.repo_id)!, Boolean(r.browser), Boolean(getTask(r.task_id!)?.bypass_limits));
     if (!gate.blockedBy) {
       startQueued(r.id, { environmentId: gate.hostId!, size: gate.size, slot: gate.slot!, modelConnectionId: gate.modelConnectionId!, model: gate.model!, billing: gate.billing });
       continue;
@@ -496,8 +496,8 @@ function moveTarget(r: RunRow, s: Settings, now: number) {
   return pickSubscription(offering(subscriptions(s, now, bypassesLimits(r)), r.model));
 }
 
-/** You let this run's ticket past your subscription limits. */
-const bypassesLimits = (r: RunRow) => r.ticket_id !== null && Boolean(getTicket(r.ticket_id)?.bypass_limits);
+/** You let this run's ticket or task past your subscription limits. */
+const bypassesLimits = (r: RunRow) => Boolean(r.ticket_id !== null ? getTicket(r.ticket_id)?.bypass_limits : getTask(r.task_id!)?.bypass_limits);
 
 /** Why a paused run can't carry on. Work under way isn't held by the weekly burndown line, only by the limits you set and Claude's own. */
 function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number) {
@@ -732,12 +732,12 @@ function agentGate(agent: AgentName, subs: ReturnType<typeof subscriptions>, spe
  * slot placed the way Start now places a ticket. The operation mode and hours never hold a task run: you started it.
  * A ticket the scheduler would start meanwhile keep the larger slots they could use, as they do from each other.
  */
-function taskGate(agent: AgentName, repo: RepoRow, browser: boolean): Gate & { hostId: number | null; size: AgentSize; slot: AgentSize | null; queueable: boolean } {
+function taskGate(agent: AgentName, repo: RepoRow, browser: boolean, bypass: boolean): Gate & { hostId: number | null; size: AgentSize; slot: AgentSize | null; queueable: boolean } {
   const s = getSettings();
   const now = Date.now();
   // On a task the browser flag alone picks the browser image (and so a large slot), whatever the agent.
   const size = agentSize('task', parseLabels([]), browser);
-  const gate = agentGate(agent, subscriptions(s, now), (id) => apiSpendSince(startOfDay(now, s.timezone), id));
+  const gate = agentGate(agent, subscriptions(s, now, bypass), (id) => apiSpendSince(startOfDay(now, s.timezone), id));
   let { blockedBy } = gate;
   // Reasons that clear by themselves: a connection's allowance or cap, GitHub's rate limit, a busy host.
   let queueable = blockedBy !== null && gate.modelConnectionId !== null;
@@ -768,8 +768,8 @@ export const MAX_TASK_PROMPT = 20_000;
  * The gates for an agent on a task, now. A closed gate refuses it (409) unless it only waits for a slot or a limit to reset; then the run is queued. A stale allowance
  * reading is read again first, so an idle instance doesn't refuse with "Checking allowance".
  */
-async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean) {
-  let gate = taskGate(agent, repo, browser);
+async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean, bypass: boolean) {
+  let gate = taskGate(agent, repo, browser, bypass);
   if (gate.blockedBy === 'Checking allowance' && gate.modelConnectionId) {
     try {
       // A check already running (the tick's, or Refresh) is shared, so this waits for it rather than refusing meanwhile.
@@ -777,7 +777,7 @@ async function openTaskGate(agent: AgentName, repo: RepoRow, browser: boolean) {
     } catch (err) {
       throw new HttpError(409, `Can't start the agent yet: Workshop couldn't read your Claude usage (${(err as Error).message.replace(/\.+$/, '')}).`);
     }
-    gate = taskGate(agent, repo, browser);
+    gate = taskGate(agent, repo, browser, bypass);
   }
   check(!gate.blockedBy || gate.queueable, `Can't start the agent yet: ${gate.blockedBy}.`, 409);
   return gate;
@@ -793,7 +793,7 @@ export async function startTaskRun(p: { task: TaskRow; agent: AgentName; prompt:
   check(!p.task.closed_at, 'Reopen this task to start another agent.', 409);
   check(!activeTaskRunId(p.task.id), 'An agent is already working on this task.', 409);
   const repo = getRepo(p.task.repo_id)!;
-  const gate = await openTaskGate(p.agent, repo, p.browser);
+  const gate = await openTaskGate(p.agent, repo, p.browser, Boolean(p.task.bypass_limits));
   // The gate may have waited, and the task may have been closed meanwhile. No await from here to the insert,
   // so closing the task can't miss the new run.
   const task = getTask(p.task.id);
@@ -830,7 +830,7 @@ export async function newTask(p: { repoId: number; title: string; body: string; 
   const repo = getRepo(p.repoId);
   check(repo, 'Repository not found.', 404);
   check(TASK_AGENTS.includes(p.agent), TASK_AGENT_ERROR);
-  await openTaskGate(p.agent, repo, p.browser);
+  await openTaskGate(p.agent, repo, p.browser, false);
   const task = createTask({ repoId: repo.id, title: p.title, body: p.body, openPr: p.openPullRequest, skills: p.skills });
   try {
     await startTaskRun({ task, agent: p.agent, prompt: null, browser: p.browser });

@@ -379,6 +379,8 @@ export interface TaskSummary {
   skills: string[];
   /** Workshop opens or updates a pull request when a run pushes commits. */
   openPullRequest: boolean;
+  /** Agents on the task ignore your 5-hour, weekly and burndown limits. */
+  bypassLimits: boolean;
   /** The pull request Workshop opened for the branch, if any. */
   pullRequestUrl: string | null;
   createdAt: number;
