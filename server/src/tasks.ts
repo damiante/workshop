@@ -20,6 +20,8 @@ export interface TaskRow {
   skills: string;
   /** Open or update a pull request for the branch when a run pushes commits (0 or 1). */
   open_pr: number;
+  /** You let the task's agents run past your subscription limits (0 or 1). */
+  bypass_limits: number;
   pr_number: number | null;
   pr_url: string | null;
   closed_at: number | null;
@@ -77,7 +79,7 @@ export function setTaskClosed(id: number, closed: boolean) {
   const queued = active !== null && getRun(active)?.status === 'queued';
   check(!closed || !active || queued, 'Stop the running agent before closing this task.', 409);
   const now = Date.now();
-  run('UPDATE tasks SET closed_at = ?, updated_at = ? WHERE id = ?', closed ? now : null, now, id);
+  run('UPDATE tasks SET closed_at = ?, updated_at = ?, bypass_limits = CASE WHEN ? THEN 0 ELSE bypass_limits END WHERE id = ?', closed ? now : null, now, closed ? 1 : 0, id);
   if (closed && queued) {
     run("UPDATE runs SET status = 'cancelled', error = ?, queue_reason = NULL, ended_at = ? WHERE id = ? AND status = 'queued'", 'Cancelled: the task was closed before this agent started.', now, active);
     publish('runs');
@@ -89,6 +91,16 @@ export function setTaskOpenPr(id: number, on: boolean) {
   check(getTask(id), 'Task not found.', 404);
   run('UPDATE tasks SET open_pr = ?, updated_at = ? WHERE id = ?', on ? 1 : 0, Date.now(), id);
   publish('tasks');
+}
+
+/** Lets the task's agents ignore your subscription limits, or stops that. It can't be turned on while the task is closed. */
+export function setTaskBypassLimits(id: number, on: boolean) {
+  const task = getTask(id);
+  check(task, 'Task not found.', 404);
+  check(!on || task.closed_at === null, 'Reopen this task first.', 409);
+  run('UPDATE tasks SET bypass_limits = ?, updated_at = ? WHERE id = ?', on ? 1 : 0, Date.now(), id);
+  publish('tasks');
+  publish('runs');
 }
 
 /** The pull request's body: the run's summary and tests, and a link back to the task when Workshop's public URL is known. */
@@ -112,6 +124,7 @@ function summary(t: TaskListRow, latest: ViewRow | undefined): Omit<TaskSummary,
     skills: taskSkills(t),
     branchUrl: t.pushed ? `${t.repo_url}/tree/${t.branch}` : null,
     openPullRequest: Boolean(t.open_pr),
+    bypassLimits: Boolean(t.bypass_limits),
     pullRequestUrl: t.pr_url,
     createdAt: t.created_at,
     updatedAt: t.updated_at,

@@ -194,6 +194,13 @@ export function Task() {
       .finally(() => setBusy(false));
   };
 
+  const setBypass = (bypassLimits: boolean) => {
+    setBusy(true);
+    api<TaskView>(`/tasks/${t.id}/bypass-limits`, { method: 'PUT', body: { bypassLimits } })
+      .then(() => setProblem(null), (err: Error) => setProblem(err.message))
+      .finally(() => setBusy(false));
+  };
+
   return (
     <div className="stack">
       <div className="spread">
@@ -206,6 +213,7 @@ export function Task() {
             <span className="muted mono">{t.branch}</span>
             {t.skills.length > 0 && <span className="muted">Skills: {t.skills.join(', ')}</span>}
             <Status tone={state.tone}>{state.label}</Status>
+            {t.bypassLimits && <span className="tag">Ignores limits</span>}
           </div>
         </div>
         <div className="row">
@@ -218,6 +226,17 @@ export function Task() {
             <a className="button" href={t.branchUrl} target="_blank" rel="noreferrer">
               View branch
             </a>
+          )}
+          {t.bypassLimits ? (
+            <button disabled={busy} onClick={() => setBypass(false)}>
+              Respect usage limits
+            </button>
+          ) : (
+            !t.closed && (
+              <button disabled={busy} onClick={() => setBypass(true)} title="Agents on this task keep going past your 5-hour and weekly limits. Limits Claude reports still stop them.">
+                Ignore usage limits
+              </button>
+            )
           )}
           {t.closed ? (
             <button disabled={busy} onClick={() => setClosed(false)}>

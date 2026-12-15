@@ -55,12 +55,27 @@ export const MAX_NOTICED = 3;
 /** The work agents that may stop on a prerequisite that has no ticket yet (`outcome: "blocked"`). */
 export const BLOCKING_AGENTS: AgentName[] = ['design', 'implement'];
 
+/** Something wrong with the environment the agent ran in, not with the ticket's own code. Becomes an alert. */
+export interface HarnessProblem {
+  kind: 'missing-tool' | 'credentials' | 'tool-failure' | 'image';
+  what: string;
+  detail?: string;
+}
+
+export const HARNESS_KINDS = ['missing-tool', 'credentials', 'tool-failure', 'image'] as const satisfies readonly HarnessProblem['kind'][];
+/** At most this many problems, each bounded, are read from one result. */
+export const MAX_HARNESS_PROBLEMS = 5;
+export const MAX_HARNESS_WHAT = 200;
+export const MAX_HARNESS_DETAIL = 1000;
+
 export interface WorkResult {
   outcome: 'done' | 'needs_info' | 'failed' | 'blocked';
   summary: string;
   questions?: string[];
   /** Only asked for in repositories that let agents open tickets. */
   noticed?: Noticed[];
+  /** Problems with the environment (tools, credentials, image) rather than the ticket. Raised as alerts. */
+  harness_problems?: HarnessProblem[];
   /** Prerequisite tickets to open and wait for (blocked only; `BLOCKING_AGENTS`). */
   raise_blockers?: Noticed[];
   /** Open tickets this one waits for (blocked only; `BLOCKING_AGENTS`). */
@@ -236,6 +251,23 @@ const NOTICED_SCHEMA = {
   },
 };
 
+const HARNESS_PROBLEMS_SCHEMA = {
+  type: 'array',
+  maxItems: MAX_HARNESS_PROBLEMS,
+  description:
+    "Problems with the environment you ran in, not with this ticket's own code: a tool you needed that is missing, credentials that don't work, a tool that failed or misbehaved silently, something the image lacks. Workshop alerts its owner. Leave it out when there are none.",
+  items: {
+    type: 'object',
+    properties: {
+      kind: { type: 'string', enum: [...HARNESS_KINDS] },
+      what: { type: 'string', maxLength: MAX_HARNESS_WHAT, description: 'The tool, credential or part of the image, in a few words.' },
+      detail: { type: 'string', maxLength: MAX_HARNESS_DETAIL, description: 'What happened and what you tried.' },
+    },
+    required: ['kind', 'what'],
+    additionalProperties: false,
+  },
+};
+
 const RAISE_BLOCKERS_SCHEMA = {
   type: 'array',
   maxItems: MAX_NOTICED,
@@ -261,6 +293,7 @@ const SCHEMAS: Partial<Record<AgentName, { properties: object }>> = { classifier
 export function schemaFor(agent: AgentName, opts: { noticed?: boolean; blockers?: boolean } = {}): object {
   const schema = SCHEMAS[agent] ?? WORK_SCHEMA;
   let properties: Record<string, unknown> = schema.properties as Record<string, unknown>;
+  if (agent !== 'classifier') properties = { ...properties, harness_problems: HARNESS_PROBLEMS_SCHEMA };
   if (opts.noticed && agent !== 'classifier') properties = { ...properties, noticed: NOTICED_SCHEMA };
   if (opts.blockers && agent === 'classifier') {
     properties = {
@@ -284,6 +317,19 @@ const isStringList = (v: unknown) => Array.isArray(v) && v.every((q) => typeof q
 const isText = (v: unknown) => typeof v === 'string' && v.trim() !== '';
 const isNumberList = (v: unknown) => Array.isArray(v) && v.every((n) => Number.isInteger(n) && n > 0);
 const isTextList = (v: unknown) => Array.isArray(v) && v.every((n) => n && typeof n === 'object' && isText(n.title) && isText(n.body));
+
+const isHarnessProblems = (v: unknown) =>
+  Array.isArray(v) &&
+  v.length <= MAX_HARNESS_PROBLEMS &&
+  v.every(
+    (p) =>
+      p &&
+      typeof p === 'object' &&
+      HARNESS_KINDS.includes(p.kind) &&
+      isText(p.what) &&
+      p.what.length <= MAX_HARNESS_WHAT &&
+      (p.detail === undefined || (typeof p.detail === 'string' && p.detail.length <= MAX_HARNESS_DETAIL)),
+  );
 
 function isFinding(v: unknown): v is Finding {
   if (!v || typeof v !== 'object') return false;
@@ -346,6 +392,9 @@ export function parseResult(agent: AgentName, value: unknown, split: SplitRule =
   if (typeof v.summary !== 'string') return 'summary is required.';
   if (v.media !== undefined && !(Array.isArray(v.media) && v.media.every((m) => m && typeof m === 'object' && typeof m.path === 'string' && typeof m.caption === 'string'))) return 'media must be a list of { path, caption }.';
   if (v.noticed !== undefined && !isTextList(v.noticed)) return 'noticed must be a list of { title, body }.';
+  if (v.harness_problems !== undefined && !isHarnessProblems(v.harness_problems)) {
+    return `harness_problems must be at most ${MAX_HARNESS_PROBLEMS} of { kind, what, detail }, with kind ${HARNESS_KINDS.join(', ')}, what up to ${MAX_HARNESS_WHAT} characters and detail up to ${MAX_HARNESS_DETAIL}.`;
+  }
   if (v.raise_blockers !== undefined && !isTextList(v.raise_blockers)) return 'raise_blockers must be a list of { title, body }.';
   if (v.blocked_by !== undefined && !isNumberList(v.blocked_by)) return 'blocked_by must be a list of ticket numbers.';
   if (v.outcome === 'blocked' && !(v.blocked_by as number[] | undefined)?.length && !(v.raise_blockers as Noticed[] | undefined)?.length) {
