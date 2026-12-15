@@ -5,6 +5,7 @@ export const AGENT_LABEL: Record<AgentName, string> = {
   design: 'Design',
   'design-review': 'Design adversary',
   implement: 'Implementation',
+  build: 'Build',
   'code-review': 'Code reviewer',
   merge: 'Merge',
   task: 'Task',

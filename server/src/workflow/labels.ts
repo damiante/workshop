@@ -100,6 +100,7 @@ const AGENT_TEXT: Record<AgentName, string> = {
   design: 'Design',
   'design-review': 'Design review',
   implement: 'Implement',
+  build: 'Build',
   'code-review': 'Code review',
   merge: 'Resolve merge conflicts',
   task: 'Task',

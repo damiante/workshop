@@ -128,6 +128,25 @@ describe('authenticated API', () => {
     expect(reset.body.customised).toBe(false);
   });
 
+  it('lists the Build agent, with the budget in its instructions, and lets you edit it (#231)', async () => {
+    const find = async () => (await request(app).get('/api/agents').set('cookie', cookie)).body.find((x: { name: string }) => x.name === 'build');
+    const build = await find();
+    expect(build).toMatchObject({ label: 'Build', maxTurns: 300, timeoutMin: 180 });
+    expect(build.protocol).toContain('## Budget');
+    expect(build.protocol).toContain('300 turns');
+    expect(build.defaultPrompt).toContain('design doc');
+    expect(build.defaultPrompt).toContain('the path given in the task');
+    const saved = one<{ model: string | null; prompt: string | null; max_turns: number }>("SELECT model, prompt, max_turns FROM agent_classes WHERE name = 'build'")!;
+    try {
+      const res = await request(app).put('/api/agents/build').set('cookie', cookie).send({ model: 'claude-opus-5-5', maxTurns: 250, prompt: 'Be brief.' });
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ model: 'claude-opus-5-5', maxTurns: 250, prompt: 'Be brief.' });
+      expect(one<{ max_turns: number }>("SELECT max_turns FROM agent_classes WHERE name = 'build'")!.max_turns).toBe(250);
+    } finally {
+      run("UPDATE agent_classes SET model = ?, prompt = ?, max_turns = ? WHERE name = 'build'", saved.model, saved.prompt, saved.max_turns);
+    }
+  });
+
   it('flags a customised prompt whose default has changed since it was saved', async () => {
     const base = () => one<{ prompt_base: string | null }>("SELECT prompt_base FROM agent_classes WHERE name = 'classifier'")!.prompt_base;
     const view = async () => (await request(app).get('/api/agents').set('cookie', cookie)).body.find((a: { name: string }) => a.name === 'classifier');
@@ -1251,7 +1270,7 @@ describe('tasks', () => {
     const res = await request(app).get('/api/tasks').set('cookie', cookie);
     expect(res.status).toBe(200);
     expect(res.body.repos).toContainEqual({ id: repo, fullName: 'me/tasks' });
-    expect(res.body.agents).toEqual(['task', 'design', 'design-review', 'implement', 'code-review']);
+    expect(res.body.agents).toEqual(['task', 'design', 'design-review', 'implement', 'build', 'code-review']);
     expect(res.body.tasks.map((t: { id: number }) => t.id)).toEqual([task, closedTask]);
     expect(res.body.tasks[0]).toMatchObject({
       id: task,
@@ -1335,7 +1354,7 @@ describe('tasks', () => {
     [{ repoId: 1, body: 'Do it', title: 3 }, 'title must be text.'],
     [{ repoId: 1, body: 'Do it', browser: 'yes' }, 'Say whether the agent gets a browser: browser must be true or false.'],
     [{ repoId: 1, body: 'Do it', openPullRequest: 'yes' }, 'Say whether to open a pull request: openPullRequest must be true or false.'],
-    [{ repoId: 1, body: 'Do it', agent: 'nobody' }, 'Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.'],
+    [{ repoId: 1, body: 'Do it', agent: 'nobody' }, 'Choose one of these agents: Task, Design, Design adversary, Implementation, Build, Code reviewer.'],
     [{ repoId: 1, body: 'Do it', agent: 'classifier' }, 'Choose one of these agents'],
   ])('refuses to create %j', async (body, message) => {
     const res = await post(body);
@@ -1419,6 +1438,28 @@ describe('tasks', () => {
     } finally {
       for (const h of hosts) run('UPDATE connections SET status = ? WHERE id = ?', h.status, h.id);
       run('UPDATE agent_classes SET model = ?, billing = ? WHERE name = ?', savedAgent.model, savedAgent.billing, 'task');
+      run('DELETE FROM runs WHERE task_id = ?', fresh);
+      run('DELETE FROM tasks WHERE id = ?', fresh);
+      run('DELETE FROM connections WHERE id IN (?, ?)', key, host);
+    }
+  });
+
+  it('starts the Build agent on a task (#231)', async () => {
+    const savedAgent = one<{ model: string | null; billing: string }>("SELECT model, billing FROM agent_classes WHERE name = 'build'")!;
+    run("UPDATE agent_classes SET model = 'claude-opus-5-5', billing = 'api' WHERE name = 'build'");
+    const key = createConnection('model', 'anthropic', 'Build key', {}, { apiKey: 'sk-ant-api-build' });
+    const hosts = all<{ id: number; status: string }>("SELECT id, status FROM connections WHERE kind = 'environment'");
+    run("UPDATE connections SET status = 'error' WHERE kind = 'environment'");
+    const host = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('environment', 'docker', 'Offline box', '{}', '', 'error', 0, 0)").lastInsertRowid);
+    const fresh = Number(run("INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (?, 'Build it', 'Later.', 'workshop/task-z-build', 1, 1)", repo).lastInsertRowid);
+    try {
+      const res = await follow(fresh, { agent: 'build', prompt: 'Go.' });
+      expect(res.status).toBe(202);
+      expect(res.body).toMatchObject({ agent: 'build', status: 'queued' });
+      expect((await close(fresh, { closed: true })).status).toBe(200);
+    } finally {
+      for (const h of hosts) run('UPDATE connections SET status = ? WHERE id = ?', h.status, h.id);
+      run('UPDATE agent_classes SET model = ?, billing = ? WHERE name = ?', savedAgent.model, savedAgent.billing, 'build');
       run('DELETE FROM runs WHERE task_id = ?', fresh);
       run('DELETE FROM tasks WHERE id = ?', fresh);
       run('DELETE FROM connections WHERE id IN (?, ?)', key, host);

@@ -506,6 +506,11 @@ export const MIGRATIONS = [
   ALTER TABLE agent_classes ADD COLUMN drift_alerted TEXT; -- "<model> <version>" last raised as an agent-drift alert
   ALTER TABLE runs ADD COLUMN cc_version TEXT;             -- Claude Code version from the session's init event; null for Codex and older runs
   `,
+  `
+  -- The Build agent (#231) starts with Implementation's model, effort, billing and limits. Existing rows are untouched.
+  INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
+    SELECT 'build', model, effort, billing, max_turns, timeout_min FROM agent_classes WHERE name = 'implement';
+  `,
 ];
 
 export let db: DatabaseSync;

@@ -91,6 +91,8 @@ Workshop routes on these fields, not on the reviewer's opinion (`stageForRework`
 
 Each repository also sets a **Pipeline shape** (`repos.pipeline_shape`: `staged`, the default, is design then implementation; `build` is one Build agent). When the Classifier accepts a ticket, Workshop copies the repository's shape to `tickets.pipeline_shape`, so changing the setting never moves a ticket already in flight; a null there (tickets classified earlier) means `staged`. Routing doesn't use the shape yet.
 
+The Build agent exists and can be started on tasks. It writes a design doc at the ticket's doc path when the change warrants one, then implements and tests. Tickets aren't routed to it yet.
+
 Findings below the threshold are listed in the pull request's Code review section for you to decide on. At most 30 findings are shown, with long text cut.
 
 A Code reviewer that keeps failing leaves the ticket at `stage:code-review` with `workshop/failed` and no pull request. Moving the ticket to `stage:pr-review` by hand doesn't open one: fix the Code reviewer's settings on the Agents page, then remove `workshop/failed` to retry.

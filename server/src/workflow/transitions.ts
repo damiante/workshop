@@ -190,6 +190,8 @@ export function planTransition(ctx: PlanContext, result: AgentResult): Plan {
       return { add: [], remove: [], publish: true, merge: true };
     case 'task':
       return { add: [], remove: [], failure: 'Tasks have no ticket to update.' }; // publishTask handles them
+    case 'build':
+      return { add: [], remove: [], failure: 'Tickets are not routed to the Build agent yet.' }; // BUILD-02 routes tickets to it
   }
 }
 

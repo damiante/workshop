@@ -6352,7 +6352,7 @@ describe('tasks', () => {
 
     it('refuses an unknown repository and agents that are not for tasks', async () => {
       await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false, skills: [], model: null })).rejects.toThrow('Repository not found.');
-      await expect(create({ agent: 'classifier' })).rejects.toThrow('Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.');
+      await expect(create({ agent: 'classifier' })).rejects.toThrow('Choose one of these agents: Task, Design, Design adversary, Implementation, Build, Code reviewer.');
     });
 
     it('reads a stale allowance first, then starts', async () => {

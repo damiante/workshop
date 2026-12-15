@@ -1154,6 +1154,15 @@ describe('tasks', () => {
       ...over,
     });
 
+    it('points the Build agent at the design doc path (#231)', () => {
+      expect(DEFAULT_PROMPTS.build).toContain('design doc');
+      expect(taskRunPrompt(ctx({ agent: 'build' })).split('## Your task')[1]).toContain('docs/workshop/task-3-x.md');
+      const ticket = taskPrompt({ mode: 'normal', repo: 'me/app', base: 'main', branch: 'workshop/3-x', docPath: 'docs/workshop/3-x.md', ticket: { number: 3, title: 'X', body: 'Do X', url: 'u', labels: [], size: null }, comments: [], omittedComments: 0, review: [], ui: false, media: [], agent: 'build' }).split('## Your task')[1];
+      expect(ticket).toContain('workshop/3-x');
+      expect(ticket).toContain('docs/workshop/3-x.md');
+      expect(taskProtocolText({ branch: 'b', base: 'main', publishes: true, budget: { maxTurns: 300, deadline: 'D' } })).toContain('## Budget');
+    });
+
     it('starts with the title and description', () => {
       expect(taskRunPrompt(ctx()).startsWith('# Task 3 in me/app: How does sync work?\n\nExplain the sync loop.')).toBe(true);
     });

@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
-import { initDb, MIGRATIONS } from '../src/db.ts';
+import { seedAgents, suggestModels } from '../src/agents.ts';
+import { all, initDb, MIGRATIONS } from '../src/db.ts';
 
 // The tasks migration (#102), which lets a run belong to a task instead of a ticket, rebuilds the table, so it must keep every column.
 const TASKS = MIGRATIONS.findIndex((m) => m.includes('CREATE TABLE runs_new'));
@@ -166,5 +167,44 @@ describe('the agent drift migration (#227)', () => {
     db.exec(MIGRATIONS[last]);
     expect(db.prepare('SELECT reviewed_model, reviewed_cc_version, drift_alerted FROM agent_classes').get()).toEqual({ reviewed_model: null, reviewed_cc_version: null, drift_alerted: null });
     expect((db.prepare('PRAGMA table_info(runs)').all() as { name: string }[]).map((c) => c.name)).toContain('cc_version');
+  });
+});
+
+describe('the Build agent migration (#231)', () => {
+  const BUILD = MIGRATIONS.findIndex((m) => m.includes("SELECT 'build'"));
+  type Row = { name: string; model: string | null; model_connection_id: number | null; effort: string | null; billing: string; max_turns: number; timeout_min: number; prompt: string | null };
+  const rows = (db: DatabaseSync) => db.prepare('SELECT name, model, model_connection_id, effort, billing, max_turns, timeout_min, prompt FROM agent_classes ORDER BY name').all() as Row[];
+  const existing = () => {
+    const db = new DatabaseSync(':memory:');
+    for (const m of MIGRATIONS.slice(0, BUILD)) db.exec(m);
+    db.exec("INSERT INTO connections (id, kind, provider, name, created_at, updated_at) VALUES (2, 'model', 'anthropic', 'c', 0, 0)");
+    db.exec("INSERT INTO agent_classes (name, model, model_connection_id, effort, billing, max_turns, timeout_min, prompt) VALUES ('implement', 'claude-sonnet-5-5', 2, 'high', 'api', 250, 90, 'Mine.'), ('design', 'claude-opus-5-5', NULL, 'high', 'api', 100, 60, NULL)");
+    return db;
+  };
+
+  it('copies Implementation into a Build row on an existing database and leaves the other rows alone', () => {
+    const db = existing();
+    const was = rows(db);
+    db.exec(MIGRATIONS[BUILD]);
+    const now = rows(db);
+    expect(now.find((r) => r.name === 'build')).toEqual({ name: 'build', model: 'claude-sonnet-5-5', model_connection_id: null, effort: 'high', billing: 'api', max_turns: 250, timeout_min: 90, prompt: null });
+    expect(now.filter((r) => r.name !== 'build')).toEqual(was);
+  });
+
+  it('keeps a Build row that is already there', () => {
+    const db = existing();
+    db.exec("INSERT INTO agent_classes (name, model, effort, billing, max_turns, timeout_min) VALUES ('build', 'claude-opus-5-5', 'low', 'subscription', 10, 5)");
+    db.exec(MIGRATIONS[BUILD]);
+    expect(rows(db).find((r) => r.name === 'build')).toMatchObject({ model: 'claude-opus-5-5', effort: 'low', billing: 'subscription', max_turns: 10, timeout_min: 5 });
+  });
+
+  it('gives a fresh database the same Build and Implementation settings', () => {
+    initDb(':memory:');
+    seedAgents();
+    suggestModels();
+    const { name: _a, ...build } = all<Row>("SELECT name, model, model_connection_id, effort, billing, max_turns, timeout_min, prompt FROM agent_classes WHERE name = 'build'")[0];
+    const { name: _b, ...implement } = all<Row>("SELECT name, model, model_connection_id, effort, billing, max_turns, timeout_min, prompt FROM agent_classes WHERE name = 'implement'")[0];
+    expect(build).toEqual(implement);
+    expect(build.model).toBe('claude-sonnet-5-5');
   });
 });

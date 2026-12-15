@@ -30,6 +30,7 @@ const SUGGESTED_MODELS: Record<AgentName, string> = {
   design: 'claude-opus-5-5',
   'design-review': 'claude-opus-5-5',
   implement: 'claude-sonnet-5-5',
+  build: 'claude-sonnet-5-5',
   'code-review': 'claude-opus-5-5',
   merge: 'claude-sonnet-5-5',
   task: 'claude-opus-5-5',

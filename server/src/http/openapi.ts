@@ -22,7 +22,7 @@ const schemas: Record<string, Schema> = {
   Billing: enumOf('subscription', 'api'),
   Stage: enumOf('design', 'design-review', 'implement', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'),
   Size: enumOf('xs', 's', 'm', 'l', 'xl'),
-  AgentName: enumOf('classifier', 'design', 'design-review', 'implement', 'code-review', 'merge', 'task'),
+  AgentName: enumOf('classifier', 'design', 'design-review', 'implement', 'build', 'code-review', 'merge', 'task'),
   RunStatus: enumOf('queued', 'starting', 'running', 'publishing', 'paused', 'succeeded', 'failed', 'cancelled', 'lost'),
   Settings: object({
     mode: ref('Mode'),
@@ -275,7 +275,7 @@ const schemas: Record<string, Schema> = {
     runs: { ...array(ref('RunView')), description: 'Every run on the task, oldest first.' },
     agents: array(ref('TaskAgent')),
   }),
-  TaskAgent: enumOf('task', 'design', 'design-review', 'implement', 'code-review'),
+  TaskAgent: enumOf('task', 'design', 'design-review', 'implement', 'build', 'code-review'),
   TaskRepo: object({ id: int, fullName: str }),
   SkillInfo: object({ name: str, description: str }),
   TasksView: object({ repos: array(ref('TaskRepo')), agents: array(ref('TaskAgent')), tasks: array(ref('TaskSummary')), skills: { ...array(ref('SkillInfo')), description: 'The skills Workshop ships, which a new task can load.' } }),

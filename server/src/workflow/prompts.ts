@@ -8,6 +8,7 @@ export const AGENT_INFO: Record<AgentName, { label: string; description: string;
   design: { label: 'Design', description: 'Writes a design doc on the branch for M, L and XL tickets.', maxTurns: 100, timeoutMin: 60 },
   'design-review': { label: 'Design adversary', description: 'Attacks the design for L and XL tickets and revises it.', maxTurns: 80, timeoutMin: 45 },
   implement: { label: 'Implementation', description: 'Implements the ticket with tests; the Code reviewer checks it before Workshop opens the PR.', maxTurns: 300, timeoutMin: 180 },
+  build: { label: 'Build', description: 'Writes a design doc when the change warrants one, then implements and tests it; the Code reviewer checks it before Workshop opens the PR.', maxTurns: 300, timeoutMin: 180 },
   'code-review': {
     label: 'Code reviewer',
     description: 'Reviews the implementation before the pull request opens; sends problems back to design or implementation.',
@@ -21,7 +22,7 @@ export const AGENT_INFO: Record<AgentName, { label: string; description: string;
 export const AGENT_NAMES = Object.keys(AGENT_INFO) as AgentName[];
 
 /** The agents you can start on a task. The Classifier sizes tickets and Merge needs a conflict, so neither fits. */
-export const TASK_AGENTS: AgentName[] = ['task', 'design', 'design-review', 'implement', 'code-review'];
+export const TASK_AGENTS: AgentName[] = ['task', 'design', 'design-review', 'implement', 'build', 'code-review'];
 
 export const DEFAULT_PROMPTS: Record<AgentName, string> = {
   classifier: `You are the Classifier. Decide whether this ticket can be worked on autonomously, and how big it is.
@@ -58,6 +59,12 @@ Then improve the design file: append a "Review" section listing each criticism, 
 Follow the design file if there is one, and the owner's answers in the ticket comments. If the design turns out to be wrong, deviate as little as possible and say so in your summary. Follow the repository's conventions and its AGENTS.md or CLAUDE.md, and keep the change focused on the ticket.
 
 Done means the behaviour is implemented, tests cover what you changed, the relevant suites pass (say in your summary if one can't run here), and the work is committed with clear messages. A Code reviewer checks it next, then your summary becomes the pull request description: what changed, how it was tested, and anything the reviewer should look at closely.`,
+
+  build: `You are the Build agent. Make the change the ticket asks for in this repository, from design to tested commits.
+
+A design doc gives the Code reviewer and the owner the intent behind the change, so they can check the code against it and follow decisions they weren't part of. Write one when the change warrants it: when it involves a real choice between approaches, changes data, interfaces or behaviour that others rely on, or spans enough of the code that the reasoning would be hard to recover from the diff. Skip it when the change explains itself. This is a judgement, not a size rule. If you write one, put it in Markdown at the path given in the task, keep it short, commit it, and keep it in step with what you build.
+
+Then implement the change, following the repository's conventions, its AGENTS.md or CLAUDE.md, and the owner's answers in the ticket comments. Add or update tests for the behaviour you change, run them and fix failures until they pass. If a suite can't run in this environment, say so in your summary. Commit with clear messages. A Code reviewer checks your work next, then your summary becomes the pull request description: what changed, how it was tested, whether you wrote a design doc, and anything the reviewer should look at closely.`,
 
   'code-review': `You are the Code reviewer. Check the implementation on this branch before Workshop opens the pull request.
 
@@ -185,6 +192,9 @@ export interface TaskContext {
 }
 
 /** The agents that see the findings of a code review that sent the ticket back. */
+const SCREENSHOTS =
+  "If the change affects what a user sees, run the app, screenshot the changed screens or states and save them to `/work/media/`. Before and after shots are best when the old state is easy to reach. If the app can't run here, say so in your summary instead.";
+
 const REWORK_AGENTS: AgentName[] = ['design', 'design-review', 'implement', 'code-review'];
 
 /** Whether an agent's run pushes its commits. */
@@ -251,7 +261,14 @@ function taskLine(c: TaskContext): string {
         rework
           ? `Fix the ${severe ? 'severe ' : ''}code review findings above; the existing commits on the branch are your starting point. Your summary replaces the earlier one as the pull request description, so describe the whole change, not only the fixes.`
           : '',
-        "If the change affects what a user sees, run the app, screenshot the changed screens or states and save them to `/work/media/`. Before and after shots are best when the old state is easy to reach. If the app can't run here, say so in your summary instead.",
+        SCREENSHOTS,
+      ].filter(Boolean).join(' ');
+    case 'build':
+      return [
+        `Build this ticket on branch \`${c.branch}\`.`,
+        `If you write a design doc, put it at \`${c.docPath}\`; if that file already exists, follow it and keep it up to date.`,
+        reviewed ? 'Address all of the review feedback above.' : '',
+        SCREENSHOTS,
       ].filter(Boolean).join(' ');
     case 'code-review':
       return [
@@ -365,6 +382,8 @@ function defaultTaskLine(c: TaskRunContext): string {
       return `Review and improve the design at \`${c.docPath}\`, then commit.`;
     case 'implement':
       return `Implement the task, following the design at \`${c.docPath}\` if it exists.`;
+    case 'build':
+      return `Do the task. If you write a design doc, put it at \`${c.docPath}\`; if that file already exists, follow it.`;
     case 'code-review':
       return `Review the work on \`${c.branch}\` (\`git diff origin/${c.base}...HEAD\`) against the task and the design at \`${c.docPath}\` if it exists, and return your findings.`;
     default:

@@ -110,7 +110,7 @@ export type ReworkOn = 'severe' | 'moderate' | 'minor';
 /** How a ticket is built: in stages (design, then implementation) or by one Build agent. */
 export type PipelineShape = 'staged' | 'build';
 
-export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'code-review' | 'merge' | 'task';
+export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'build' | 'code-review' | 'merge' | 'task';
 export type Billing = 'subscription' | 'api';
 /** How big a container an agent gets. A host may keep separate slots and limits for small and large ones. */
 export type AgentSize = 'small' | 'standard' | 'large';

@@ -32,7 +32,7 @@ export interface CodexConfig {
 export const CODEX_VERSION = '0.172.0';
 const DEFAULT_VOLUME = 'workshop-codex-home';
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const ROLES: AgentName[] = ['classifier', 'design', 'design-review', 'implement', 'code-review', 'merge'];
+const ROLES: AgentName[] = ['classifier', 'design', 'design-review', 'implement', 'build', 'code-review', 'merge'];
 /** Every agent, unless the connection names some. */
 const DEFAULT_ROLES = ROLES.join(', ');
 
