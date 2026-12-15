@@ -20,7 +20,7 @@ import { OPENAPI } from '../src/http/openapi.ts';
 import { sweepExpiredTokens } from '../src/http/tokens.ts';
 
 // The ticket source is faked, so label edits can be recorded or made to fail, and the code host's branch rules.
-const fakeTickets = vi.hoisted(() => ({ setLabels: null as any, createTicket: null as any }));
+const fakeTickets = vi.hoisted(() => ({ setLabels: null as any, createTicket: null as any, ensureLabels: null as any }));
 const fakeVcs = vi.hoisted(() => ({ mergeRules: null as any, contributors: null as any, findUser: null as any, listPullRequests: null as any, pullRequest: null as any }));
 const started = vi.hoisted(() => [] as string[]);
 vi.mock('../src/batches.ts', async (importOriginal) => ({ ...(await importOriginal<object>()), startLoad: (id: string) => (started.push(id), Promise.resolve()) }));
@@ -806,6 +806,30 @@ describe('pipeline shape', () => {
     expect((await get()).body.ticket.pipelineShape).toBe('staged');
     run("UPDATE tickets SET pipeline_shape = 'build' WHERE id = ?", t);
     expect((await get()).body.ticket.pipelineShape).toBe('build');
+  });
+});
+
+describe('design adversary', () => {
+  it('defaults to large, saves label and rejects anything else with a readable error', async () => {
+    const conn = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('tickets', 'github', 'Issues adv', '{}', '', 'ok', 0, 0)").lastInsertRowid);
+    const id = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (1, ?, 'me/adv', 'main', 'u', 1)", conn).lastInsertRowid);
+    const put = (body: object) => request(app).put(`/api/repos/${id}`).set('cookie', cookie).send(body);
+    const repos = await request(app).get('/api/repos').set('cookie', cookie);
+    expect(repos.body.find((r: { id: number }) => r.id === id)).toMatchObject({ designAdversary: 'large' });
+
+    fakeTickets.ensureLabels = vi.fn().mockResolvedValue(undefined);
+    const ok = await put({ designAdversary: 'label' });
+    expect(ok.status).toBe(200);
+    expect(ok.body.designAdversary).toBe('label');
+    expect(fakeTickets.ensureLabels).toHaveBeenCalledTimes(1);
+    expect(fakeTickets.ensureLabels.mock.calls[0][1].map((l: { name: string }) => l.name)).toContain('workshop/adversary');
+
+    for (const bad of ['sometimes', 3, null]) {
+      const res = await put({ designAdversary: bad, priority: 4 });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Choose large, label or off for "Design adversary".');
+    }
+    expect(one('SELECT design_adversary, priority FROM repos WHERE id = ?', id)).toEqual({ design_adversary: 'label', priority: 0 });
   });
 });
 

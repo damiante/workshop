@@ -1,9 +1,9 @@
-import type { RepoAuthors, RepoView, PipelineShape, ReworkOn } from '../../server/src/api-types.ts';
+import type { RepoAuthors, RepoView, PipelineShape, DesignAdversary, ReworkOn } from '../../server/src/api-types.ts';
 
-export type RepoDraft = { selection: string; priority: string; image: string; mergeWithoutReview: boolean; raiseTickets: boolean; pushToDefault: boolean; reworkOn: ReworkOn; pipelineShape: PipelineShape; authors: RepoAuthors; selectedAuthors: string[] };
+export type RepoDraft = { selection: string; priority: string; image: string; mergeWithoutReview: boolean; raiseTickets: boolean; pushToDefault: boolean; reworkOn: ReworkOn; pipelineShape: PipelineShape; designAdversary: DesignAdversary; authors: RepoAuthors; selectedAuthors: string[] };
 
 /** The fields of a repository's settings form that differ from what's saved, as a PUT body. */
-export function repoChanges(repo: Pick<RepoView, 'selection' | 'priority' | 'image' | 'mergeWithoutReview' | 'raiseTickets' | 'pushToDefault' | 'reworkOn' | 'pipelineShape' | 'authors' | 'selectedAuthors'>, draft: RepoDraft): Record<string, string | number | boolean | string[]> {
+export function repoChanges(repo: Pick<RepoView, 'selection' | 'priority' | 'image' | 'mergeWithoutReview' | 'raiseTickets' | 'pushToDefault' | 'reworkOn' | 'pipelineShape' | 'designAdversary' | 'authors' | 'selectedAuthors'>, draft: RepoDraft): Record<string, string | number | boolean | string[]> {
   const body: Record<string, string | number | boolean | string[]> = {};
   if (draft.selection !== repo.selection) body.selection = draft.selection;
   if (Number(draft.priority) !== repo.priority) body.priority = Number(draft.priority);
@@ -13,6 +13,7 @@ export function repoChanges(repo: Pick<RepoView, 'selection' | 'priority' | 'ima
   if (draft.pushToDefault !== repo.pushToDefault) body.pushToDefault = draft.pushToDefault;
   if (draft.reworkOn !== repo.reworkOn) body.reworkOn = draft.reworkOn;
   if (draft.pipelineShape !== repo.pipelineShape) body.pipelineShape = draft.pipelineShape;
+  if (draft.designAdversary !== repo.designAdversary) body.designAdversary = draft.designAdversary;
   if (draft.authors !== repo.authors) body.authors = draft.authors;
   if (draft.selectedAuthors.join(',') !== repo.selectedAuthors.join(',')) body.selectedAuthors = draft.selectedAuthors;
   return body;

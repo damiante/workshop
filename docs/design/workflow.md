@@ -25,6 +25,7 @@ Workshop stores a ticket's state in labels on the issue, all prefixed `workshop/
 | `workshop/running` | An agent is working on it now (information only) |
 | `workshop/nominated` | You want this ticket worked on. Only matters in a repository set to nominated tickets |
 | `workshop/raised` | An agent opened this ticket for something it noticed while working on another (information, and its agents can't open more) |
+| `workshop/adversary` | You want the Design adversary on this ticket. Only you add or remove it; see **Design adversary** below |
 
 At most one stage label is present. `needs-info`, `skip` and `failed` sit alongside it and pause the ticket.
 
@@ -59,7 +60,7 @@ When several tickets in a repository are ready, work already under way goes firs
 | Classifier (delta) | accept | size of the *requested changes*, then routed the same way | No new branch |
 | Classifier | blocked | no label change | Add the blocked-by links on GitHub (`blocked_by` numbers, plus a ticket opened, or found by title or similarity, for each `raise_blockers` entry); comment the reason. The ticket stays unsized with no branch, and is classified again once its blockers close |
 | Classifier | reject | `skip`, stage removed | Comment the reason |
-| Design | done | `stage:implement` (M) or `stage:design-review` (L/XL) | Push the design doc; comment a link and summary |
+| Design | done | `stage:implement`, or `stage:design-review` per the repository's **Design adversary** setting | Push the design doc; comment a link and summary |
 | Design adversary | done | `stage:implement` | Push the revised doc; comment a summary |
 | Design or Implementation | blocked | no label change | Push partial work; link the `blocked_by` numbers and open or link the `raise_blockers` prerequisites as blocked-by; comment them. The stage runs again once they close |
 | Implementation | done | `stage:code-review` | Push; store the summary for the pull request (`tickets.handoff`); comment |
@@ -90,6 +91,8 @@ The rubric is in the default prompt, in the result schema and in the Code review
 Workshop routes on these fields, not on the reviewer's opinion (`stageForRework` in `transitions.ts`). Each repository sets the lowest severity that sends a ticket back (**Send back for rework on**, `repos.rework_on`: `severe` by default, `moderate` or `minor`); below, "severe" means "at or above that threshold" (`qualifies`). A severe finding sends the ticket back to design when the cause is the design and the ticket has one (M, L, XL), otherwise to implementation. The severe findings are stored in `tickets.rework` and given to the Design, Design adversary, Implementation and the next Code reviewer runs. After a rework, the Code reviewer marks each severe finding it was sent back for that still holds with `repeat`. A new severe problem sends the ticket back again; a repeated one means the rework failed, so the findings go into the pull request, flagged at the top. `MAX_REWORKS` (3) caps the send-backs in one review round (the first pull request, or each round of requested changes) in case every review finds something new. In a repository with **Merge without review** on, the ticket also gets `workshop/needs-info` so it can't merge unattended; remove the label to let it merge, or request changes.
 
 Each repository also sets a **Pipeline shape** (`repos.pipeline_shape`: `staged`, the default, is design then implementation; `build` is one Build agent). When the Classifier accepts a ticket, Workshop copies the repository's shape to `tickets.pipeline_shape`, so changing the setting never moves a ticket already in flight; a null there (tickets classified earlier) means `staged`. Routing doesn't use the shape yet.
+
+**Design adversary.** Each repository sets when the Design adversary reviews a design (`repos.design_adversary`). It applies to the `staged` shape and is read when Design finishes (including after a rework sends the ticket back to design), not fixed at classification. With `large`, the default, L and XL tickets get the review. With `label`, only tickets labelled `workshop/adversary` do. With `off`, none do. The label also asks for the review on any size, including M, under `large`, but never under `off`. Only the owner adds or removes `workshop/adversary`; Workshop never touches it. The Design adversary stays pickable on tasks whatever the setting.
 
 Findings below the threshold are listed in the pull request's Code review section for you to decide on. At most 30 findings are shown, with long text cut.
 

@@ -115,6 +115,23 @@ describe('planTransition', () => {
     expect(planTransition(ctx({ agent: 'design', labels: l }), { outcome: 'done', summary: 'ok' }).add).toEqual([label.stage('design-review')]);
   });
 
+  describe('the Design adversary setting', () => {
+    const cases = (['large', 'label', 'off', undefined] as const).flatMap((setting) =>
+      (['m', 'l', 'xl'] as const).flatMap((size) =>
+        [false, true].map((tagged) => {
+          const reviews = setting !== 'off' && (tagged || ((setting ?? 'large') === 'large' && size !== 'm'));
+          return { setting, size, tagged, expected: reviews ? 'design-review' : 'implement' } as const;
+        }),
+      ),
+    );
+    it.each(cases)('$setting, size $size, label $tagged goes to $expected', ({ setting, size, tagged, expected }) => {
+      const labels = [label.size(size), label.stage('design'), ...(tagged ? [label.adversary] : [])];
+      const plan = planTransition(ctx({ agent: 'design', labels, designAdversary: setting }), { outcome: 'done', summary: 'ok' });
+      expect(plan.add).toEqual([label.stage(expected)]);
+      expect([...plan.add, ...plan.remove]).not.toContain(label.adversary);
+    });
+  });
+
   it('design review goes to implement', () => {
     const labels = [label.size('xl'), label.stage('design-review')];
     const plan = planTransition(ctx({ agent: 'design-review', labels }), { outcome: 'done', summary: 'ok' });

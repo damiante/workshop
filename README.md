@@ -25,7 +25,7 @@ Every few minutes Workshop reads open issues opened by you (or anyone else you l
    - **Running out of turns or time continues from progress.** If an agent hits its turn limit or time limit, Workshop continues the same session on the same volume with fresh limits, up to twice. Only an L or XL ticket that still runs out after that gets `workshop/too-big` and goes back to the Classifier to be broken down.
    - A part can itself be broken down once more; a part of a part is worked on as it is.
 2. **Design** (M, L and XL only). The Design agent writes a design doc on the branch.
-3. **Design review** (L and XL only). The Design adversary attacks the design and revises it.
+3. **Design review** (L and XL only by default; per repository, only on tickets labelled `workshop/adversary`, or never). The Design adversary attacks the design and revises it.
 4. **Implement.** The Implementation agent writes the change and tests and pushes them.
 5. **Code review.** The Code reviewer reads the change and runs the tests, and reports what it finds. It changes nothing.
    - Severe problems (the change doesn't do what the ticket asks, breaks something, loses data, opens a security hole) send the ticket back automatically: to design when the design is at fault and the ticket has one, otherwise to implementation. This happens up to 3 times per review round. Problems that remain after that are flagged at the top of the pull request. **Send back for rework on** (per repository) lowers the bar to moderate findings (verified problems with a concrete consequence) or to all findings.

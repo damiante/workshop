@@ -1,4 +1,4 @@
-import type { DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, PipelineShape, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
+import type { DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, PipelineShape, DesignAdversary, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
 import { getConnection, ticketsOf, vcsOf } from './providers/index.ts';
@@ -27,6 +27,7 @@ export interface RepoRow {
   push_to_default: number;
   rework_on: ReworkOn;
   pipeline_shape: PipelineShape;
+  design_adversary: DesignAdversary;
   authors: RepoAuthors;
   selected_authors: string;
   merge_warning: string | null;
@@ -321,6 +322,7 @@ export function repoView(r: RepoRow): RepoView {
     pushToDefault: Boolean(r.push_to_default),
     reworkOn: r.rework_on,
     pipelineShape: r.pipeline_shape,
+    designAdversary: r.design_adversary,
     authors: r.authors,
     selectedAuthors: JSON.parse(r.selected_authors) as string[],
   };

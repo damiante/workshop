@@ -1,4 +1,4 @@
-import type { AgentName, ReworkOn, Size } from '../api-types.ts';
+import type { AgentName, DesignAdversary, ReworkOn, Size } from '../api-types.ts';
 import { joinRefs } from '../scheduler/gates.ts';
 import { addNeeds, applyEdits, label, labelDiff, moveTo, parseLabels, setSize, stageAfterClassify, stageAfterDesign, STAGE_OF_AGENT, type TicketState } from './labels.ts';
 import type { AgentResult, ClassifierResult, Finding, Noticed, Part, Rescue, ReviewResult, Rework, WorkResult } from './schemas.ts';
@@ -72,6 +72,8 @@ export interface PlanContext {
   reworkOn?: ReworkOn;
   /** The repository lets Workshop open tickets for what agents find. Undefined is off. */
   raiseTickets?: boolean;
+  /** When the Design adversary runs. Undefined is large. */
+  designAdversary?: DesignAdversary;
 }
 
 const NEXT_TEXT = { implement: 'implementation', design: 'design', 'design-review': 'design review' } as const;
@@ -176,7 +178,7 @@ export function planTransition(ctx: PlanContext, result: AgentResult): Plan {
   const doc = `[\`${ctx.docPath}\`](${ctx.docUrl})`;
   switch (ctx.agent) {
     case 'design': {
-      const next = stageAfterDesign(ctx.state.size);
+      const next = stageAfterDesign(ctx.state.size, ctx.labels, ctx.designAdversary);
       return { ...moveTo(ctx.labels, next), publish: true, comment: `Design written: ${doc}\n\n${r.summary}\n\nNext: ${NEXT_TEXT[next]}.` };
     }
     case 'design-review':

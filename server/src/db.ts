@@ -507,6 +507,10 @@ export const MIGRATIONS = [
   ALTER TABLE runs ADD COLUMN cc_version TEXT;             -- Claude Code version from the session's init event; null for Codex and older runs
   `,
   `ALTER TABLE runs ADD COLUMN continuations INTEGER NOT NULL DEFAULT 0; -- sessions continued after reaching the turn or time limit`,
+  `
+  -- When the Design adversary reviews a design (#230): large (L and XL tickets), label (tickets labelled workshop/adversary) or off.
+  ALTER TABLE repos ADD COLUMN design_adversary TEXT NOT NULL DEFAULT 'large';
+  `,
 ];
 
 export let db: DatabaseSync;

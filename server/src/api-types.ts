@@ -97,6 +97,8 @@ export interface RepoView {
   reworkOn: ReworkOn;
   /** How tickets are built. Tickets keep the shape they were classified with. */
   pipelineShape: PipelineShape;
+  /** When the Design adversary reviews a design. */
+  designAdversary: DesignAdversary;
   /** Whose tickets this repository works on. Your ticket authors (Settings) and Workshop's App always count. */
   authors: RepoAuthors;
   selectedAuthors: string[];
@@ -109,6 +111,9 @@ export type ReworkOn = 'severe' | 'moderate' | 'minor';
 
 /** How a ticket is built: in stages (design, then implementation) or by one Build agent. */
 export type PipelineShape = 'staged' | 'build';
+
+/** When the Design adversary reviews a design: L and XL tickets, only tickets labelled workshop/adversary, or never. A labelled ticket always gets it unless it's off. */
+export type DesignAdversary = 'large' | 'label' | 'off';
 
 export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'code-review' | 'merge' | 'task';
 export type Billing = 'subscription' | 'api';

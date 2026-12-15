@@ -136,6 +136,22 @@ describe('the pipeline shape migration', () => {
   });
 });
 
+describe('the design adversary migration', () => {
+  it('is additive: existing repositories read as large', () => {
+    const db = before();
+    db.exec('BEGIN');
+    const last = MIGRATIONS.findIndex((m) => m.includes('design_adversary'));
+    expect(MIGRATIONS[last]).toContain('design_adversary');
+    for (const m of MIGRATIONS.slice(TASKS, last)) db.exec(m);
+    db.exec('COMMIT');
+    const repoBefore = db.prepare('SELECT * FROM repos WHERE id = 5').get();
+    db.exec(MIGRATIONS[last]);
+    const { design_adversary: setting, ...rest } = db.prepare('SELECT * FROM repos WHERE id = 5').get() as Record<string, unknown>;
+    expect(setting).toBe('large');
+    expect(rest).toEqual(repoBefore);
+  });
+});
+
 describe('upgrading an install from before ticket batch loading (#218)', () => {
   it('adds the load columns to a database that already has the carry column', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'workshop-db-'));

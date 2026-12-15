@@ -973,6 +973,7 @@ async function publishRun(ctx: Ctx) {
         pushToDefault: Boolean(ctx.repo.push_to_default),
         hasPr: t.pr_number !== null,
         reworkOn: ctx.repo.rework_on,
+        designAdversary: ctx.repo.design_adversary,
         raiseTickets: Boolean(ctx.repo.raise_tickets),
       },
       result,

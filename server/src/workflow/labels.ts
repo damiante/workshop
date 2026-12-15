@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { AgentName, AgentSize, Size, Stage, TicketStatePatch } from '../api-types.ts';
+import type { AgentName, DesignAdversary, AgentSize, Size, Stage, TicketStatePatch } from '../api-types.ts';
 import type { LabelDef } from '../providers/types.ts';
 
 export const SIZES: Size[] = ['xs', 's', 'm', 'l', 'xl'];
@@ -22,6 +22,8 @@ export const label = {
   split: 'workshop/split',
   /** An agent ran out of turns or time on the whole ticket: the Classifier breaks it down next. */
   tooBig: 'workshop/too-big',
+  /** You want the Design adversary to review this ticket's design. Workshop never adds or removes it. */
+  adversary: 'workshop/adversary',
 };
 
 const STAGE_TEXT: Record<Stage, string> = {
@@ -47,6 +49,7 @@ export const LABEL_DEFS: LabelDef[] = [
   { name: label.raised, color: '6b7a8f', description: 'Workshop: an agent opened this for something it noticed while working on another ticket' },
   { name: label.split, color: '9e9e9e', description: 'Workshop: broken into smaller tickets, worked on instead of this one' },
   { name: label.tooBig, color: 'b38b42', description: 'Workshop: too big to finish in one go. The Classifier breaks it down next' },
+  { name: label.adversary, color: '5c6b73', description: 'Workshop: the Design adversary reviews the design (if the repository allows it)' },
 ];
 
 export interface TicketState {
@@ -115,13 +118,16 @@ export function describeStep(step: Step | null, stage: Stage | null = null): str
   return step.mode === 'delta' ? 'Re-classify requested changes' : AGENT_TEXT[step.agent];
 }
 
-/** XS/S skip design; M gets a design; L/XL also get a design review. */
+/** XS/S skip design; M, L and XL get a design (the Design adversary's review depends on the repository's setting). */
 export function stageAfterClassify(size: Size): 'implement' | 'design' {
   return size === 'xs' || size === 's' ? 'implement' : 'design';
 }
 
-export function stageAfterDesign(size: Size | null): 'implement' | 'design-review' {
-  return size === 'l' || size === 'xl' ? 'design-review' : 'implement';
+/** M, L and XL get a design; the Design adversary reviews it per the repository's setting (undefined is large). */
+export function stageAfterDesign(size: Size | null, labels: string[], setting: DesignAdversary = 'large'): 'implement' | 'design-review' {
+  if (setting === 'off') return 'implement';
+  if (labels.includes(label.adversary)) return 'design-review';
+  return setting === 'large' && (size === 'l' || size === 'xl') ? 'design-review' : 'implement';
 }
 
 /** Label edits that move a ticket to `stage` (or clear the stage), leaving one stage label at most. */
