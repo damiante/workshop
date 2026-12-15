@@ -1,4 +1,4 @@
-import type { AgentName, DesignAdversary, ReworkOn, Size } from '../api-types.ts';
+import type { AgentName, DesignAdversary, PipelineShape, ReworkOn, Size } from '../api-types.ts';
 import { joinRefs } from '../scheduler/gates.ts';
 import { addNeeds, applyEdits, label, labelDiff, moveTo, parseLabels, setSize, stageAfterClassify, stageAfterDesign, STAGE_OF_AGENT, type TicketState } from './labels.ts';
 import type { AgentResult, ClassifierResult, Finding, Noticed, Part, Rescue, ReviewResult, Rework, WorkResult } from './schemas.ts';
@@ -17,6 +17,8 @@ export interface Plan {
   /** Open these smaller tickets in this one's place. Workshop lists them under `comment`. */
   split?: Part[];
   createBranch?: boolean;
+  /** Store the ticket's pipeline shape (an accepting Classifier). */
+  shape?: PipelineShape;
   /** Push the agent's commits. */
   publish?: boolean;
   /** Open (or update) the pull request and request review. */
@@ -74,9 +76,11 @@ export interface PlanContext {
   raiseTickets?: boolean;
   /** When the Design adversary runs. Undefined is large. */
   designAdversary?: DesignAdversary;
+  /** The ticket's pipeline shape; the repository's, for a Classifier run on a new ticket. */
+  shape: PipelineShape;
 }
 
-const NEXT_TEXT = { implement: 'implementation', design: 'design', 'design-review': 'design review' } as const;
+const NEXT_TEXT = { implement: 'implementation', build: 'build', design: 'design', 'design-review': 'design review' } as const;
 
 /** Backstop on automatic send-backs per review round, in case every review finds a new problem. */
 export const MAX_REWORKS = 3;
@@ -97,10 +101,11 @@ export const qualifies = (f: Finding, on: ReworkOn) => SEVERITY_ORDER.indexOf(f.
 export const effectiveFindings = (findings: Finding[]): Finding[] =>
   findings.map((f) => (f.severity !== 'minor' && !f.consequence?.trim() ? { ...f, severity: 'minor' } : f));
 
-/** Where qualifying findings send a ticket: design when the design is at fault and the ticket has one, else implementation. */
-export function stageForRework(size: Size | null, findings: Finding[], on: ReworkOn = 'severe'): 'design' | 'implement' | null {
+/** Where qualifying findings send a ticket: Build for the build shape; else design when the design is at fault and the ticket has one, else implementation. */
+export function stageForRework(size: Size | null, findings: Finding[], on: ReworkOn = 'severe', shape: PipelineShape = 'staged'): 'design' | 'implement' | 'build' | null {
   const qualifying = findings.filter((f) => qualifies(f, on));
   if (!qualifying.length) return null;
+  if (shape === 'build') return 'build';
   const designed = size === 'm' || size === 'l' || size === 'xl';
   return designed && qualifying.some((f) => f.cause === 'design') ? 'design' : 'implement';
 }
@@ -185,6 +190,8 @@ export function planTransition(ctx: PlanContext, result: AgentResult): Plan {
       return { ...moveTo(ctx.labels, 'implement'), publish: true, comment: `Design reviewed and revised: ${doc}\n\n${r.summary}\n\nNext: implementation.` };
     case 'implement':
       return { ...moveTo(ctx.labels, 'code-review'), publish: true, handOff: true, comment: 'Implementation finished and pushed. Next: code review.' };
+    case 'build':
+      return { ...moveTo(ctx.labels, 'code-review'), publish: true, handOff: true, comment: 'Build finished and pushed. Next: code review.' };
     case 'code-review':
       return planReview(ctx, r as ReviewResult);
     case 'merge':
@@ -192,8 +199,6 @@ export function planTransition(ctx: PlanContext, result: AgentResult): Plan {
       return { add: [], remove: [], publish: true, merge: true };
     case 'task':
       return { add: [], remove: [], failure: 'Tasks have no ticket to update.' }; // publishTask handles them
-    case 'build':
-      return { add: [], remove: [], failure: 'Tickets are not routed to the Build agent yet.' }; // BUILD-02 routes tickets to it
   }
 }
 
@@ -206,7 +211,7 @@ function planReview(ctx: PlanContext, r: ReviewResult): Plan {
   const on = ctx.reworkOn ?? 'severe';
   const findings = effectiveFindings(r.findings ?? []);
   const review = { ...r, findings };
-  const target = stageForRework(ctx.state.size, findings, on);
+  const target = stageForRework(ctx.state.size, findings, on, ctx.shape);
   // A send-back whose publish failed (say, GitHub errored after the rework was stored) left no new handoff: don't count it.
   const pending = ctx.rework?.handoffRunId !== undefined && ctx.rework.handoffRunId === ctx.handoffRunId;
   const count = (ctx.rework?.count ?? 0) - (pending ? 1 : 0);
@@ -314,11 +319,12 @@ function planClassifier(ctx: PlanContext, r: ClassifierResult): Plan {
     };
   }
   const size = r.size!;
-  const next = stageAfterClassify(size);
+  const next = stageAfterClassify(size, ctx.shape);
   const what = ctx.mode === 'delta' ? 'the requested changes' : 'this ticket';
   return {
     ...combine(setSize(ctx.labels, size), moveTo(ctx.labels, next), addNeeds(ctx.labels, r.capabilities ?? []), { add: [], remove: ctx.labels.filter((l) => l === label.tooBig) }),
     createBranch: ctx.mode === 'normal',
+    shape: ctx.shape,
     // A new classification starts a new review round.
     rework: null,
     ...(r.ui !== undefined ? { ui: r.ui === true } : {}),

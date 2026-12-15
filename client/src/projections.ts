@@ -73,6 +73,7 @@ const STAGE_COUNT: Record<Stage | 'new', string> = {
   design: 'in design',
   'design-review': 'in design review',
   implement: 'to implement',
+  build: 'to build',
   'code-review': 'in code review',
   merge: 'to merge',
   reconcile: 'to reconcile',

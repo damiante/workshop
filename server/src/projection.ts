@@ -1,4 +1,4 @@
-import type { AgentName, Size, Stage, UsageWindow, WindowProjection } from './api-types.ts';
+import type { AgentName, PipelineShape, Size, Stage, UsageWindow, WindowProjection } from './api-types.ts';
 
 /** Pure projections for the Usage page: no database, no clock. */
 
@@ -54,19 +54,24 @@ export const BACKLOG_HISTORY = 90 * 86400_000,
   HORIZON = 60 * 86400_000;
 
 const PIPELINE: AgentName[] = ['classifier', 'design', 'design-review', 'implement', 'code-review', 'merge'];
+const BUILD_PIPELINE: AgentName[] = ['classifier', 'build', 'code-review', 'merge'];
 
 /** Agents a ticket at `stage` may still need, in pipeline order. Empty for pr-review (waiting on you). */
-export function remainingAgents(stage: Stage | null): AgentName[] {
+export function remainingAgents(stage: Stage | null, shape: PipelineShape = 'staged'): AgentName[] {
+  const pipeline = shape === 'build' ? BUILD_PIPELINE : PIPELINE;
   switch (stage) {
     case null:
     case 'reclassify':
-      return PIPELINE;
+      return pipeline;
+    case 'build':
+      return BUILD_PIPELINE.slice(1);
     case 'design':
     case 'design-review':
     case 'implement':
+      return PIPELINE.slice(PIPELINE.indexOf(stage));
     case 'code-review':
     case 'merge':
-      return PIPELINE.slice(PIPELINE.indexOf(stage));
+      return pipeline.slice(pipeline.indexOf(stage));
     case 'reconcile':
       return ['merge'];
     case 'pr-review':
@@ -108,10 +113,10 @@ export function costTable(rows: { ticket: number; size: Size | null; agent: Agen
 }
 
 /** A ticket's expected remaining spend by agent, or null when no finished ticket exists to estimate from. */
-export function ticketEstimate(table: CostTable, size: Size | null, stage: Stage | null): Partial<Record<AgentName, Spent>> | null {
+export function ticketEstimate(table: CostTable, size: Size | null, stage: Stage | null, shape: PipelineShape = 'staged'): Partial<Record<AgentName, Spent>> | null {
   if (table.all.tickets === 0) return null;
   const means = size && table[size].tickets >= MIN_TICKETS ? table[size].byAgent : table.all.byAgent;
-  return Object.fromEntries(remainingAgents(stage).map((a) => [a, means[a] ?? { usd: 0, tokens: 0 }]));
+  return Object.fromEntries(remainingAgents(stage, shape).map((a) => [a, means[a] ?? { usd: 0, tokens: 0 }]));
 }
 
 /** A ceiling on an account, in token-equivalent USD. `limit` is a block Claude reported; it opens at `resetsAt`. */

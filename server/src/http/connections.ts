@@ -430,6 +430,8 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
     if (designAdversary === 'label' && repo.enabled && enabled !== false) await sourceFor(repo).ensureLabels(repoRef(repo), LABEL_DEFS);
     run('UPDATE repos SET design_adversary = ? WHERE id = ?', designAdversary, repo.id);
   }
+  // Repositories turned on before the build stage existed don't have its label yet.
+  if (pipelineShape === 'build' && repo.enabled && enabled !== false) await sourceFor(repo).ensureLabels(repoRef(repo), LABEL_DEFS);
   if (pipelineShape !== undefined) run('UPDATE repos SET pipeline_shape = ? WHERE id = ?', pipelineShape, repo.id);
   if (reworkOn !== undefined) run('UPDATE repos SET rework_on = ? WHERE id = ?', reworkOn, repo.id);
   const authorsChanged = (authors !== undefined && authors !== repo.authors) || (selectedAuthors !== undefined && JSON.stringify(selectedAuthors) !== repo.selected_authors);

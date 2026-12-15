@@ -1,6 +1,6 @@
 # Ticket workflow
 
-How a ticket moves from "new issue" to "merged", what each agent receives and returns, and what Workshop does with the result. This follows [ticket-state-transition.drawio.svg](ticket-state-transition.drawio.svg).
+How a ticket moves from "new issue" to "merged", what each agent receives and returns, and what Workshop does with the result. This follows [ticket-state-transition.drawio.svg](ticket-state-transition.drawio.svg), which shows the `staged` shape; the `build` shape replaces Design, Design adversary and Implementation with one Build stage (see below).
 
 ## Labels are the state
 
@@ -14,6 +14,7 @@ Workshop stores a ticket's state in labels on the issue, all prefixed `workshop/
 | `workshop/stage:design` | Design next |
 | `workshop/stage:design-review` | Design adversary next |
 | `workshop/stage:implement` | Implementation next |
+| `workshop/stage:build` | Build agent next (the `build` shape) |
 | `workshop/stage:code-review` | Code reviewer next (the work is pushed, the pull request isn't open yet) |
 | `workshop/stage:pr-review` | Pull request open, waiting for your review |
 | `workshop/stage:merge` | Approved: merge next |
@@ -38,7 +39,7 @@ At most one stage label is present. `needs-info`, `skip` and `failed` sit alongs
 | Closed, or labelled `needs-info`, `skip` or `failed` | Nothing |
 | No stage label | Classifier |
 | `stage:reclassify` | Classifier, in delta mode |
-| `stage:design` / `design-review` / `implement` / `code-review` | That agent |
+| `stage:design` / `design-review` / `implement` / `build` / `code-review` | That agent |
 | `stage:reconcile` | Merge agent, merging the saved work (`tickets.rescue`) into the branch |
 | `stage:pr-review` | Nothing: waiting for your review |
 | `stage:merge` | Merge through the API, or the Merge agent if there are conflicts. Outside pull requests Workshop can't push to are carried on a branch of its own and merged with a merge commit |
@@ -55,17 +56,19 @@ When several tickets in a repository are ready, work already under way goes firs
 
 | Agent | Result | Labels | Also |
 |---|---|---|---|
-| Classifier | accept, XS or S | size, `stage:implement` | Create the branch `workshop/<n>-<slug>`, linked to the issue; comment the size and reason |
-| Classifier | accept, M, L or XL | size, `stage:design` | Same |
+| Classifier | accept, XS or S, staged shape | size, `stage:implement` | Create the branch `workshop/<n>-<slug>`, linked to the issue; comment the size and reason |
+| Classifier | accept, M, L or XL, staged shape | size, `stage:design` | Same |
+| Classifier | accept, build shape | size, `stage:build` | Same; any size |
 | Classifier (delta) | accept | size of the *requested changes*, then routed the same way | No new branch |
 | Classifier | blocked | no label change | Add the blocked-by links on GitHub (`blocked_by` numbers, plus a ticket opened, or found by title or similarity, for each `raise_blockers` entry); comment the reason. The ticket stays unsized with no branch, and is classified again once its blockers close |
 | Classifier | reject | `skip`, stage removed | Comment the reason |
 | Design | done | `stage:implement`, or `stage:design-review` per the repository's **Design adversary** setting | Push the design doc; comment a link and summary |
 | Design adversary | done | `stage:implement` | Push the revised doc; comment a summary |
-| Design or Implementation | blocked | no label change | Push partial work; link the `blocked_by` numbers and open or link the `raise_blockers` prerequisites as blocked-by; comment them. The stage runs again once they close |
+| Design, Implementation or Build | blocked | no label change | Push partial work; link the `blocked_by` numbers and open or link the `raise_blockers` prerequisites as blocked-by; comment them. The stage runs again once they close |
 | Implementation | done | `stage:code-review` | Push; store the summary for the pull request (`tickets.handoff`); comment |
+| Build | done | `stage:code-review` | Push; store the summary for the pull request (`tickets.handoff`); comment |
 | Code reviewer | done, nothing at or above the rework threshold | `stage:pr-review` | Open the pull request with the Implementation summary and a Code review section, or comment on the existing one after a review round. Request your review |
-| Code reviewer | done, findings at or above the threshold, reworks left this round | `stage:design` (M/L/XL, design at fault) or `stage:implement` | Store those findings (`tickets.rework`); comment them. Nothing is pushed |
+| Code reviewer | done, findings at or above the threshold, reworks left this round | `stage:design` (M/L/XL, design at fault) or `stage:implement`; `stage:build` for build tickets, whatever the cause | Store those findings (`tickets.rework`); comment them. Nothing is pushed |
 | Code reviewer | done, qualifying findings after `MAX_REWORKS` or an unfixed repeat | `stage:pr-review` (plus `needs-info` with Merge without review) | Open or update the pull request with the findings flagged at the top |
 | Merge | done | none | Push the conflict resolution, then merge through the API |
 | Merge (reconcile) | done | the interrupted stage's labels | Push, delete the rescue branch, then finish the interrupted stage (for example store the Implementation summary and move to code review) |
@@ -76,7 +79,7 @@ The design document lives at `docs/workshop/<n>-<slug>.md` on the ticket's branc
 
 ## Code review
 
-Every ticket gets a code review after Implementation, before the pull request opens. The Code reviewer reads the diff against the base branch, runs the tests and type-check, and returns findings. It never publishes: anything it changes or commits is discarded with its container.
+Every ticket gets a code review after Implementation or Build, before the pull request opens. The Code reviewer reads the diff against the base branch, runs the tests and type-check, and returns findings. It never publishes: anything it changes or commits is discarded with its container.
 
 Each finding has a severity and a cause:
 
@@ -88,9 +91,9 @@ Each finding has a severity and a cause:
 
 The rubric is in the default prompt, in the result schema and in the Code reviewer's fixed protocol text, so a customised prompt can't loosen it.
 
-Workshop routes on these fields, not on the reviewer's opinion (`stageForRework` in `transitions.ts`). Each repository sets the lowest severity that sends a ticket back (**Send back for rework on**, `repos.rework_on`: `severe` by default, `moderate` or `minor`); below, "severe" means "at or above that threshold" (`qualifies`). A severe finding sends the ticket back to design when the cause is the design and the ticket has one (M, L, XL), otherwise to implementation. The severe findings are stored in `tickets.rework` and given to the Design, Design adversary, Implementation and the next Code reviewer runs. After a rework, the Code reviewer marks each severe finding it was sent back for that still holds with `repeat`. A new severe problem sends the ticket back again; a repeated one means the rework failed, so the findings go into the pull request, flagged at the top. `MAX_REWORKS` (3) caps the send-backs in one review round (the first pull request, or each round of requested changes) in case every review finds something new. In a repository with **Merge without review** on, the ticket also gets `workshop/needs-info` so it can't merge unattended; remove the label to let it merge, or request changes.
+Workshop routes on these fields, not on the reviewer's opinion (`stageForRework` in `transitions.ts`). Each repository sets the lowest severity that sends a ticket back (**Send back for rework on**, `repos.rework_on`: `severe` by default, `moderate` or `minor`); below, "severe" means "at or above that threshold" (`qualifies`). On a build ticket every qualifying finding goes back to Build. Otherwise a severe finding sends the ticket back to design when the cause is the design and the ticket has one (M, L, XL), otherwise to implementation. The severe findings are stored in `tickets.rework` and given to the Design, Design adversary, Implementation, Build and the next Code reviewer runs. After a rework, the Code reviewer marks each severe finding it was sent back for that still holds with `repeat`. A new severe problem sends the ticket back again; a repeated one means the rework failed, so the findings go into the pull request, flagged at the top. `MAX_REWORKS` (3) caps the send-backs in one review round (the first pull request, or each round of requested changes) in case every review finds something new. In a repository with **Merge without review** on, the ticket also gets `workshop/needs-info` so it can't merge unattended; remove the label to let it merge, or request changes.
 
-Each repository also sets a **Pipeline shape** (`repos.pipeline_shape`: `staged`, the default, is design then implementation; `build` is one Build agent). When the Classifier accepts a ticket, Workshop copies the repository's shape to `tickets.pipeline_shape`, so changing the setting never moves a ticket already in flight; a null there (tickets classified earlier) means `staged`. Routing doesn't use the shape yet. The Usage page compares the shapes (`GET /api/pipeline-shapes`): merged PRs and cost come from `tickets` and `spend`; send-backs (a successful code-review run followed by a design or implementation run), change requests (a delta Classifier run on a ticket with a PR) and time to PR (the end of the code-review run that opened it) are inferred from the order of the ticket's runs, so they only cover tickets whose runs are all still within the retention period.
+Each repository also sets a **Pipeline shape** (`repos.pipeline_shape`: `staged`, the default, is design then implementation; `build` is one Build agent). When the Classifier accepts a ticket, Workshop copies the repository's shape to `tickets.pipeline_shape`, so changing the setting never moves a ticket already in flight; a null there (tickets classified earlier) means `staged`. Routing uses only the ticket's stored shape, never its current stage: a `build` ticket goes Classifier → Build → Code reviewer → pull request, and rework goes back to Build (still bounded by `MAX_REWORKS`); a `staged` ticket, or one with no shape, keeps the design/implementation route even when the repository setting flips mid-flight, including its rework and any re-sizing of requested changes (a delta Classifier keeps the ticket's shape, filling `staged` when none). A ticket moved by hand to another stage runs that stage's agent. Build writes a design doc at the same path as Design only when it judges one warranted, so a build ticket's pull request has no Design link. The Usage page compares the shapes (`GET /api/pipeline-shapes`): merged PRs and cost come from `tickets` and `spend`; send-backs (a successful code-review run followed by a design or implementation run), change requests (a delta Classifier run on a ticket with a PR) and time to PR (the end of the code-review run that opened it) are inferred from the order of the ticket's runs, so they only cover tickets whose runs are all still within the retention period.
 
 **Design adversary.** Each repository sets when the Design adversary reviews a design (`repos.design_adversary`). It applies to the `staged` shape and is read when Design finishes (including after a rework sends the ticket back to design), not fixed at classification. With `large`, the default, L and XL tickets get the review. With `label`, only tickets labelled `workshop/adversary` do. With `off`, none do. The label also asks for the review on any size, including M, under `large`, but never under `off`. Only the owner adds or removes `workshop/adversary`; Workshop never touches it. The Design adversary stays pickable on tasks whatever the setting.
 

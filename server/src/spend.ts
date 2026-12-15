@@ -20,7 +20,7 @@ import { getConnection, hasApiKey, listConnections } from './providers/index.ts'
 import type { RunRow } from './runs.ts';
 import { startOfDay } from './scheduler/gates.ts';
 import { getSettings } from './settings.ts';
-import { getRepo, isAllowedTicket, labelsOf, openTicketsSql, ticketInScope, type TicketRow } from './tickets.ts';
+import { getRepo, isAllowedTicket, labelsOf, openTicketsSql, shapeOf, ticketInScope, type TicketRow } from './tickets.ts';
 import { parseLabels } from './workflow/labels.ts';
 
 /** Adds one `claude` invocation's result to the ledger and to the run's own totals (a resumed run sums its invocations). */
@@ -330,7 +330,7 @@ export function usageHistory(range: UsageRange, timeZone: string, now = Date.now
 }
 
 /** The order `byStage` lists stages in: the pipeline's. */
-const STAGE_ORDER: (Stage | 'new')[] = ['new', 'reclassify', 'design', 'design-review', 'implement', 'code-review', 'merge', 'reconcile'];
+const STAGE_ORDER: (Stage | 'new')[] = ['new', 'reclassify', 'design', 'design-review', 'implement', 'build', 'code-review', 'merge', 'reconcile'];
 
 /**
  * Open tickets, what they should cost and when they finish. Each is costed at what finished tickets of its size spent
@@ -346,17 +346,17 @@ function backlog(
     if (!isAllowedTicket(t, repo) || !ticketInScope(t, repo)) return [];
     const state = parseLabels(labelsOf(t));
     if (state.needsInfo || state.skip || state.failed || state.stage === 'pr-review') return [];
-    return [state];
+    return [{ state, shape: state.size ? shapeOf(t) : repo.pipeline_shape }];
   });
 
-  // One row per finished ticket and agent: closed, with an Implementation run in the window.
+  // One row per finished ticket and agent: closed, with an Implementation or Build run in the window.
   const history = all<{ ticket: number; labels: string; agent: AgentName; usd: number; tokens: number }>(
     `SELECT t.id AS ticket, t.labels, s.agent, SUM(s.cost_usd) AS usd, SUM(s.input_tokens + s.output_tokens) AS tokens
      FROM spend s JOIN repos r ON r.full_name = s.repo JOIN tickets t ON t.repo_id = r.id AND t.number = s.ticket
      WHERE t.state = 'closed' AND s.ts >= ? AND s.agent IS NOT NULL GROUP BY t.id, s.agent`,
     now - BACKLOG_HISTORY,
   );
-  const implemented = new Set(history.filter((h) => h.agent === 'implement').map((h) => h.ticket));
+  const implemented = new Set(history.filter((h) => h.agent === 'implement' || h.agent === 'build').map((h) => h.ticket));
   const table = costTable(
     history.filter((h) => implemented.has(h.ticket)).map((h) => ({ ticket: h.ticket, size: parseLabels(JSON.parse(h.labels)).size, agent: h.agent, usd: h.usd, tokens: h.tokens })),
   );
@@ -365,10 +365,10 @@ function backlog(
   const left = { subscription: { usd: 0, tokens: 0 }, api: { usd: 0, tokens: 0 } };
   let unestimated = 0;
   const counts = new Map<Stage | 'new', number>();
-  for (const state of open) {
+  for (const { state, shape } of open) {
     const key = state.stage ?? 'new';
     counts.set(key, (counts.get(key) ?? 0) + 1);
-    const estimate = ticketEstimate(table, state.size, state.stage);
+    const estimate = ticketEstimate(table, state.size, state.stage, shape);
     if (!estimate) {
       unestimated++;
       continue;

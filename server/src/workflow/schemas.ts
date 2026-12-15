@@ -53,7 +53,7 @@ export interface Noticed {
 export const MAX_NOTICED = 3;
 
 /** The work agents that may stop on a prerequisite that has no ticket yet (`outcome: "blocked"`). */
-export const BLOCKING_AGENTS: AgentName[] = ['design', 'implement'];
+export const BLOCKING_AGENTS: AgentName[] = ['design', 'implement', 'build'];
 
 /** Something wrong with the environment the agent ran in, not with the ticket's own code. Becomes an alert. */
 export interface HarnessProblem {

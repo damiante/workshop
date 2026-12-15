@@ -109,6 +109,16 @@ describe('remainingAgents', () => {
     expect(remainingAgents('reconcile')).toEqual(['merge']);
     expect(remainingAgents('pr-review')).toEqual([]);
   });
+
+  it('follows the build pipeline for build tickets', () => {
+    const all = ['classifier', 'build', 'code-review', 'merge'];
+    expect(remainingAgents(null, 'build')).toEqual(all);
+    expect(remainingAgents('reclassify', 'build')).toEqual(all);
+    expect(remainingAgents('build', 'build')).toEqual(all.slice(1));
+    expect(remainingAgents('code-review', 'build')).toEqual(['code-review', 'merge']);
+    expect(remainingAgents('merge', 'build')).toEqual(['merge']);
+    expect(remainingAgents('implement', 'build')).toEqual(['implement', 'code-review', 'merge']);
+  });
 });
 
 describe('costTable and ticketEstimate', () => {

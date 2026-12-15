@@ -39,6 +39,7 @@ export const STAGE_TEXT: Record<Stage, string> = {
   design: 'Design',
   'design-review': 'Design review',
   implement: 'Implementation',
+  build: 'Build',
   'code-review': 'Code review',
   'pr-review': 'Your review',
   merge: 'Merge',

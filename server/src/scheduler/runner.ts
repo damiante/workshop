@@ -39,6 +39,7 @@ import {
   rescueOf,
   reworkOf,
   setBlockers,
+  shapeOf,
   sourceFor,
   splitDepth,
   vcsFor,
@@ -768,7 +769,7 @@ async function openOrUpdatePr(ctx: Ctx, t: TicketRow, handoff: Handoff, reviewNo
     await vcs.commentOnPullRequest(repo, number, flagged ? `${head}${notes}\n\n${work}` : `${head}\n\n${work}${notes}`);
   } else {
     const size = parseLabels(labelsOf(t)).size;
-    const design = size === 'm' || size === 'l' || size === 'xl' ? `\n\n**Design:** [\`${docPathOf(t)}\`](${vcs.fileUrl(repo, branch, docPathOf(t))})` : '';
+    const design = shapeOf(t) === 'staged' && (size === 'm' || size === 'l' || size === 'xl') ? `\n\n**Design:** [\`${docPathOf(t)}\`](${vcs.fileUrl(repo, branch, docPathOf(t))})` : '';
     const work = `${result.summary}${tests}${screenshots}${design}`;
     const described = flagged && reviewNotes ? `${reviewNotes}\n\n${work}` : `${work}${notes}`;
     const body = `${described}\n\nCloses #${t.number}\n\n---\n_Opened by Workshop. Approve to merge it, or request changes and Workshop will work on them._`;
@@ -972,6 +973,7 @@ async function publishRun(ctx: Ctx) {
         mergeWithoutReview: Boolean(ctx.repo.merge_without_review),
         pushToDefault: Boolean(ctx.repo.push_to_default),
         hasPr: t.pr_number !== null,
+        shape: r.agent === 'classifier' && r.mode === 'normal' ? ctx.repo.pipeline_shape : shapeOf(t),
         reworkOn: ctx.repo.rework_on,
         designAdversary: ctx.repo.design_adversary,
         raiseTickets: Boolean(ctx.repo.raise_tickets),
@@ -1074,7 +1076,7 @@ async function publishRun(ctx: Ctx) {
     await step('handoff', async () => {
       // A new pull request needs commits on the branch. (Judging it by "ahead" also covers a restart between
       // pushing and recording the handoff, when nothing is new.)
-      if (!t.pr_number && !pushed.ahead) throw new Error('The implementation agent finished without committing any changes.');
+      if (!t.pr_number && !pushed.ahead) throw new Error(`The ${AGENT_INFO[r.agent].label} agent finished without committing any changes.`);
       // When reconciling, the pull request describes the interrupted run's work, not the merge.
       const rescued = plan.clearRescue ? rescueOf(t) : null;
       // A rework compares against where its review round started, so one with no new commits still counts as an update.
@@ -1138,12 +1140,9 @@ async function publishRun(ctx: Ctx) {
       run('UPDATE tickets SET branch = ? WHERE id = ?', branch, t.id);
     });
   }
-  if (r.agent === 'classifier' && (result as ClassifierResult).decision === 'accept') {
-    // A ticket keeps the shape it was classified with; re-sizing changes on a ticket in flight only fills a missing one.
-    await step('shape', async () => {
-      run(r.mode === 'delta' ? 'UPDATE tickets SET pipeline_shape = COALESCE(pipeline_shape, ?) WHERE id = ?' : 'UPDATE tickets SET pipeline_shape = ? WHERE id = ?', ctx.repo.pipeline_shape, t.id);
-    });
-  }
+  // A ticket keeps the shape it was classified with. The plan carries it: the repository's for a new ticket, the ticket's own (staged when none) for requested changes.
+  const shape = plan.shape;
+  if (shape) await step('shape', async () => run('UPDATE tickets SET pipeline_shape = ? WHERE id = ?', shape, t.id));
   if (plan.ui !== undefined) run('UPDATE tickets SET ui = ? WHERE id = ?', Number(plan.ui), t.id);
   if (plan.deleteMedia) deleteMedia(t.id);
   if (plan.openPr) {

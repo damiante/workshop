@@ -204,7 +204,7 @@ export interface TaskContext {
 const SCREENSHOTS =
   "If the change affects what a user sees, run the app, screenshot the changed screens or states and save them to `/work/media/`. Before and after shots are best when the old state is easy to reach. If the app can't run here, say so in your summary instead.";
 
-const REWORK_AGENTS: AgentName[] = ['design', 'design-review', 'implement', 'code-review'];
+const REWORK_AGENTS: AgentName[] = ['design', 'design-review', 'implement', 'build', 'code-review'];
 
 /** Whether an agent's run pushes its commits. */
 export const publishes = (agent: AgentName) => agent !== 'code-review';
@@ -277,6 +277,9 @@ function taskLine(c: TaskContext): string {
         `Build this ticket on branch \`${c.branch}\`.`,
         `If you write a design doc, put it at \`${c.docPath}\`; if that file already exists, follow it and keep it up to date.`,
         reviewed ? 'Address all of the review feedback above.' : '',
+        rework
+          ? `Fix the ${severe ? 'severe ' : ''}code review findings above; the existing commits on the branch are your starting point. Your summary replaces the earlier one as the pull request description, so describe the whole change, not only the fixes.`
+          : '',
         SCREENSHOTS,
       ].filter(Boolean).join(' ');
     case 'code-review':

@@ -815,14 +815,18 @@ describe('send back for rework on', () => {
 
 describe('pipeline shape', () => {
   it('defaults to staged, saves build and rejects anything else with a readable error', async () => {
-    const id = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled) VALUES (1, 'me/shape', 'main', 'u', 1)").lastInsertRowid);
+    const conn = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('tickets', 'github', 'Issues shape', '{}', '', 'ok', 0, 0)").lastInsertRowid);
+    const id = Number(run("INSERT INTO repos (vcs_connection_id, ticket_connection_id, full_name, default_branch, url, enabled) VALUES (1, ?, 'me/shape', 'main', 'u', 1)", conn).lastInsertRowid);
     const put = (body: object) => request(app).put(`/api/repos/${id}`).set('cookie', cookie).send(body);
     const repos = await request(app).get('/api/repos').set('cookie', cookie);
     expect(repos.body.find((r: { id: number }) => r.id === id)).toMatchObject({ pipelineShape: 'staged' });
 
+    fakeTickets.ensureLabels = vi.fn().mockResolvedValue(undefined);
     const ok = await put({ pipelineShape: 'build' });
     expect(ok.status).toBe(200);
     expect(ok.body.pipelineShape).toBe('build');
+    expect(fakeTickets.ensureLabels).toHaveBeenCalledTimes(1);
+    expect(fakeTickets.ensureLabels.mock.calls[0][1].map((l: { name: string }) => l.name)).toContain('workshop/stage:build');
 
     for (const bad of ['sometimes', 3, null]) {
       const res = await put({ pipelineShape: bad, priority: 4 });

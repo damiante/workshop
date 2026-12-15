@@ -20,7 +20,7 @@ const schemas: Record<string, Schema> = {
   Mode: enumOf('paused', 'always'),
   TicketOrder: enumOf('updated-asc', 'updated-desc', 'created-asc', 'created-desc'),
   Billing: enumOf('subscription', 'api'),
-  Stage: enumOf('design', 'design-review', 'implement', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'),
+  Stage: enumOf('design', 'design-review', 'implement', 'build', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'),
   Size: enumOf('xs', 's', 'm', 'l', 'xl'),
   AgentName: enumOf('classifier', 'design', 'design-review', 'implement', 'build', 'code-review', 'merge', 'task'),
   RunStatus: enumOf('queued', 'starting', 'running', 'publishing', 'paused', 'succeeded', 'failed', 'cancelled', 'lost'),

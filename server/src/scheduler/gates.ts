@@ -258,7 +258,7 @@ export function stepPriority(step: Step): number {
   if (step.agent === 'merge') return 0;
   if (step.agent === 'implement' || step.agent === 'code-review' || step.mode === 'delta') return 1;
   if (step.agent === 'design-review') return 2;
-  if (step.agent === 'design') return 3;
+  if (step.agent === 'design' || step.agent === 'build') return 3;
   return 4;
 }
 

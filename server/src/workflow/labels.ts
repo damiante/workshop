@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
-import type { AgentName, DesignAdversary, AgentSize, Size, Stage, TicketStatePatch } from '../api-types.ts';
+import type { AgentName, DesignAdversary, AgentSize, PipelineShape, Size, Stage, TicketStatePatch } from '../api-types.ts';
 import type { LabelDef } from '../providers/types.ts';
 
 export const SIZES: Size[] = ['xs', 's', 'm', 'l', 'xl'];
-export const STAGES: Stage[] = ['design', 'design-review', 'implement', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'];
+export const STAGES: Stage[] = ['design', 'design-review', 'implement', 'build', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'];
 
 export const CAPABILITIES = ['browser'] as const;
 export type Capability = (typeof CAPABILITIES)[number];
@@ -30,6 +30,7 @@ const STAGE_TEXT: Record<Stage, string> = {
   design: 'design next',
   'design-review': 'design review next',
   implement: 'implementation next',
+  build: 'build next',
   'code-review': 'code review next',
   'pr-review': 'pull request waiting for your review',
   merge: 'approved, merge next',
@@ -87,6 +88,7 @@ export function nextStep(state: TicketState, open: boolean): Step | null {
     case 'design':
     case 'design-review':
     case 'implement':
+    case 'build':
     case 'code-review':
       return { kind: 'agent', agent: state.stage, mode: 'normal' };
     case 'reconcile':
@@ -110,7 +112,7 @@ const AGENT_TEXT: Record<AgentName, string> = {
 };
 
 /** The agents whose runs publish, and the stage each one works in. */
-export const STAGE_OF_AGENT: Partial<Record<AgentName, Stage>> = { design: 'design', 'design-review': 'design-review', implement: 'implement', merge: 'merge' };
+export const STAGE_OF_AGENT: Partial<Record<AgentName, Stage>> = { design: 'design', 'design-review': 'design-review', implement: 'implement', build: 'build', merge: 'merge' };
 
 export function describeStep(step: Step | null, stage: Stage | null = null): string | null {
   if (!step) return null;
@@ -119,8 +121,9 @@ export function describeStep(step: Step | null, stage: Stage | null = null): str
   return step.mode === 'delta' ? 'Re-classify requested changes' : AGENT_TEXT[step.agent];
 }
 
-/** XS/S skip design; M, L and XL get a design (the Design adversary's review depends on the repository's setting). */
-export function stageAfterClassify(size: Size): 'implement' | 'design' {
+/** XS/S skip design; M, L and XL get a design (the Design adversary's review depends on the repository's setting). The build shape goes straight to Build. */
+export function stageAfterClassify(size: Size, shape: PipelineShape = 'staged'): 'implement' | 'design' | 'build' {
+  if (shape === 'build') return 'build';
   return size === 'xs' || size === 's' ? 'implement' : 'design';
 }
 
@@ -174,7 +177,7 @@ export function imageFor(agent: AgentName, state: TicketState, images: { repo: s
 }
 
 const usesBrowser = (agent: AgentName, state: TicketState, ui: boolean) =>
-  ((agent === 'implement' || agent === 'code-review') && state.needs.includes('browser')) || ((agent === 'design' || agent === 'design-review' || agent === 'task') && ui);
+  ((agent === 'implement' || agent === 'code-review') && state.needs.includes('browser')) || (agent === 'build' && (state.needs.includes('browser') || ui)) || ((agent === 'design' || agent === 'design-review' || agent === 'task') && ui);
 
 /**
  * The container size for a run: the Classifier only reads, so it is small; an agent that drives a browser,
@@ -183,7 +186,7 @@ const usesBrowser = (agent: AgentName, state: TicketState, ui: boolean) =>
 export function agentSize(agent: AgentName, state: TicketState, ui = false): AgentSize {
   if (agent === 'classifier') return 'small';
   if (usesBrowser(agent, state, ui)) return 'large';
-  if ((agent === 'implement' || agent === 'code-review') && state.size === 'xl') return 'large';
+  if ((agent === 'implement' || agent === 'build' || agent === 'code-review') && state.size === 'xl') return 'large';
   return 'standard';
 }
 

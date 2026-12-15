@@ -46,6 +46,16 @@ describe('nextStep (the ticket state machine)', () => {
     expect(stageAfterClassify('xl')).toBe('design');
   });
 
+  it('routes every size to Build in the build shape, and Build is an agent step', () => {
+    for (const size of ['xs', 's', 'm', 'l', 'xl'] as const) {
+      expect(stageAfterClassify(size, 'build')).toBe('build');
+      expect(stageAfterClassify(size, 'staged')).toBe(stageAfterClassify(size));
+    }
+    expect(step([label.stage('build')])).toEqual({ kind: 'agent', agent: 'build', mode: 'normal' });
+    expect(describeStep(step([label.stage('build')]))).toBe('Build');
+    expect(stepPriority({ kind: 'agent', agent: 'build', mode: 'normal' })).toBe(stepPriority({ kind: 'agent', agent: 'design', mode: 'normal' }));
+  });
+
   it('names branches from the issue title', () => {
     expect(branchFor(42, 'Add dark mode!! (settings page)')).toBe('workshop/42-add-dark-mode-settings-page');
     expect(branchFor(7, '???')).toBe('workshop/7-ticket');
@@ -64,6 +74,7 @@ const ctx = (over: Partial<PlanContext> = {}): PlanContext => {
     docUrl: 'https://example/doc',
     rework: null,
     mergeWithoutReview: false,
+    shape: 'staged',
     ...over,
   };
 };
@@ -485,7 +496,7 @@ describe('media and ui results', () => {
   });
 
   it('carries ui on accept and deletes the media store on reject', () => {
-    const ctx: PlanContext = { agent: 'classifier', mode: 'normal', labels: [], state: parseLabels([]), author: 'me', docPath: 'd.md', docUrl: 'u', rework: null, mergeWithoutReview: false };
+    const ctx: PlanContext = { agent: 'classifier', mode: 'normal', labels: [], state: parseLabels([]), author: 'me', docPath: 'd.md', docUrl: 'u', rework: null, mergeWithoutReview: false, shape: 'staged' };
     expect(planTransition(ctx, { decision: 'accept', size: 'm', reason: 'r', ui: true })).toMatchObject({ ui: true });
     expect(planTransition(ctx, { decision: 'accept', size: 'm', reason: 'r' }).ui).toBeUndefined();
     expect(planTransition(ctx, { decision: 'reject', reason: 'r' }).deleteMedia).toBe(true);
@@ -588,6 +599,81 @@ describe('capabilities', () => {
     expect(environmentText([])).toContain('No browser is installed');
     expect(environmentText([])).toContain('workshop/needs:browser');
     expect(environmentText(['browser', 'gpu'])).toContain('gpu');
+  });
+});
+
+describe('Build transitions', () => {
+  const buildCtx = (over: Partial<PlanContext> = {}) => {
+    const labels = [label.size('m'), label.stage('build')];
+    return ctx({ agent: 'build', labels, shape: 'build', ...over });
+  };
+  const raise_blockers = [{ title: 'T', body: 'B' }];
+
+  it('routes an accepting Classifier by the ticket shape, delta included', () => {
+    const plan = planTransition(ctx({ shape: 'build' }), { decision: 'accept', size: 'm', reason: 'r' });
+    expect(plan.add).toEqual([label.size('m'), label.stage('build')]);
+    expect(plan).toMatchObject({ shape: 'build', createBranch: true });
+    expect(plan.comment).toContain('Next: build.');
+    expect(planTransition(ctx({ shape: 'staged' }), { decision: 'accept', size: 'm', reason: 'r' })).toMatchObject({ add: [label.size('m'), label.stage('design')], shape: 'staged' });
+    expect(planTransition(ctx({ shape: 'staged' }), { decision: 'accept', size: 's', reason: 'r' }).add).toContain(label.stage('implement'));
+    const delta = planTransition(ctx({ mode: 'delta', labels: [label.stage('reclassify')], shape: 'build' }), { decision: 'accept', size: 's', reason: 'r' });
+    expect(delta.add).toContain(label.stage('build'));
+    expect(delta.createBranch).toBe(false);
+  });
+
+  it('done: pushes and hands off to the Code reviewer', () => {
+    const plan = planTransition(buildCtx(), { outcome: 'done', summary: 'Built.' });
+    expect(plan).toMatchObject({ add: [label.stage('code-review')], remove: [label.stage('build')], publish: true, handOff: true });
+    expect(plan.comment).toContain('Next: code review.');
+  });
+
+  it('needs_info, blocked and failed work as for Implementation', () => {
+    expect(planTransition(buildCtx(), { outcome: 'needs_info', summary: 's', questions: ['Which?'] })).toMatchObject({ add: [label.needsInfo], remove: [], publish: true });
+    const blocked = planTransition(buildCtx(), { outcome: 'blocked', summary: 's', blocked_by: [4], raise_blockers });
+    expect(blocked).toMatchObject({ addBlockers: [4], raiseBlockers: raise_blockers, raisedBy: 'build', publish: true });
+    expect(planTransition(buildCtx(), { outcome: 'failed', summary: 'Broke.' }).failure).toBe('Broke.');
+  });
+
+  it('allows blocked and noticed from Build', () => {
+    expect(parseResult('build', { outcome: 'blocked', summary: 's', raise_blockers })).toMatchObject({ outcome: 'blocked', raise_blockers });
+    expect(schemaFor('build', { blockers: true })).toBeTruthy();
+    expect(parseResult('build', { outcome: 'done', summary: 's', noticed: [{ title: 'T', body: 'B' }] })).toMatchObject({ outcome: 'done', noticed: [{ title: 'T' }] });
+  });
+
+  it('rework: any qualifying finding goes to Build, none to nobody', () => {
+    const f = (over: Partial<Finding> = {}): Finding => ({ severity: 'severe', cause: 'implementation', title: 't', detail: 'd', evidence: 'e', fix: 'f', consequence: 'c', ...over });
+    for (const size of ['s', 'm', 'xl'] as const) {
+      expect(stageForRework(size, [f()], 'severe', 'build')).toBe('build');
+      expect(stageForRework(size, [f({ cause: 'design' })], 'severe', 'build')).toBe('build');
+    }
+    expect(stageForRework('m', [f({ severity: 'moderate' })], 'severe', 'build')).toBeNull();
+    expect(stageForRework('m', [f({ cause: 'design' })], 'severe', 'staged')).toBe('design');
+    const labels = [label.size('m'), label.stage('code-review')];
+    const review = (over: Partial<PlanContext> = {}) => ctx({ agent: 'code-review', labels, shape: 'build', ...over });
+    const done = { outcome: 'done' as const, summary: 'x', findings: [f({ cause: 'design' })] };
+    const sent = planTransition(review(), done);
+    expect(sent).toMatchObject({ add: [label.stage('build')], rework: { count: 1 } });
+    expect(sent.comment).toContain('back to build');
+    expect(planTransition(review({ rework: { count: MAX_REWORKS, findings: [f()] } }), done)).toMatchObject({ add: [label.stage('pr-review')], flagged: true });
+    expect(planTransition(review({ shape: 'staged' }), done).add).toEqual([label.stage('design')]);
+  });
+
+  it('finishes a rescued Build push by moving to code review', () => {
+    const labels = [label.size('m'), label.stage('reconcile')];
+    const rescue: Rescue = { branch: 'b', runId: 'r', agent: 'build', mode: 'normal', result: { outcome: 'done', summary: 'Built.' } };
+    const plan = planTransition(ctx({ agent: 'merge', labels, rescue }), { outcome: 'done', summary: 'Merged.' });
+    expect(plan).toMatchObject({ add: [label.stage('code-review')], remove: [label.stage('reconcile')], handOff: true });
+  });
+
+  it('gives Build the browser image and a large container like Implementation, and also when the ticket has a UI', () => {
+    const images = { repo: null, base: 'base', browser: 'browser' };
+    const plain = parseLabels([label.size('m')]);
+    expect(imageFor('build', plain, images)).toBe('base');
+    expect(imageFor('build', plain, images, true)).toBe('browser');
+    expect(imageFor('build', parseLabels([label.needs('browser')]), images)).toBe('browser');
+    expect(agentSize('build', plain)).toBe('standard');
+    expect(agentSize('build', parseLabels([label.size('xl')]))).toBe('large');
+    expect(agentSize('build', plain, true)).toBe('large');
   });
 });
 

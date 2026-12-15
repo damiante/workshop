@@ -1556,6 +1556,66 @@ describe('runner', () => {
       expect(shape()).toBe('build');
     });
 
+    const prompt = (env: FakeEnv) => env.spec('run')!.files!['.workshop/prompt.md'] as string;
+    const work = async (agent: AgentName, summary: string, push: object = { before: 'aaa', after: 'bbb', ahead: 1 }) => {
+      const env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary })], publish: [line(push)] });
+      fake.env = env;
+      expect((await settle(go(agent))).status).toBe('succeeded');
+      return env;
+    };
+
+    it('runs a build ticket from the Classifier through Build and the Code reviewer to the pull request, with rework going back to Build', async () => {
+      run("UPDATE tickets SET labels = '[]' WHERE id = 1");
+      run("UPDATE repos SET pipeline_shape = 'build'");
+      await classify({ decision: 'accept', size: 'm', reason: 'Touches the theme system.' });
+      expect(ticketLabels()).toEqual(expect.arrayContaining([label.size('m'), label.stage('build')]));
+      expect(shape()).toBe('build');
+
+      await work('build', 'Built the dark theme.');
+      expect(ticketLabels()).toContain(label.stage('code-review'));
+      expect(ticketLabels()).not.toContain(label.stage('build'));
+
+      // The finding blames the design, but a build ticket has no design stage to go back to.
+      await review([severe({ cause: 'design' })]);
+      expect(ticketLabels()).toContain(label.stage('build'));
+      expect(ticketLabels()).not.toContain(label.stage('design'));
+
+      const fix = await work('build', 'Built the dark theme, guarded.', { before: 'bbb', after: 'ccc', ahead: 2 });
+      expect(prompt(fix)).toContain('## Code review findings to fix');
+      expect(prompt(fix)).toContain('Toggle crashes');
+      expect(ticketLabels()).toContain(label.stage('code-review'));
+
+      await review([]);
+      const body = fake.vcs.openPullRequest.mock.calls[0][1].body as string;
+      expect(body).toContain('Built the dark theme, guarded.');
+      expect(body).not.toContain('**Design:**');
+      expect(ticketLabels()).toContain(label.stage('pr-review'));
+    });
+
+    it('finishes a staged ticket on staged when the repository flips to build mid-pipeline', async () => {
+      run("UPDATE tickets SET pipeline_shape = 'staged', labels = ? WHERE id = 1", JSON.stringify([label.size('m'), label.stage('implement')]));
+      run("UPDATE repos SET pipeline_shape = 'build'");
+      await work('implement', 'Implemented it.');
+      expect(ticketLabels()).toContain(label.stage('code-review'));
+      await review([severe({ cause: 'design' })]);
+      expect(ticketLabels()).toContain(label.stage('design'));
+      expect(ticketLabels()).not.toContain(label.stage('build'));
+
+      run('UPDATE tickets SET pr_number = 7, labels = ? WHERE id = 1', JSON.stringify([label.size('s'), label.stage('reclassify')]));
+      await classify({ decision: 'accept', size: 'm', reason: 'Bigger than it looked.' }, 'delta');
+      expect(ticketLabels()).toContain(label.stage('design'));
+      expect(shape()).toBe('staged');
+    });
+
+    it('routes a ticket with no stored shape to staged when changes are re-sized, even if the repository is on build', async () => {
+      run("UPDATE repos SET pipeline_shape = 'build'");
+      run('UPDATE tickets SET pr_number = 7, labels = ? WHERE id = 1', JSON.stringify([label.size('s'), label.stage('reclassify')]));
+      await classify({ decision: 'accept', size: 's', reason: 'Small change.' }, 'delta');
+      expect(ticketLabels()).toContain(label.stage('implement'));
+      expect(ticketLabels()).not.toContain(label.stage('build'));
+      expect(shape()).toBe('staged');
+    });
+
     it('fills a missing shape when changes are re-sized, and stays empty when the ticket is not accepted', async () => {
       run("UPDATE tickets SET labels = '[]' WHERE id = 1");
       await classify({ decision: 'reject', reason: 'Not code.' });
