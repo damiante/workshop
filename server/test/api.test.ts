@@ -1227,6 +1227,26 @@ describe('tasks', () => {
     expect(Object.keys(res.body.tasks[0]).sort()).toEqual(Object.keys((OPENAPI.components.schemas.TaskSummary as { properties: object }).properties).sort());
   });
 
+  it('sets and removes the ignore-limits flag, and refuses it on a closed task', async () => {
+    const bypass = (id: number, body: object) => request(app).put(`/api/tasks/${id}/bypass-limits`).set('cookie', cookie).send(body);
+    expect((await bypass(task, { bypassLimits: 'yes' })).status).toBe(400);
+    expect((await bypass(99999, { bypassLimits: true })).status).toBe(404);
+    const on = await bypass(task, { bypassLimits: true });
+    expect(on.status).toBe(200);
+    expect(on.body.bypassLimits).toBe(true);
+    expect((await request(app).get(`/api/tasks/${task}`).set('cookie', cookie)).body.bypassLimits).toBe(true);
+    const off = await bypass(task, { bypassLimits: false });
+    expect(off.body.bypassLimits).toBe(false);
+
+    const refused = await bypass(closedTask, { bypassLimits: true });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe('Reopen this task first.');
+    run('UPDATE tasks SET bypass_limits = 1 WHERE id = ?', closedTask);
+    const removed = await bypass(closedTask, { bypassLimits: false });
+    expect(removed.status).toBe(200);
+    expect(removed.body.bypassLimits).toBe(false);
+  });
+
   it('lists the skills Workshop ships, and lets a task choose them', async () => {
     const list = await request(app).get('/api/tasks').set('cookie', cookie);
     expect(list.body.skills).toEqual([{ name: 'example', description: 'An example skill for tests.' }]);
