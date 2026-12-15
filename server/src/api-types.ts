@@ -270,6 +270,8 @@ export interface RunView {
   queueReason: string | null;
   /** Whether a task run was given the browser image (Playwright with Chromium). False for ticket runs. */
   browser: boolean;
+  /** A task run's model you chose at launch; null when it uses the agent's own. */
+  modelChoice: string | null;
   step: string | null;
   summary: string | null;
   /** The latest thing a running agent did, e.g. "Bash: npm test". */

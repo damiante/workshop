@@ -8,7 +8,7 @@ export function replyTarget(task: Pick<TaskView, 'closed' | 'latest'>): RunView 
   return run.result && (run.result.outcome === 'needs_info' || run.result.outcome === 'done') ? run : null;
 }
 
-/** The start-run request a reply makes: the same agent and browser setting, the owner's text as instructions. */
-export function replyBody(run: Pick<RunView, 'agent' | 'browser'>, text: string) {
-  return { agent: run.agent, prompt: text.trim(), browser: run.browser };
+/** The start-run request a reply makes: the same agent, browser setting and model choice, the owner's text as instructions. */
+export function replyBody(run: Pick<RunView, 'agent' | 'browser' | 'modelChoice'>, text: string) {
+  return { agent: run.agent, prompt: text.trim(), browser: run.browser, ...(run.modelChoice ? { model: run.modelChoice } : {}) };
 }

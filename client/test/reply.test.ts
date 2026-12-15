@@ -30,4 +30,9 @@ describe('Reply', () => {
   it("starts the latest run's agent with the text as instructions", () => {
     expect(replyBody(run({}), '  Use the second option.\n')).toEqual({ agent: 'implement', prompt: 'Use the second option.', browser: true });
   });
+
+  it('sends the earlier model choice again, and none when the agent used its own', () => {
+    expect(replyBody(run({ modelChoice: 'claude-opus-5-5' }), 'Go')).toEqual({ agent: 'implement', prompt: 'Go', browser: true, model: 'claude-opus-5-5' });
+    expect(replyBody(run({ modelChoice: null }), 'Go')).not.toHaveProperty('model');
+  });
 });

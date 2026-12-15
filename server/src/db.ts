@@ -496,6 +496,9 @@ export const MIGRATIONS = [
   ALTER TABLE repos ADD COLUMN pipeline_shape TEXT NOT NULL DEFAULT 'staged';
   ALTER TABLE tickets ADD COLUMN pipeline_shape TEXT; -- the repository's shape when the Classifier accepted it; null on older rows means staged
   `,
+  `
+  ALTER TABLE runs ADD COLUMN model_choice TEXT; -- a task run's model chosen at launch (#224); null uses the agent's own
+  `,
 ];
 
 export let db: DatabaseSync;

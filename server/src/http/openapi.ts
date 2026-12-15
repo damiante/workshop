@@ -183,6 +183,7 @@ const schemas: Record<string, Schema> = {
     status: ref('RunStatus'),
     queueReason: nullable(str),
     browser: bool,
+    modelChoice: nullable(str),
     step: nullable(str),
     summary: nullable(str),
     activity: nullable(str),
@@ -525,7 +526,7 @@ const paths: Record<string, Record<string, Op>> = {
     },
     delete: { summary: "Removes the host's schedule, so it takes new agents at any time.", params: ['id'], ok: ref('HostView'), errors: [403, 404] },
   },
-  '/models': { get: { summary: 'Models your connections offer, once each, with the billing some connection has for them.', ok: array(ref('ModelOption')) } },
+  '/models': { get: { summary: 'Models your connections offer, once each, with the billing some connection has for them. usable=1 leaves out paused connections and lists the best model first.', query: { usable: 'Send 1 for the models a task can start on.' }, ok: array(ref('ModelOption')) } },
   '/dependencies': { get: { summary: 'Every "blocked by" link Workshop knows of, open and closed, as one graph per enabled repository.', ok: array(ref('DependencyGraph')) } },
   '/tickets': { get: { summary: 'Tickets Workshop knows about.', query: { closed: 'Send 1 to include closed tickets.' }, ok: array(ref('TicketView')) } },
   '/tickets/{id}/launch': {
@@ -650,7 +651,7 @@ const paths: Record<string, Record<string, Op>> = {
     post: {
       summary:
         "Creates a task, a virtual ticket outside the label workflow, and starts its first agent now (the Task agent unless you choose another). Agents on a task share one branch, workshop/task-<id>-<title>, which Workshop pushes when it has commits; it opens a pull request only when openPullRequest is set. Takes optional skills, which every run on the task loads; an unknown skill name is refused (400) with the available names. Ignores the operation mode and hours; the model, allowance, API cap and host gates still apply, and a closed gate refuses it (409) with nothing stored, unless it only waits for a free host slot or a limit that resets (an allowance, your limits, an API key's daily cap, GitHub's rate limit): then the task is stored with its first run queued (latest.status 'queued', with queueReason) and starts ahead of ticket work when it can. title defaults to the description's first line. Read-only tokens can read the description, so don't put long-lived secrets in it.",
-      body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool, openPullRequest: bool, skills: { ...array(str), description: 'Names of shipped skills (see GET /tasks) that every run on the task loads. An unknown name is refused (400).' } }, ['repoId', 'body']),
+      body: object({ repoId: int, title: nullable(str), body: str, agent: ref('TaskAgent'), browser: bool, model: nullable(str), openPullRequest: bool, skills: { ...array(str), description: 'Names of shipped skills (see GET /tasks) that every run on the task loads. An unknown name is refused (400).' } }, ['repoId', 'body']),
       status: '202',
       ok: ref('TaskView'),
       errors: [400, 403, 404, 409],
@@ -662,7 +663,7 @@ const paths: Record<string, Record<string, Op>> = {
       summary:
         "Starts another agent on a task now, with optional instructions (answers to the last agent's questions, or what to do next). The agent sees the task and every earlier run's instructions and report. One agent at a time per task, counting a queued one. If it only waits for a free host slot or a limit that resets, the 202 run has status 'queued' and a queueReason, and starts ahead of ticket work, oldest first; cancel it with POST /runs/{id}/stop. A closed task, a missing model or connection, no hosts, or an agent already active or queued refuses it (409).",
       params: ['id'],
-      body: object({ agent: ref('TaskAgent'), prompt: nullable(str), browser: bool }, ['agent']),
+      body: object({ agent: ref('TaskAgent'), prompt: nullable(str), browser: bool, model: nullable(str) }, ['agent']),
       status: '202',
       ok: ref('RunView'),
       errors: [400, 403, 404, 409],

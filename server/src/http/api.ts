@@ -9,6 +9,7 @@ import type { AgentClassView, OutsidePullView, AgentName, AlertView, HostSchedul
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
+import { byQuality } from '../providers/anthropic/index.ts';
 import { getConnection, hasApiKey, hasSubscription, listConnections, modelsOf, setApiCaps, setBurndown, setLimits } from '../providers/index.ts';
 import { ACTIVE_STATUSES, getRun, logBus, readLog, runView, runViews, ticketRunViews } from '../runs.ts';
 import { pushRefusal, startOfDay } from '../scheduler/gates.ts';
@@ -234,7 +235,9 @@ apiRouter.post('/agents/:name/accept-default', (req, res) => {
   res.json(agentViews().find((a) => a.name === name));
 });
 
-apiRouter.get('/models', (_req, res) => {
+apiRouter.get('/models', (req, res) => {
+  // ?usable=1 is the list a task's Model dropdown offers: connections that aren't paused, best model first.
+  const usable = req.query.usable === '1';
   // One entry per model, whichever subscriptions offer it: which subscription runs an agent is your order on the
   // Connections page, not a choice made here. A subscription that pairs models (Codex) adds the model it would use.
   const conns = listConnections('model');
@@ -243,14 +246,16 @@ apiRouter.get('/models', (_req, res) => {
   const options = new Map<string, ModelOption>();
   for (const c of conns) {
     const provider = modelsOf(c);
-    if (provider.model) continue;
+    if (provider.model || (usable && c.paused)) continue;
     for (const m of provider.models()) {
       const seen = options.get(m.id);
       if (seen) seen.billing = [...new Set([...seen.billing, ...provider.billing()])];
       else options.set(m.id, { id: m.id, label: pairing ? `${m.label} / ${short(pairing.model!(m.id))}` : m.label, billing: provider.billing() });
     }
   }
-  res.json([...options.values()]);
+  if (!usable) return void res.json([...options.values()]);
+  const order = byQuality([...options.keys()]);
+  res.json(order.map((id) => options.get(id)!));
 });
 
 apiRouter.get('/tickets', (req, res) => {
@@ -331,6 +336,19 @@ function taskAgent(value: unknown, fallback: AgentName | null): AgentName {
   return value as AgentName;
 }
 
+/** The model a task run is told to use: one a model connection offers, or null for the agent's own. */
+function taskModel(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  check(typeof value === 'string', 'model must be text.');
+  const id = value as string;
+  const offered = listConnections('model').some((c) => {
+    const provider = modelsOf(c);
+    return !provider.model && provider.models().some((m) => m.id === id);
+  });
+  check(offered, `No connection offers the model "${id}". Choose one from the list.`);
+  return id;
+}
+
 const browserFlag = (value: unknown) => {
   check(value === undefined || typeof value === 'boolean', 'Say whether the agent gets a browser: browser must be true or false.');
   return value === true;
@@ -365,7 +383,7 @@ apiRouter.post('/tasks', async (req, res) => {
   const given = typeof b.title === 'string' ? b.title.trim() : '';
   check(given.length <= MAX_TASK_TITLE, `Keep the title under ${MAX_TASK_TITLE} characters.`);
   const skills = skillList(b.skills);
-  const id = await newTask({ repoId, title: given || taskTitle(body), body, agent: taskAgent(b.agent, 'task'), browser: browserFlag(b.browser), openPullRequest: pullRequestFlag(b.openPullRequest), skills });
+  const id = await newTask({ repoId, title: given || taskTitle(body), body, agent: taskAgent(b.agent, 'task'), browser: browserFlag(b.browser), openPullRequest: pullRequestFlag(b.openPullRequest), skills, model: taskModel(b.model) });
   kick();
   res.status(202).json(taskView(id));
 });
@@ -388,7 +406,7 @@ apiRouter.post('/tasks/:id/runs', async (req, res) => {
   check(b.prompt === undefined || b.prompt === null || typeof b.prompt === 'string', 'prompt must be text.');
   const prompt = typeof b.prompt === 'string' ? b.prompt.trim() : '';
   check(prompt.length <= MAX_TASK_PROMPT, 'Keep the instructions under 20,000 characters.');
-  const id = await startTaskRun({ task, agent, prompt: prompt || null, browser: browserFlag(b.browser) });
+  const id = await startTaskRun({ task, agent, prompt: prompt || null, browser: browserFlag(b.browser), model: taskModel(b.model) });
   kick();
   res.status(202).json(runView(id));
 });

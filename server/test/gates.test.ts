@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AllowanceView, HostSchedule, Limits, Settings } from '../src/api-types.ts';
+import { byQuality } from '../src/providers/anthropic/index.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
 import { allowanceBlock, apiCapBlock, clockTopics, hostInSchedule, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
 
@@ -451,5 +452,15 @@ describe('apiCapBlock', () => {
     expect(apiCapBlock(4.99, 5, 'Key A')).toBeNull();
     expect(apiCapBlock(5, 5, 'Key A')).toBe("Key A's API spend today $5.00 reached its $5 daily limit");
     expect(apiCapBlock(7.5, 5, 'Key A')).toBe("Key A's API spend today $7.50 reached its $5 daily limit");
+  });
+});
+
+describe('byQuality', () => {
+  it('puts large models first, newest first, then standard, then small', () => {
+    expect(byQuality(['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-1', 'claude-fable-5-2'])).toEqual(['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']);
+  });
+
+  it('places a custom model after the known ones of its class', () => {
+    expect(byQuality(['claude-sonnet-5-5', 'my-opus-x', 'claude-opus-5-5'])).toEqual(['claude-opus-5-5', 'my-opus-x', 'claude-sonnet-5-5']);
   });
 });

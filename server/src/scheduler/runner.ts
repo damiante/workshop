@@ -1339,13 +1339,15 @@ export function launch(p: {
   slot?: AgentSize;
   modelConnectionId: number;
   model: string;
+  /** The model a task run was told to use, kept as chosen (null: the agent's own). */
+  modelChoice?: string | null;
   billing: Billing;
 }): string | null {
   const id = crypto.randomUUID();
   try {
     run(
-      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, environment_id, size, slot, model_connection_id, model, billing, status, volume, started_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)`,
+      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, environment_id, size, slot, model_connection_id, model, model_choice, billing, status, volume, started_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)`,
       id,
       p.ticketId,
       p.taskId ?? null,
@@ -1360,6 +1362,7 @@ export function launch(p: {
       p.slot ?? null,
       p.modelConnectionId,
       p.model,
+      p.modelChoice ?? null,
       p.billing,
       `workshop-run-${id}`,
       Date.now(),
@@ -1392,14 +1395,15 @@ export function queueRun(p: {
   agent: AgentName;
   size: AgentSize;
   model: string;
+  modelChoice?: string | null;
   billing: Billing;
   reason: string;
 }): string | null {
   const id = crypto.randomUUID();
   try {
     run(
-      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, size, model, billing, status, queue_reason, started_at)
-       VALUES (?, NULL, ?, ?, ?, ?, ?, 'normal', 1, ?, ?, ?, 'queued', ?, ?)`,
+      `INSERT INTO runs (id, ticket_id, task_id, repo_id, prompt, browser, agent, mode, attempt, size, model, model_choice, billing, status, queue_reason, started_at)
+       VALUES (?, NULL, ?, ?, ?, ?, ?, 'normal', 1, ?, ?, ?, ?, 'queued', ?, ?)`,
       id,
       p.taskId,
       p.repoId,
@@ -1408,6 +1412,7 @@ export function queueRun(p: {
       p.agent,
       p.size,
       p.model,
+      p.modelChoice ?? null,
       p.billing,
       p.reason,
       Date.now(),

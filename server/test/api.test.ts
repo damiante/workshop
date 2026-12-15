@@ -1207,6 +1207,13 @@ describe('tasks', () => {
     run(ins, 'task-run-1', task, repo, null, 'task', 'succeeded', JSON.stringify({ outcome: 'needs_info', summary: 'It polls.', questions: ['Webhooks?'] }), 'It polls.', 5, 6);
   });
 
+  it('refuses a model no connection offers when starting another agent', async () => {
+    const res = await follow(task, { agent: 'implement', model: 'no-such-model' });
+    expect([res.status, res.body.error]).toEqual([400, 'No connection offers the model "no-such-model". Choose one from the list.']);
+    const bad = await follow(task, { agent: 'implement', model: 7 });
+    expect([bad.status, bad.body.error]).toEqual([400, 'model must be text.']);
+  });
+
   it('lists repositories, agents and tasks, open ones first', async () => {
     const res = await request(app).get('/api/tasks').set('cookie', cookie);
     expect(res.status).toBe(200);
@@ -1618,6 +1625,26 @@ describe('AI model order', () => {
       expect(res.body.error).toBe('List every AI model connection exactly once.');
     }
     run('DELETE FROM connections WHERE id IN (?, ?)', a, b);
+  });
+});
+
+describe('models a task can start on', () => {
+  it('leaves out paused connections and lists the best model first with ?usable=1', async () => {
+    const { run } = await import('../src/db.ts');
+    const id = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, paused, created_at, updated_at) VALUES ('model', 'anthropic', 'Idle', '{\"customModels\":\"idle-only-model\"}', '', 'ok', 1, 0, 0)").lastInsertRowid);
+    const live = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('model', 'anthropic', 'Live', '{}', '', 'ok', 0, 0)").lastInsertRowid);
+    try {
+      const get = (q: string) => request(app).get(`/api/models${q}`).set('cookie', cookie);
+      const all = (await get('')).body.map((m: { id: string }) => m.id);
+      expect(all).toContain('idle-only-model');
+      const usable = (await get('?usable=1')).body.map((m: { id: string }) => m.id);
+      expect(usable).not.toContain('idle-only-model');
+      expect(usable.indexOf('claude-fable-5-2')).toBeLessThan(usable.indexOf('claude-opus-5-5'));
+      expect(usable.indexOf('claude-opus-5-5')).toBeLessThan(usable.indexOf('claude-sonnet-5-5'));
+      expect(usable.indexOf('claude-sonnet-5-5')).toBeLessThan(usable.indexOf('claude-haiku-5-5'));
+    } finally {
+      run('DELETE FROM connections WHERE id IN (?, ?)', id, live);
+    }
   });
 });
 

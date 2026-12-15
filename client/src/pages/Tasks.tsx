@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router';
-import type { AgentName, TaskSummary, TasksView, TaskView } from '../../../server/src/api-types.ts';
+import type { AgentName, ModelOption, TaskSummary, TasksView, TaskView } from '../../../server/src/api-types.ts';
 import { api, useApi, useNow } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
 import { AGENT_LABEL, ago, taskState } from '../format.ts';
@@ -17,6 +17,38 @@ export function AgentSelect({ agents, value, onChange }: { agents: AgentName[]; 
         {agents.map((a) => (
           <option key={a} value={a}>
             {AGENT_LABEL[a]}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+/** The models a task run can start on, best first, and the one chosen: the best until you pick another. */
+export function useModelChoice() {
+  const { data } = useApi<ModelOption[]>('/models?usable=1', ['connections']);
+  const [picked, setPicked] = useState<string | null>(null);
+  const models = data ?? [];
+  const value = models.find((m) => m.id === picked)?.id ?? models[0]?.id;
+  return { models, value, setPicked, loaded: data !== undefined };
+}
+
+/** Choosing the model a task run uses, overriding the agent's own. */
+export function ModelSelect({ models, value, loaded, onChange }: { models: ModelOption[]; value: string | undefined; loaded: boolean; onChange: (id: string) => void }) {
+  if (loaded && !models.length) {
+    return (
+      <p className="small muted">
+        No model connection is active. Add or resume one on the <Link to="/connections">Connections</Link> page.
+      </p>
+    );
+  }
+  return (
+    <label className="field">
+      <span>Model</span>
+      <select value={value ?? ''} onChange={(e) => onChange(e.target.value)} disabled={!loaded}>
+        {models.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.label}
           </option>
         ))}
       </select>
@@ -97,12 +129,13 @@ function PlanFeature({ repos, initialRepoId, onClose }: { repos: TasksView['repo
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  const model = useModelChoice();
   const submit = (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setProblem(null);
     localStorage.setItem(REPO_KEY, repoId);
-    api<TaskView>('/tasks', { body: planTaskBody(Number(repoId), text) })
+    api<TaskView>('/tasks', { body: planTaskBody(Number(repoId), text, model.value) })
       .then((task) => navigate(`/tasks/${task.id}`), (err: Error) => { setProblem(err.message); setBusy(false); });
   };
   return (
@@ -118,6 +151,7 @@ function PlanFeature({ repos, initialRepoId, onClose }: { repos: TasksView['repo
             ))}
           </select>
         </label>
+        <ModelSelect {...model} onChange={model.setPicked} />
         <label className="field">
           <span>Describe the project or feature</span>
           <textarea rows={8} value={text} onChange={(e) => setText(e.target.value)} maxLength={20_000} required autoFocus />
@@ -150,6 +184,7 @@ export function Tasks() {
   const [browser, setBrowser] = useState(false);
   const [skills, setSkills] = useState<string[]>([]);
   const [openPr, setOpenPr] = useState(false);
+  const model = useModelChoice();
   const [planning, setPlanning] = useState(false);
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -162,7 +197,7 @@ export function Tasks() {
     setStarting(true);
     setProblem(null);
     localStorage.setItem(REPO_KEY, repoId);
-    api<TaskView>('/tasks', { body: { repoId: Number(repoId), title: title.trim() || undefined, body, agent, browser, openPullRequest: openPr, skills: skills.filter((s) => data.skills.some((k) => k.name === s)) } })
+    api<TaskView>('/tasks', { body: { repoId: Number(repoId), title: title.trim() || undefined, body, agent, model: model.value, browser, openPullRequest: openPr, skills: skills.filter((s) => data.skills.some((k) => k.name === s)) } })
       .then((task) => navigate(`/tasks/${task.id}`), (err: Error) => setProblem(err.message))
       .finally(() => setStarting(false));
   };
@@ -196,6 +231,7 @@ export function Tasks() {
               <textarea rows={8} value={body} onChange={(e) => setBody(e.target.value)} maxLength={20_000} required />
             </label>
             <AgentSelect agents={data.agents} value={agent} onChange={setAgent} />
+            <ModelSelect {...model} onChange={model.setPicked} />
             <BrowserBox checked={browser} onChange={setBrowser} />
             {data.skills.length > 0 && (
               <fieldset className="stack" style={{ gap: 6, border: 0, padding: 0, margin: 0 }}>
@@ -219,7 +255,7 @@ export function Tasks() {
               </button>
             </div>
             <p className="small muted">
-              Starts now on a free agent host with that agent's model and limits (<Link to="/agents">Agents</Link> page). Agents on a task share a new branch, which Workshop pushes
+              Starts now on a free agent host with the model you choose and that agent's limits (<Link to="/agents">Agents</Link> page). Agents on a task share a new branch, which Workshop pushes
               when it has commits, and opens a pull request for if you ask it to. Workshop doesn't review or merge that pull request. Workshop keeps the description and instructions with the task, where read-only API tokens can see them, so don't
               paste long-lived secrets.
             </p>

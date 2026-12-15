@@ -41,7 +41,7 @@ describe('the tasks migration', () => {
     db.exec("INSERT INTO run_stats (run_id, turns, files, additions, deletions) VALUES ('old', 12, 3, 40, 5), ('active', 1, NULL, NULL, NULL)");
     const old = db.prepare("SELECT * FROM runs WHERE id = 'old'").get();
     apply(db);
-    expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0, queue_reason: null });
+    expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0, queue_reason: null, model_choice: null });
     expect(db.prepare("SELECT repo_id FROM runs WHERE id = 'active'").get()).toEqual({ repo_id: 5 });
     // Dropping the old runs table cascades into run_stats; the migration puts the rows back.
     expect(db.prepare('SELECT run_id, turns, files FROM run_stats ORDER BY run_id').all()).toEqual([
@@ -120,7 +120,7 @@ describe('the pipeline shape migration', () => {
   it('is additive: existing repositories read as staged and existing tickets have no shape', () => {
     const db = before();
     db.exec('BEGIN');
-    const last = MIGRATIONS.length - 1;
+    const last = MIGRATIONS.findIndex((m) => m.includes('pipeline_shape'));
     expect(MIGRATIONS[last]).toContain('pipeline_shape');
     for (const m of MIGRATIONS.slice(TASKS, last)) db.exec(m);
     db.exec('COMMIT');
