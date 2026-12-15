@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { addNeeds, agentSize, applyEdits, branchFor, describeStep, labelDiff, imageFor, label, nextStep, parseLabels, stageAfterClassify, stateEdits } from '../src/workflow/labels.ts';
 import { parseResult, schemaFor, taskSchemaFor, type ClassifierResult, type Finding, type Rescue } from '../src/workflow/schemas.ts';
 import { effectiveFindings, followUpBody, MAX_FINDINGS_SHOWN, MAX_REWORKS, planTransition, reviewSection, stageForRework, type PlanContext } from '../src/workflow/transitions.ts';
-import { capabilitiesOf, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
+import { budgetText, capabilitiesOf, continueText, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
 import { limitWaitMs, nextWriteAt, PER_HOUR, PER_MINUTE, planBatch } from '../src/workflow/batch.ts';
 import type { BatchTicket } from '../src/api-types.ts';
 import { isDuplicate, keywords, similarity } from '../src/workflow/similar.ts';
@@ -1366,5 +1366,20 @@ describe('budget text', () => {
     for (const text of [protocolText({ branch: 'b', base: 'main', budget: { ...budget, usd: 5 } }), taskProtocolText({ branch: 'b', base: 'main', publishes: true, budget: { ...budget, usd: 5 } })]) {
       expect(text).toContain('a cost cap of $5 for this run');
     }
+  });
+});
+
+describe('continuing after a limit', () => {
+  it('gives the Classifier the reviewability reason for splitting', () => {
+    expect(DEFAULT_PROMPTS.classifier).toContain('a reviewer has to be able to read');
+    expect(DEFAULT_PROMPTS.classifier).not.toContain("can't finish");
+  });
+
+  it('tells the session the limit, the continuation count and the new budget', () => {
+    const budget = { maxTurns: 50, deadline: '2026-12-15T10:00:00Z' };
+    const text = continueText({ limit: 'Reached the 50-turn limit.', n: 1, max: 2, budget });
+    expect(text).toContain('Reached the 50-turn limit.');
+    expect(text).toContain('continuation 1 of 2');
+    expect(text).toContain(budgetText(budget));
   });
 });

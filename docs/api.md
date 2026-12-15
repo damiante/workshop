@@ -203,7 +203,7 @@ A push is refused with 409 and the reason when the ticket is closed, failed, ski
 
 ## Run progress
 
-`GET /api/runs/{id}` includes the limits the agent's session started with: `maxTurns` and `timeoutMin` (minutes), plus `stepStartedAt`, when the current step's container started. The time limit counts from `stepStartedAt`, and both limits start again when a paused run resumes. They're null for runs from before Workshop recorded them.
+`GET /api/runs/{id}` includes the limits the agent's session started with: `maxTurns` and `timeoutMin` (minutes), plus `stepStartedAt`, when the current step's container started. The time limit counts from `stepStartedAt`, and both limits start again when a paused run resumes. They're null for runs from before Workshop recorded them. `continuations` counts how many times the session was continued after reaching its turn or time limit (at most 2).
 
 ## Agent instructions
 

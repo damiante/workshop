@@ -199,6 +199,7 @@ const schemas: Record<string, Schema> = {
     mediaCount: int,
     batch: { ...nullable(ref('RunBatch')), description: 'The ticket batch a task run left in .workshop-tickets/; null for ticket runs and runs without one.' },
     maxTurns: nullable(int),
+    continuations: int,
     timeoutMin: nullable(int),
     stepStartedAt: nullable(int),
     publishRetryAt: nullable(int),

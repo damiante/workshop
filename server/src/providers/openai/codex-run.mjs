@@ -155,7 +155,7 @@ async function run() {
   const resume = process.env.RESUME && fs.existsSync(THREAD) ? fs.readFileSync(THREAD, 'utf8').trim() : '';
   const read = (name) => (fs.existsSync(`${WORK}/${name}`) ? fs.readFileSync(`${WORK}/${name}`, 'utf8') : '');
   const closing = 'Return your final answer as JSON in the required format. Use null for a field that does not apply.';
-  const prompt = resume ? `Continue the task from where you stopped. When it's finished, return the structured result. ${closing}` : `${read('system.md')}\n\n${read('prompt.md')}\n\n${closing}`;
+  const prompt = resume ? `${process.env.RESUME_PROMPT || "Continue the task from where you stopped. When it's finished, return the structured result."} ${closing}` : `${read('system.md')}\n\n${read('prompt.md')}\n\n${closing}`;
   const args = ['exec', ...(resume ? ['resume', resume] : []), '--json', '--skip-git-repo-check', '--dangerously-bypass-approvals-and-sandbox', '--output-schema', '/tmp/schema.json', '-o', '/tmp/last.txt'];
   if (process.env.MODEL) args.push('-m', process.env.MODEL);
   if (effortOf()) args.push('-c', `model_reasoning_effort="${effortOf()}"`);

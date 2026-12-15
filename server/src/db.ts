@@ -499,6 +499,7 @@ export const MIGRATIONS = [
   `
   ALTER TABLE runs ADD COLUMN model_choice TEXT; -- a task run's model chosen at launch (#224); null uses the agent's own
   `,
+  `ALTER TABLE runs ADD COLUMN continuations INTEGER NOT NULL DEFAULT 0; -- sessions continued after reaching the turn or time limit`,
 ];
 
 export let db: DatabaseSync;

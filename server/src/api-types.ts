@@ -293,6 +293,8 @@ export interface RunView {
   batch: RunBatch | null;
   /** The turn limit the agent's current or last session ran with; null for runs from before Workshop recorded it. */
   maxTurns: number | null;
+  /** Times the agent's session was continued after it reached its turn or time limit. */
+  continuations: number;
   /** The time limit in minutes for each agent session (it restarts when a paused run resumes); null for older runs. */
   timeoutMin: number | null;
   /** When the current step's container started: the time limit counts from here. */

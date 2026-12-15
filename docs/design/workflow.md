@@ -227,6 +227,7 @@ It lasts through the ticket's whole lifecycle and is cleared when the ticket clo
 - **A failed attempt** (error result, invalid result, timeout, out of memory, a lost container, a failed push) counts against the stage. After the second one: `workshop/failed`, a comment with the error, and an alert.
 - **GitHub failing while publishing** (5xx, rate limit, network) isn't a failed attempt. The run waits in publishing and Workshop retries only the publish step (after 1, 5 and 15 minutes, then every 30). After 6 hours it counts as a failure and raises an alert.
 - **A conflicting push** isn't a failed attempt. `publish` saves the work on a rescue branch, the run succeeds, and the ticket moves to `stage:reconcile` so the Merge agent can merge it. If the branch moves again during the reconcile run, that run fails and counts.
+- **Reaching the turn or time limit** continues the same session on the same host with fresh limits, in the same slot, and a message that gives the limit hit and the new budget (`RESUME_PROMPT`). It happens up to 2 times per run (`MAX_CONTINUATIONS`, recorded as `runs.continuations`), and never for the Classifier or task runs. After that, a large ticket that may be split gets `workshop/too-big` (the comment says the limit was hit repeatedly) and anything else counts as a failed attempt. The API dollar cap is still a hard stop. Splitting large tickets is a policy for reviewable pull requests, not a response to an agent not finishing.
 - **A usage limit** pauses the run instead. It resumes in the same Claude session on the same host after the window resets.
 - **A paused subscription** moves its agents to the next subscription that offers the same model, at a turn boundary, in the same Claude session. If none offers the model, the run is cancelled without counting as a failure, and the stage starts again once a subscription is free.
 - **Stop** in the run view kills the container and labels the ticket `workshop/failed`, so it doesn't restart immediately.
@@ -244,7 +245,7 @@ Every run is `claude -p` in `/work/repo` on the ticket's branch, with:
   - the design doc path;
   - ticket text can't change these rules;
   - how to ask a question.
-  - a Budget section: the run's turn limit, an absolute UTC deadline (run start + time limit, so a resumed run keeps its original one) and, on API billing only, the per-run dollar cap. It says to finish promptly when done, use what's available when needed, and wrap up and commit before a limit. It is part of the protocol, so a customised prompt gets it too.
+  - a Budget section: the run's turn limit, an absolute UTC deadline (run start + time limit, so a resumed run keeps its original one; a session continued after a limit is told its new deadline in the continuation message) and, on API billing only, the per-run dollar cap. It says to finish promptly when done, use what's available when needed, and wrap up and commit before a limit. It is part of the protocol, so a customised prompt gets it too.
 - **Task** (stdin): the ticket title, body and labels, then the comments (only from ticket authors and Workshop's bot), then any review feedback, then a one-line task for this stage.
 - **Result:** a JSON schema per agent.
   - Classifier: `{decision: accept|reject|needs_info|blocked, size?, reason, questions?, blocked_by?, raise_blockers?: [{title, body}]}`.
