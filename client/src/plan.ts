@@ -8,7 +8,7 @@ export function planTitle(description: string): string {
 }
 
 /** The POST /api/tasks body Plan a feature sends: the Task agent with the planner skill and a pull request. */
-export function planTaskBody(repoId: number, description: string) {
+export function planTaskBody(repoId: number, description: string, model?: string) {
   return {
     repoId,
     title: planTitle(description),
@@ -17,5 +17,6 @@ export function planTaskBody(repoId: number, description: string) {
     browser: false,
     openPullRequest: true,
     skills: [PLANNER_SKILL],
+    ...(model ? { model } : {}),
   };
 }

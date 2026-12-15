@@ -7,7 +7,7 @@ import { TicketBatch } from '../components/TicketBatch.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
 import { replyBody, replyTarget } from '../reply.ts';
 import { AGENT_LABEL, clock, duration, isActive, taskState } from '../format.ts';
-import { AgentSelect, BrowserBox, PullRequestBox } from './Tasks.tsx';
+import { AgentSelect, BrowserBox, ModelSelect, PullRequestBox, useModelChoice } from './Tasks.tsx';
 
 const SEVERITY: Record<Finding['severity'], string> = { severe: 'Severe', moderate: 'Moderate', minor: 'Minor' };
 
@@ -135,6 +135,7 @@ function StartAgent({ task, agents }: { task: TaskView; agents: AgentName[] }) {
   const [agent, setAgent] = useState<AgentName | null>(null);
   const [prompt, setPrompt] = useState('');
   const [browser, setBrowser] = useState(false);
+  const model = useModelChoice();
   const [starting, setStarting] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const chosen = agent ?? task.latest?.agent ?? 'task';
@@ -145,13 +146,14 @@ function StartAgent({ task, agents }: { task: TaskView; agents: AgentName[] }) {
     e.preventDefault();
     setStarting(true);
     setProblem(null);
-    api<RunView>(`/tasks/${task.id}/runs`, { body: { agent: chosen, prompt, browser } })
+    api<RunView>(`/tasks/${task.id}/runs`, { body: { agent: chosen, prompt, browser, model: model.value } })
       .then(() => setPrompt(''), (err: Error) => setProblem(err.message))
       .finally(() => setStarting(false));
   };
   return (
     <form className="panel-body stack" onSubmit={start}>
       <AgentSelect agents={agents} value={chosen} onChange={setAgent} />
+      <ModelSelect {...model} onChange={model.setPicked} />
       <label className="field">
         <span>Instructions (optional)</span>
         <textarea rows={5} value={prompt} onChange={(e) => setPrompt(e.target.value)} maxLength={20_000} placeholder="Answer the questions above, or say what to do next" />
@@ -194,6 +196,13 @@ export function Task() {
       .finally(() => setBusy(false));
   };
 
+  const setBypass = (bypassLimits: boolean) => {
+    setBusy(true);
+    api<TaskView>(`/tasks/${t.id}/bypass-limits`, { method: 'PUT', body: { bypassLimits } })
+      .then(() => setProblem(null), (err: Error) => setProblem(err.message))
+      .finally(() => setBusy(false));
+  };
+
   return (
     <div className="stack">
       <div className="spread">
@@ -206,6 +215,7 @@ export function Task() {
             <span className="muted mono">{t.branch}</span>
             {t.skills.length > 0 && <span className="muted">Skills: {t.skills.join(', ')}</span>}
             <Status tone={state.tone}>{state.label}</Status>
+            {t.bypassLimits && <span className="tag">Ignores limits</span>}
           </div>
         </div>
         <div className="row">
@@ -218,6 +228,17 @@ export function Task() {
             <a className="button" href={t.branchUrl} target="_blank" rel="noreferrer">
               View branch
             </a>
+          )}
+          {t.bypassLimits ? (
+            <button disabled={busy} onClick={() => setBypass(false)}>
+              Respect usage limits
+            </button>
+          ) : (
+            !t.closed && (
+              <button disabled={busy} onClick={() => setBypass(true)} title="Agents on this task keep going past your 5-hour and weekly limits. Limits Claude reports still stop them.">
+                Ignore usage limits
+              </button>
+            )
           )}
           {t.closed ? (
             <button disabled={busy} onClick={() => setClosed(false)}>

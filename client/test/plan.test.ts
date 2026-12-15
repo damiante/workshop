@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { planTaskBody, planTitle } from '../src/plan.ts';
 
 describe('planTaskBody', () => {
+  it('carries the chosen model', () => {
+    expect(planTaskBody(3, 'x', 'claude-opus-5-5')).toMatchObject({ model: 'claude-opus-5-5' });
+    expect(planTaskBody(3, 'x')).not.toHaveProperty('model');
+  });
+
   it('starts the Task agent with the planner skill and a pull request', () => {
     expect(planTaskBody(3, '  Saved searches\nUsers keep their filters.  ')).toEqual({
       repoId: 3,

@@ -95,6 +95,8 @@ export interface RepoView {
   pushToDefault: boolean;
   /** The lowest code review severity that sends a ticket back to design or implementation. */
   reworkOn: ReworkOn;
+  /** How tickets are built. Tickets keep the shape they were classified with. */
+  pipelineShape: PipelineShape;
   /** Whose tickets this repository works on. Your ticket authors (Settings) and Workshop's App always count. */
   authors: RepoAuthors;
   selectedAuthors: string[];
@@ -104,6 +106,9 @@ export type RepoAuthors = 'yours' | 'selected' | 'any';
 
 /** The lowest code review severity that sends a ticket back for rework. */
 export type ReworkOn = 'severe' | 'moderate' | 'minor';
+
+/** How a ticket is built: in stages (design, then implementation) or by one Build agent. */
+export type PipelineShape = 'staged' | 'build';
 
 export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'code-review' | 'merge' | 'task';
 export type Billing = 'subscription' | 'api';
@@ -180,6 +185,8 @@ export interface TicketView {
   state: 'open' | 'closed';
   labels: string[];
   size: Size | null;
+  /** How this ticket is built, fixed when it was classified; null until then. */
+  pipelineShape: PipelineShape | null;
   stage: Stage | null;
   needsInfo: boolean;
   skipped: boolean;
@@ -271,6 +278,8 @@ export interface RunView {
   queueReason: string | null;
   /** Whether a task run was given the browser image (Playwright with Chromium). False for ticket runs. */
   browser: boolean;
+  /** A task run's model you chose at launch; null when it uses the agent's own. */
+  modelChoice: string | null;
   step: string | null;
   summary: string | null;
   /** The latest thing a running agent did, e.g. "Bash: npm test". */
@@ -387,6 +396,8 @@ export interface TaskSummary {
   skills: string[];
   /** Workshop opens or updates a pull request when a run pushes commits. */
   openPullRequest: boolean;
+  /** Agents on the task ignore your 5-hour, weekly and burndown limits. */
+  bypassLimits: boolean;
   /** The pull request Workshop opened for the branch, if any. */
   pullRequestUrl: string | null;
   createdAt: number;

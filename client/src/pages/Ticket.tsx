@@ -69,6 +69,7 @@ export function Ticket() {
         <div className="row small">
           <span className="tag">{t.stage ? STAGE_TEXT[t.stage] : 'To classify'}</span>
           {t.size && <span className="tag">{t.size.toUpperCase()}</span>}
+          {t.pipelineShape && <span className="tag">{t.pipelineShape === 'build' ? 'Single Build agent' : 'Staged'}</span>}
           {t.prioritised && <span className="tag">Prioritised</span>}
           <PrioritisedForTag t={t} />
           {t.bypassLimits && <span className="tag">Ignores limits</span>}

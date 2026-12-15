@@ -29,7 +29,7 @@ const { createConnection, getConnection, listConnections, reorderConnections, se
 const { bus, publish } = await import('../src/events.ts');
 const { activity, appendLog, getRun, readLog, runView, saveBatch } = await import('../src/runs.ts');
 const { startLoad, resumeLoads, resetLoads } = await import('../src/batches.ts');
-const { createTask, getTask, setTaskClosed, taskPrBody, taskView, taskViews } = await import('../src/tasks.ts');
+const { createTask, getTask, setTaskBypassLimits, setTaskClosed, taskPrBody, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, RESULT_TASKS_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { advanceMerge } = await import('../src/scheduler/merge.ts');
@@ -701,6 +701,41 @@ describe('runner', () => {
         expect(env.spec('run')!.env).toMatchObject({ MAX_BUDGET_USD: '2.5' });
       } finally {
         setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 20 });
+      }
+    });
+
+    it("writes the run's real limits and deadline into system.md, with the cap only on API billing", async () => {
+      setApiCaps(ids.model, { perRunUsd: 2.5, dailyUsd: 20 });
+      try {
+        const system = async (billing: 'api' | 'subscription') => {
+          const { env } = killable([DONE]);
+          fake.env = env;
+          const id = launch({ ticketId: 1, repoId: 1, agent: 'implement', mode: 'normal', attempt: 1, environmentId: ids.env, modelConnectionId: ids.model, model: 'claude-sonnet-5-5', billing })!;
+          await settle(id);
+          const r = getRun(id)!;
+          const text = env.spec('run')!.files!['.workshop/system.md'] as string;
+          expect(text).toContain(`${r.max_turns} turns`);
+          expect(text).toContain(`a deadline of ${new Date(r.started_at + r.timeout_min! * 60_000).toISOString().replace(/\.\d+Z$/, 'Z')} (compare`);
+          return text;
+        };
+        expect(await system('api')).toContain('a cost cap of $2.5 for this run');
+        expect(await system('subscription')).not.toContain('cost cap');
+      } finally {
+        setApiCaps(ids.model, { perRunUsd: 5, dailyUsd: 20 });
+      }
+    });
+
+    it('keeps the budget when the agent prompt is customised', async () => {
+      updateAgent('implement', { prompt: 'Be brief.' });
+      try {
+        const { env } = killable([DONE]);
+        fake.env = env;
+        await settle(go());
+        const text = env.spec('run')!.files!['.workshop/system.md'] as string;
+        expect(text).toContain('Be brief.');
+        expect(text).toContain('## Budget');
+      } finally {
+        updateAgent('implement', { prompt: '' });
       }
     });
 
@@ -1495,6 +1530,39 @@ describe('runner', () => {
     expect(fake.vcs.createBranch).toHaveBeenCalledWith(expect.anything(), 'workshop/3-add-dark-mode', { number: 3, nodeId: undefined });
     expect(fake.tickets.setLabels).toHaveBeenCalledWith(expect.anything(), 3, [label.size('m'), label.stage('design')], [label.running]);
     expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('sized this ticket **M**'));
+  });
+
+  describe('pipeline shape', () => {
+    const shape = () => one<{ pipeline_shape: string | null }>('SELECT pipeline_shape FROM tickets WHERE id = 1')!.pipeline_shape;
+    beforeEach(() => {
+      run("UPDATE tickets SET pipeline_shape = NULL, pr_number = NULL WHERE id = 1");
+      run("UPDATE repos SET pipeline_shape = 'staged'");
+    });
+    const classify = async (res: object, mode?: 'delta') => {
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [result(res)] });
+      expect((await settle(go('classifier', mode))).status).toBe('succeeded');
+    };
+
+    it("is copied onto the ticket when it's accepted, and a later setting change leaves it alone", async () => {
+      run("UPDATE tickets SET labels = '[]' WHERE id = 1");
+      run("UPDATE repos SET pipeline_shape = 'build'");
+      await classify({ decision: 'accept', size: 'm', reason: 'Touches the theme system.' });
+      expect(shape()).toBe('build');
+      run("UPDATE repos SET pipeline_shape = 'staged'");
+      expect(shape()).toBe('build');
+      run('UPDATE tickets SET pr_number = 7, labels = ? WHERE id = 1', JSON.stringify([label.size('s'), label.stage('reclassify')]));
+      await classify({ decision: 'accept', size: 's', reason: 'Small change.' }, 'delta');
+      expect(shape()).toBe('build');
+    });
+
+    it('fills a missing shape when changes are re-sized, and stays empty when the ticket is not accepted', async () => {
+      run("UPDATE tickets SET labels = '[]' WHERE id = 1");
+      await classify({ decision: 'reject', reason: 'Not code.' });
+      expect(shape()).toBeNull();
+      run('UPDATE tickets SET pr_number = 7, labels = ? WHERE id = 1', JSON.stringify([label.size('s'), label.stage('reclassify')]));
+      await classify({ decision: 'accept', size: 's', reason: 'Small change.' }, 'delta');
+      expect(shape()).toBe('staged');
+    });
   });
 });
 
@@ -3979,6 +4047,48 @@ describe('tickets for what agents notice', () => {
   });
 });
 
+describe('harness problems', () => {
+  const problems = [{ kind: 'missing-tool', what: 'ripgrep', detail: 'rg: command not found' }];
+  const env = (hp: unknown) => new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.', harness_problems: hp })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+  const alerts = () => all<{ message: string; level: string }>("SELECT message, level FROM alerts WHERE kind = 'harness-problem' AND ack_at IS NULL");
+
+  afterEach(() => run("DELETE FROM alerts WHERE kind = 'harness-problem'"));
+
+  it('raises one warning, and a repeat raises none while it is unacknowledged', async () => {
+    fake.env = env(problems);
+    expect((await settle(go())).status).toBe('succeeded');
+    expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 3, [label.stage('code-review')], [label.stage('implement'), label.running]);
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]).toMatchObject({ level: 'warning', message: expect.stringContaining('missing-tool problem: ripgrep') });
+    expect(alerts()[0].message).toContain('#3');
+    expect(alerts()[0].message).toContain('Implementation');
+
+    run('DELETE FROM runs');
+    run("UPDATE tickets SET labels = ? WHERE id = 1", JSON.stringify([label.size('s'), label.stage('implement')]));
+    fake.env = env([{ ...problems[0], what: 'Ripgrep' }]);
+    expect((await settle(go())).status).toBe('succeeded');
+    expect(alerts()).toHaveLength(1);
+    expect(fake.tickets.setLabels).toHaveBeenLastCalledWith(expect.anything(), 3, [label.stage('code-review')], [label.stage('implement'), label.running]);
+  });
+
+  it('raises the alert even when the run fails', async () => {
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'failed', summary: 'No toolchain.', harness_problems: problems })] });
+    const done = await settle(go());
+    expect(done.status).toBe('failed');
+    expect(done.summary ?? done.error).toContain('No toolchain.');
+    expect(alerts()).toHaveLength(1);
+  });
+
+  it('offers the field in the schema and the rules', async () => {
+    fake.env = env([]);
+    await settle(go());
+    const started = fake.env.started.find((s: { cmd?: string[] }) => s.cmd?.[0] === 'run')!.files!;
+    expect(JSON.parse(String(started['.workshop/schema.json'])).properties.harness_problems).toMatchObject({ type: 'array' });
+    expect(String(started['.workshop/system.md'])).toContain('"harness_problems"');
+    expect(alerts()).toHaveLength(0);
+  });
+});
+
 describe('raising blockers', () => {
   const prerequisite = { title: 'Save outcome modifiers', body: 'The engine needs a hook that changes a save outcome.' };
   const file = (e: InstanceType<typeof FakeEnv>, name: string) => String(e.started.find((s) => s.cmd?.[0] === 'run')!.files![name]);
@@ -5482,10 +5592,10 @@ describe('tasks', () => {
   const pushed = (report: object, res = done()) => ({ prepare: ['ok'], run: [RATE, res], publish: [line(report)] });
   const fresh = () => recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
   const logOf = (id: string) => readLog(id).filter((e) => e.step === 'workshop').map((e) => e.text);
-  const create = (p: { agent?: AgentName; browser?: boolean; openPr?: boolean; skills?: string[] } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, openPullRequest: p.openPr ?? false, skills: p.skills ?? [] });
+  const create = (p: { agent?: AgentName; browser?: boolean; openPr?: boolean; skills?: string[]; model?: string } = {}) => newTask({ repoId: 1, title: TITLE, body: BODY, agent: p.agent ?? 'task', browser: p.browser ?? false, openPullRequest: p.openPr ?? false, skills: p.skills ?? [], model: p.model ?? null });
   const runsOf = (taskId: number) => all<{ id: string }>('SELECT id FROM runs WHERE task_id = ? ORDER BY started_at, rowid', taskId).map((r) => r.id);
   const setLimitsSlots = (slots: number) => run("UPDATE connections SET config = json_set(config, '$.slots', ?) WHERE id = ?", slots, ids.env);
-  const follow = (taskId: number, agent: AgentName, prompt: string | null = null, browser = false) => startTaskRun({ task: getTask(taskId)!, agent, prompt, browser });
+  const follow = (taskId: number, agent: AgentName, prompt: string | null = null, browser = false, model: string | null = null) => startTaskRun({ task: getTask(taskId)!, agent, prompt, browser, model });
 
   beforeEach(() => {
     setConnectionStatus(ids.env, 'ok');
@@ -6013,6 +6123,70 @@ describe('tasks', () => {
     expect(runView(r.id)!.result!.questions).toEqual(['Keep the old API?', 'Add a migration?']);
   });
 
+  describe('ignoring usage limits', () => {
+    const over = () => recordProbe(ids.model, { pct: 95, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+    const hang = () => {
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      fake.env.wait = async () => new Promise(() => {}); // keeps the agent running
+    };
+    const addTask = () => Number(run("INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (1, 'T', 'B', 'workshop/task-x', 1, 1)").lastInsertRowid);
+
+    it('queues a run over your limit until the task is flagged, then starts it', async () => {
+      hang();
+      const taskId = addTask();
+      over();
+      const id = await follow(taskId, 'task');
+      expect(getRun(id)).toMatchObject({ status: 'queued', queue_reason: expect.stringMatching(/^5-hour allowance at 95%/) });
+      setTaskBypassLimits(taskId, true);
+      allocate(getSettings(), Date.now());
+      expect(getRun(id)).toMatchObject({ status: 'starting', model_connection_id: ids.model, queue_reason: null });
+      run("UPDATE runs SET status = 'cancelled' WHERE id = ?", id);
+    });
+
+    it('starts a flagged task run at once over your limit', async () => {
+      hang();
+      const taskId = addTask();
+      setTaskBypassLimits(taskId, true);
+      over();
+      const id = await follow(taskId, 'task');
+      expect(getRun(id)).toMatchObject({ status: 'starting', model_connection_id: ids.model });
+      run("UPDATE runs SET status = 'cancelled' WHERE id = ?", id);
+    });
+
+    it('still waits for a limit Claude reported', async () => {
+      const taskId = addTask();
+      setTaskBypassLimits(taskId, true);
+      over();
+      recordLimit(ids.model, Date.now() + 3600_000);
+      const id = await follow(taskId, 'task');
+      expect(getRun(id)).toMatchObject({ status: 'queued', queue_reason: expect.stringMatching(/^Claude reported/) });
+      run("UPDATE runs SET status = 'cancelled' WHERE id = ?", id);
+    });
+
+    it('resumes a run paused at your limits once the task is flagged', async () => {
+      hang();
+      const taskId = addTask();
+      const id = await follow(taskId, 'task');
+      run("UPDATE runs SET status = 'paused', pause_reason = 'threshold', container_id = NULL WHERE id = ?", id);
+      over();
+      resumePaused(getSettings(), Date.now());
+      expect(getRun(id)!.status).toBe('paused');
+      setTaskBypassLimits(taskId, true);
+      resumePaused(getSettings(), Date.now());
+      expect(getRun(id)!.status).not.toBe('paused');
+      run("UPDATE runs SET status = 'cancelled' WHERE id = ?", id);
+    });
+
+    it('is cleared when the task closes, and refused on a closed task', () => {
+      const taskId = addTask();
+      setTaskBypassLimits(taskId, true);
+      expect(getTask(taskId)!.bypass_limits).toBe(1);
+      setTaskClosed(taskId, true);
+      expect(getTask(taskId)!.bypass_limits).toBe(0);
+      expect(() => setTaskBypassLimits(taskId, true)).toThrow('Reopen this task first.');
+    });
+  });
+
   describe('starting', () => {
     const hang = () => {
       fake.env = new FakeEnv(pushed({ ahead: 0 }));
@@ -6054,6 +6228,39 @@ describe('tasks', () => {
         run("UPDATE runs SET status = 'cancelled' WHERE id = ?", queuedId);
       } finally {
         saveSettings({ mode: 'paused' });
+      }
+    });
+
+    it("runs on the model chosen at launch, and keeps the agent's own when none is", async () => {
+      fake.env = new FakeEnv(pushed({ before: '', after: 'a', ahead: 0 }));
+      const chosen = await create({ model: 'claude-sonnet-5-5' });
+      expect(getRun(runsOf(chosen)[0])).toMatchObject({ model: 'claude-sonnet-5-5', model_choice: 'claude-sonnet-5-5' });
+      expect(getAgent('task').model).toBe('claude-opus-5-5');
+      await settle(runsOf(chosen)[0]);
+      fake.env = new FakeEnv(pushed({ before: '', after: 'b', ahead: 0 }));
+      const plain = await create();
+      expect(getRun(runsOf(plain)[0])).toMatchObject({ model: 'claude-opus-5-5', model_choice: null });
+      await settle(runsOf(plain)[0]);
+    });
+
+    it('keeps the chosen model when a queued run starts', async () => {
+      hang();
+      const first = await create();
+      const second = await create({ model: 'claude-sonnet-5-5' });
+      const [queuedId] = runsOf(second);
+      expect(getRun(queuedId)).toMatchObject({ status: 'queued', model: 'claude-sonnet-5-5', model_choice: 'claude-sonnet-5-5' });
+      await stopRun(runsOf(first)[0], 'Stopped from Workshop.', false);
+      allocate(getSettings(), Date.now());
+      expect(getRun(queuedId)).toMatchObject({ status: 'starting', model: 'claude-sonnet-5-5', model_choice: 'claude-sonnet-5-5' });
+      run("UPDATE runs SET status = 'cancelled' WHERE task_id = ?", second);
+    });
+
+    it('refuses a chosen model the agent\'s billing has no connection for', async () => {
+      updateAgent('task', { billing: 'api' });
+      try {
+        await expect(create({ model: 'claude-sonnet-5-5' })).rejects.toThrow(/No connection with an API key offers claude-sonnet-5-5/);
+      } finally {
+        updateAgent('task', { billing: 'subscription' });
       }
     });
 
@@ -6144,7 +6351,7 @@ describe('tasks', () => {
     });
 
     it('refuses an unknown repository and agents that are not for tasks', async () => {
-      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false, skills: [] })).rejects.toThrow('Repository not found.');
+      await expect(newTask({ repoId: 99, title: TITLE, body: BODY, agent: 'task', browser: false, openPullRequest: false, skills: [], model: null })).rejects.toThrow('Repository not found.');
       await expect(create({ agent: 'classifier' })).rejects.toThrow('Choose one of these agents: Task, Design, Design adversary, Implementation, Code reviewer.');
     });
 

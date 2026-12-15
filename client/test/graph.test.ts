@@ -15,6 +15,7 @@ const view = (over: Partial<TicketView> = {}): TicketView => ({
   approvedSha: null, approvedBy: null, approvedInWorkshop: false,
   state: 'open',
   labels: [],
+  pipelineShape: null,
   size: null,
   stage: null,
   needsInfo: false,

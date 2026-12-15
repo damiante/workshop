@@ -942,6 +942,14 @@ describe('code review', () => {
     expect(schemaFor('implement', { noticed: true })).toHaveProperty('properties.noticed.items.required', ['title', 'body']);
     expect(schemaFor('code-review', { noticed: true })).toHaveProperty('properties.findings');
     expect(schemaFor('classifier', { noticed: true })).not.toHaveProperty('properties.noticed');
+    expect(schemaFor('classifier')).not.toHaveProperty('properties.harness_problems');
+    expect(schemaFor('code-review')).toHaveProperty('properties.harness_problems.maxItems', 5);
+    const ok = { outcome: 'done', summary: 's' };
+    const hp = { kind: 'image', what: 'git' };
+    expect(parseResult('implement', { ...ok, harness_problems: [{ ...hp, detail: 'd' }] })).toMatchObject({ harness_problems: [hp] });
+    for (const bad of [[{ ...hp, kind: 'other' }], [{ ...hp, what: 'x'.repeat(201) }], [{ ...hp, detail: 'x'.repeat(1001) }], [{ kind: 'image' }], Array(6).fill(hp), 'git']) {
+      expect(parseResult('implement', { ...ok, harness_problems: bad })).toMatch(/harness_problems must be/);
+    }
     expect(parseResult('implement', { outcome: 'done', summary: 's', noticed: [{ title: 't', body: 'b' }] })).toMatchObject({ noticed: [{ title: 't' }] });
     expect(parseResult('implement', { outcome: 'done', summary: 's', noticed: [{ title: 't' }] })).toBe('noticed must be a list of { title, body }.');
   });
@@ -1341,5 +1349,22 @@ describe('limitWaitMs (waiting out a GitHub refusal)', () => {
     expect(limitWaitMs({}, 0, 0)).toBe(61_000);
     expect(limitWaitMs({}, 0, 2)).toBe(241_000);
     expect(limitWaitMs({}, 0, 9)).toBe(15 * 60_000 + 1000);
+  });
+});
+
+describe('budget text', () => {
+  const budget = { maxTurns: 80, deadline: '2026-01-02T03:04:05Z' };
+  it('tells ticket and task runs their turns and deadline, and the cap only when there is one', () => {
+    for (const text of [protocolText({ branch: 'b', base: 'main', budget }), taskProtocolText({ branch: 'b', base: 'main', publishes: true, budget })]) {
+      expect(text).toContain('## Budget');
+      expect(text).toContain('80 turns');
+      expect(text).toContain('a deadline of 2026-01-02T03:04:05Z (compare with `date -u`)');
+      expect(text).toContain('Finish promptly when the work is done');
+      expect(text).toContain('Wrap up and commit before the deadline or the turn limit');
+      expect(text).not.toContain('cost cap');
+    }
+    for (const text of [protocolText({ branch: 'b', base: 'main', budget: { ...budget, usd: 5 } }), taskProtocolText({ branch: 'b', base: 'main', publishes: true, budget: { ...budget, usd: 5 } })]) {
+      expect(text).toContain('a cost cap of $5 for this run');
+    }
   });
 });

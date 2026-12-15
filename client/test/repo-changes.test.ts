@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { repoChanges } from '../src/repo-settings.ts';
 
-const repo = { selection: 'nominated' as const, priority: 0, image: null, mergeWithoutReview: false, raiseTickets: false, pushToDefault: false, reworkOn: 'severe' as const, authors: 'yours' as const, selectedAuthors: [] as string[] };
-const draft = { selection: 'nominated', priority: '0', image: '', mergeWithoutReview: false, raiseTickets: false, pushToDefault: false, reworkOn: 'severe' as const, authors: 'yours' as const, selectedAuthors: [] as string[] };
+const repo = { selection: 'nominated' as const, priority: 0, image: null, mergeWithoutReview: false, raiseTickets: false, pushToDefault: false, reworkOn: 'severe' as const, pipelineShape: 'staged' as const, authors: 'yours' as const, selectedAuthors: [] as string[] };
+const draft = { selection: 'nominated', priority: '0', image: '', mergeWithoutReview: false, raiseTickets: false, pushToDefault: false, reworkOn: 'severe' as const, pipelineShape: 'staged' as const, authors: 'yours' as const, selectedAuthors: [] as string[] };
 
 describe('repoChanges', () => {
   it('is empty when nothing differs from what is saved', () => {
@@ -20,6 +20,11 @@ describe('repoChanges', () => {
     expect(repoChanges({ ...repo, mergeWithoutReview: true }, draft)).toEqual({ mergeWithoutReview: false });
     expect(repoChanges(repo, { ...draft, reworkOn: 'moderate' })).toEqual({ reworkOn: 'moderate' });
     expect(repoChanges({ ...repo, reworkOn: 'minor' }, { ...draft, reworkOn: 'minor' })).toEqual({});
+  });
+
+  it('sends the pipeline shape only when it changed', () => {
+    expect(repoChanges(repo, { ...draft, pipelineShape: 'build' })).toEqual({ pipelineShape: 'build' });
+    expect(repoChanges({ ...repo, pipelineShape: 'build' }, { ...draft, pipelineShape: 'build' })).toEqual({});
   });
 
   it('sends whose tickets only when it changed', () => {
