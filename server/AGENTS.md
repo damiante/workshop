@@ -14,7 +14,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 | `src/api-types.ts` | Types shared with the client. **No runtime imports.** |
 | `src/events.ts` | Topic bus plus SSE helper. `publish('runs')` makes browsers refetch run views. An agent's activity text alone publishes `activity`, which only the views showing it listen to. SSE streams send a visible `ping` event every 15 s |
 | `src/alerts.ts` | `raiseAlert` (de-duplicated by kind and ref) and `clearAlert` |
-| `src/agents.ts` | Agent-class settings, defaults, suggested models |
+| `src/agents.ts` | Agent-class settings, defaults, suggested models, the model and Claude Code drift check |
 | `src/tickets.ts` | Ticket and repo rows, views, `editLabels` (remote first, then local mirror), and the outside pull request rows (`storeOutsidePull`, `dropOutsidePull`, shared by the sync and the approve routes) |
 | `src/runs.ts` | Run rows and views, run log files (`DATA_DIR/runs/<id>.jsonl`), live activity |
 | `src/skills.ts` | The skills Workshop ships (`skills/`): listing and the files to write into a run |
@@ -76,9 +76,10 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 - The agent image pins Claude Code (`agent/Dockerfile`, `CLAUDE_CODE_VERSION`). Re-check these flags and fields when bumping it:
   - `-p --output-format stream-json --verbose --json-schema … --dangerously-skip-permissions --permission-prompts none --session-id <run id>`;
   - `--resume` for paused runs; `--append-system-prompt-file`; `--max-turns`; `--max-budget-usd` (API billing).
+  - Bumping the version raises an `agent-drift` alert on each agent's next run, until it's marked as reviewed on the Agents page (`checkDrift` in `agents.ts`).
 - `CLAUDE_CONFIG_DIR=/work/.claude` keeps the session on the run's volume, so `--resume` works on the same host.
 - `readClaudeLine` (in `providers/anthropic/index.ts`) reads:
-  - `system/init`;
+  - `system/init` (session id, skills, `claude_code_version`);
   - `assistant` (activity text, `error` such as `authentication_failed`, and `tool_use` ids);
   - `user` (`tool_result.tool_use_id`): with the `tool_use` ids, this finds turn boundaries, where a run over its subscription's limits is stopped. Lines with a `parent_tool_use_id` are a subagent's and don't count;
   - `system/api_retry`;

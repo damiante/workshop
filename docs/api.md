@@ -209,6 +209,8 @@ A push is refused with 409 and the reason when the ticket is closed, failed, ski
 
 `GET /api/agents` marks customised instructions whose base has moved on: `defaultBefore` holds the default they were customised from when it differs from today's `defaultPrompt`, and `defaultUnknown` is true for instructions customised before Workshop recorded that. Changing the instructions through `PUT /api/agents/:name` records today's default as the new base. `POST /api/agents/:name/accept-default` records it without changing the instructions, which clears both; it answers with the agent, or 404 for an unknown one.
 
+`GET /api/agents` also reports what each agent's instructions and limits were last reviewed for: `reviewedModel` and `reviewedClaudeCode` (null until the agent's first Claude run records them), `claudeCode` (the Claude Code version its latest run used, from the session's init event) and `drift`, which lists `model` and/or `claudeCode` when the configured model or that version differs from the reviewed one. The first Claude run records both values. When a later run uses a different model or version, Workshop raises one `agent-drift` warning (ref = the agent's name) per distinct drift. It clears when a run matches the reviewed values again or on review. Codex runs report no Claude Code version and are never checked. `POST /api/agents/:name/mark-reviewed` records the configured model and the latest run's Claude Code version as reviewed and acknowledges the alert; it answers with the agent, or 404 for an unknown one.
+
 ## Media
 
 `GET /api/tickets/{id}` returns a ticket (open or closed), every agent run on it oldest first, and its media, which is what the ticket lifecycle page shows. Finished runs are removed after the retention period in Settings.

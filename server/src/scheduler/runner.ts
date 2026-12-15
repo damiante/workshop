@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { AgentName, AgentSize, Billing } from '../api-types.ts';
-import { getAgent, promptFor, type AgentRow } from '../agents.ts';
+import { checkDrift, getAgent, promptFor, type AgentRow } from '../agents.ts';
 import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, DEFAULT_LIMITS, recordLimit, recordProbe } from '../allowance.ts';
 import { config } from '../config.ts';
@@ -580,7 +580,12 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
       const hadResult = !!claude.result;
       const lastResult = claude.result;
       const hadSkills = !!claude.skills;
+      const hadVersion = !!claude.claudeCodeVersion;
       readClaudeLine(claude, text);
+      if (!hadVersion && claude.claudeCodeVersion) {
+        setRun(r.id, { cc_version: claude.claudeCodeVersion });
+        checkDrift(r.agent, r.model, claude.claudeCodeVersion);
+      }
       if (!hadSkills && claude.skills && ctx.task) {
         for (const name of taskSkills(ctx.task)) if (!claude.skills.includes(name)) warn(r.id, `Claude Code didn't load the skill "${name}".`);
       }

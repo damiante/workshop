@@ -4,6 +4,7 @@ import path from 'node:path';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, onTestFinished, describe, expect, it, vi } from 'vitest';
 import { checkPromptDefaults, seedAgents } from '../src/agents.ts';
+import { raiseAlert } from '../src/alerts.ts';
 import { createApp } from '../src/app.ts';
 import { initCrypto, totp } from '../src/crypto.ts';
 import { DatabaseSync } from 'node:sqlite';
@@ -194,6 +195,38 @@ describe('authenticated API', () => {
     const res = await request(app).post('/api/agents/nobody/accept-default').set('cookie', cookie);
     expect(res.status).toBe(404);
     expect(res.body.error).toBe('Unknown agent.');
+  });
+
+  describe('what an agent was reviewed for (#227)', () => {
+    const agent = async (name = 'code-review') => (await request(app).get('/api/agents').set('cookie', cookie)).body.find((a: { name: string }) => a.name === name);
+
+    it('has nothing recorded on a fresh agent', async () => {
+      expect(await agent()).toMatchObject({ reviewedModel: null, reviewedClaudeCode: null, claudeCode: null, drift: [] });
+    });
+
+    it('flags a configured model that differs from the reviewed one', async () => {
+      run("UPDATE agent_classes SET model = 'claude-opus-5-5', reviewed_model = 'claude-sonnet-5-5', reviewed_cc_version = '2.1.1' WHERE name = 'code-review'");
+      expect(await agent()).toMatchObject({ reviewedModel: 'claude-sonnet-5-5', reviewedClaudeCode: '2.1.1', drift: ['model'] });
+    });
+
+    it("marks the configured model and the latest run's version as reviewed", async () => {
+      run('PRAGMA foreign_keys = OFF');
+      run("INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, model, billing, status, started_at, cc_version) VALUES ('drift-run', 999999, 1, 'code-review', 'normal', 1, 'm', 'subscription', 'succeeded', 1, '2.2.0')");
+      run('PRAGMA foreign_keys = ON');
+      raiseAlert('warning', 'agent-drift', 'Drifted.', 'code-review');
+      expect(await agent()).toMatchObject({ claudeCode: '2.2.0', drift: ['model', 'claudeCode'] });
+      const res = await request(app).post('/api/agents/code-review/mark-reviewed').set('cookie', cookie);
+      expect(res.status).toBe(200);
+      expect(res.body).toMatchObject({ reviewedModel: 'claude-opus-5-5', reviewedClaudeCode: '2.2.0', drift: [] });
+      expect(one("SELECT id FROM alerts WHERE kind = 'agent-drift' AND ack_at IS NULL")).toBeUndefined();
+      run("DELETE FROM runs WHERE id = 'drift-run'");
+    });
+
+    it('refuses to mark an unknown agent', async () => {
+      const res = await request(app).post('/api/agents/nobody/mark-reviewed').set('cookie', cookie);
+      expect(res.status).toBe(404);
+      expect(res.body.error).toBe('Unknown agent.');
+    });
   });
 
   it('refuses cross-site writes', async () => {

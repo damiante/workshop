@@ -1042,6 +1042,13 @@ describe('code review', () => {
       expect(DEFAULT_PROMPTS['code-review']).toContain('When in doubt, choose the lower severity.');
     });
 
+    it('lets Design try things within its budget and keeps the Code reviewer rubric', () => {
+      expect(DEFAULT_PROMPTS.design).not.toMatch(/no prototype|don't build the change|don't run the full test/i);
+      expect(DEFAULT_PROMPTS.design).toContain('within your budget');
+      expect(DEFAULT_PROMPTS['design-review']).not.toMatch(/don't implement the design/);
+      for (const level of ['severe:', 'moderate:', 'minor:']) expect(DEFAULT_PROMPTS['code-review']).toContain(level);
+    });
+
     it('tells every agent not to leave background commands running', () => {
       for (const publishes of [true, false]) {
         expect(protocolText({ branch: 'b', base: 'main', publishes })).toContain('make sure no background commands you started are still running');

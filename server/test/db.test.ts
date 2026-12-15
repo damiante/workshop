@@ -41,7 +41,7 @@ describe('the tasks migration', () => {
     db.exec("INSERT INTO run_stats (run_id, turns, files, additions, deletions) VALUES ('old', 12, 3, 40, 5), ('active', 1, NULL, NULL, NULL)");
     const old = db.prepare("SELECT * FROM runs WHERE id = 'old'").get();
     apply(db);
-    expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0, queue_reason: null, model_choice: null, continuations: 0 });
+    expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0, queue_reason: null, cc_version: null, model_choice: null, continuations: 0 });
     expect(db.prepare("SELECT repo_id FROM runs WHERE id = 'active'").get()).toEqual({ repo_id: 5 });
     // Dropping the old runs table cascades into run_stats; the migration puts the rows back.
     expect(db.prepare('SELECT run_id, turns, files FROM run_stats ORDER BY run_id').all()).toEqual([
@@ -154,5 +154,17 @@ describe('upgrading an install from before ticket batch loading (#218)', () => {
     } finally {
       fs.rmSync(dir, { recursive: true });
     }
+  });
+});
+
+describe('the agent drift migration (#227)', () => {
+  it('leaves existing agents and runs with nothing recorded', () => {
+    const db = new DatabaseSync(':memory:');
+    const last = MIGRATIONS.findIndex((m) => m.includes('ADD COLUMN reviewed_model'));
+    for (const m of MIGRATIONS.slice(0, last)) db.exec(m);
+    db.exec("INSERT INTO agent_classes (name, max_turns, timeout_min) VALUES ('implement', 300, 180)");
+    db.exec(MIGRATIONS[last]);
+    expect(db.prepare('SELECT reviewed_model, reviewed_cc_version, drift_alerted FROM agent_classes').get()).toEqual({ reviewed_model: null, reviewed_cc_version: null, drift_alerted: null });
+    expect((db.prepare('PRAGMA table_info(runs)').all() as { name: string }[]).map((c) => c.name)).toContain('cc_version');
   });
 });
