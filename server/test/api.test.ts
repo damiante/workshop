@@ -376,6 +376,22 @@ describe('usage history', () => {
   });
 });
 
+describe('pipeline shapes', () => {
+  it('refuses an unknown range', async () => {
+    const res = await request(app).get('/api/pipeline-shapes?range=1y').set('cookie', cookie);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe('Range must be 24h, 7d, 30d, 90d or all.');
+  });
+
+  it('answers staged then build, with the retention period', async () => {
+    const res = await request(app).get('/api/pipeline-shapes').set('cookie', cookie);
+    expect(res.status).toBe(200);
+    expect(res.body.range).toBe('30d');
+    expect(res.body.shapes.map((s: { shape: string }) => s.shape)).toEqual(['staged', 'build']);
+    expect(res.body.retentionDays).toEqual(expect.any(Number));
+  });
+});
+
 describe('lifetime usage', () => {
   const ins = (run_id: string, ts: string, model: string, billing: string, i: number, o: number, c: number, repo: string | null = null) =>
     run('INSERT INTO spend (run_id, ts, model, billing, input_tokens, output_tokens, cost_usd, repo) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', run_id, Date.parse(ts), model, billing, i, o, c, repo);

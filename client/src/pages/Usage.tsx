@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { useSearchParams } from 'react-router';
-import type { AllowanceHistory, LifetimeSpend, SpendTotals, UsageHistory } from '../../../server/src/api-types.ts';
+import type { AllowanceHistory, LifetimeSpend, PipelineShapeStats, ShapeStats, SpendTotals, UsageHistory } from '../../../server/src/api-types.ts';
 import { bucketLabel, foldSeries, GROUPINGS, METRICS, RANGES, readFilters, shares, value, type Grouping, type Metric } from '../chart.ts';
 import { useApi, useNow } from '../api.ts';
 import { Bars, Legend, LineChart, StackedColumns } from '../components/Chart.tsx';
 import { ErrorNote, Panel } from '../components/ui.tsx';
-import { money, tokens, when } from '../format.ts';
+import { duration, money, tokens, when } from '../format.ts';
 import { burndownSummary, projectionSections, type Cell } from '../projections.ts';
 import { DEFAULT_TICKET_SORT, filterTickets, nextSort, sortTickets, TICKETS_SHOWN, type TicketSortKey } from '../ticket-usage.ts';
 
@@ -478,6 +478,93 @@ function SubscriptionUsage({ allowance, now }: { allowance: AllowanceHistory[]; 
   );
 }
 
+const SHAPE_NAMES = { staged: 'Staged', build: 'Build' };
+
+const Unavailable = () => <span className="muted">Not enough data</span>;
+
+/** A figure with the sample it comes from, so a small sample isn't over-read. */
+function Figure({ value, sample }: { value: string | null; sample: string }) {
+  if (value === null) return <Unavailable />;
+  return (
+    <>
+      {value} <span className="muted">({sample})</span>
+    </>
+  );
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+function ShapeRow({ s }: { s: ShapeStats }) {
+  return (
+    <tr>
+      <td>{SHAPE_NAMES[s.shape]}</td>
+      <td className="num">{s.tickets}</td>
+      <td className="num">{s.mergedPrs}</td>
+      <td className="num">
+        <Figure value={money(s.costPerMergedPr)} sample={`of ${money(s.costUsd)}`} />
+      </td>
+      <td className="num">
+        <Figure
+          value={s.reworkPerTicket === null ? null : s.reworkPerTicket.toFixed(1)}
+          sample={`${s.sendBacks} in ${plural(s.tracked, 'ticket')}`}
+        />
+      </td>
+      <td className="num">
+        <Figure
+          value={s.changesRequestedShare === null ? null : `${Math.round(s.changesRequestedShare * 100)}%`}
+          sample={`${s.changesRequested} of ${plural(s.prs, 'PR')}`}
+        />
+      </td>
+      <td className="num">
+        <Figure value={s.medianMsToPr === null ? null : duration(0, s.medianMsToPr)} sample={plural(s.prs, 'PR')} />
+      </td>
+    </tr>
+  );
+}
+
+/** The pipeline shapes side by side, with the counts behind each figure. */
+function PipelineShapes({ range }: { range: string }) {
+  const { data, error } = useApi<PipelineShapeStats>(`/pipeline-shapes?range=${range}`, ['runs', 'tickets']);
+  return (
+    <Panel title="Pipeline shapes">
+      <div className="panel-body stack">
+        <ErrorNote error={error} />
+        {data &&
+          (data.shapes.every((s) => s.tickets === 0) ? (
+            <p className="small muted">No tickets started in this range.</p>
+          ) : (
+            <>
+              <p className="small muted">
+                Tickets that started in this range, by how they were built. Cost counts every ticket, merged or not. Rework, changes requested and time to PR only count tickets whose runs are all
+                still kept (runs are deleted after {data.retentionDays} days).
+              </p>
+              <div className="table-wrap">
+                <table className="spend-table">
+                  <thead>
+                    <tr>
+                      <th>Shape</th>
+                      <th className="num">Tickets</th>
+                      <th className="num">Merged PRs</th>
+                      <th className="num">Cost per merged PR</th>
+                      <th className="num">Rework per ticket</th>
+                      <th className="num">Changes requested</th>
+                      <th className="num">Median time to PR</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.shapes.map((s) => (
+                      <ShapeRow key={s.shape} s={s} />
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          ))}
+      </div>
+    </Panel>
+  );
+}
+
 export function Usage() {
   const [params, setParams] = useSearchParams();
   const { range, group, metric } = readFilters(params);
@@ -533,6 +620,7 @@ export function Usage() {
           {data.allowance.length > 0 && <SubscriptionUsage allowance={data.allowance} now={now} />}
         </>
       )}
+      <PipelineShapes range={range} />
       <LifetimeUsage />
     </div>
   );

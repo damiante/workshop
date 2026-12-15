@@ -55,6 +55,9 @@ curl $WORKSHOP/api/usage/lifetime -H "Authorization: Bearer $TOKEN"
 # Usage over time with projections, burn rates, and when open tickets should finish and what they should cost, and the cost of each ticket: range 24h, 7d, 30d (default), 90d or all
 curl "$WORKSHOP/api/usage/history?range=7d" -H "Authorization: Bearer $TOKEN"
 
+# Compare pipeline shapes (staged and build): merged PRs, cost per merged PR, code-review send-backs, changes requested and time to PR; the last three only cover tickets whose runs are still kept
+curl "$WORKSHOP/api/pipeline-shapes?range=90d" -H "Authorization: Bearer $TOKEN"
+
 # The dependency graph of each enabled repository: which tickets wait for which, closed ones included
 curl $WORKSHOP/api/dependencies -H "Authorization: Bearer $TOKEN"
 

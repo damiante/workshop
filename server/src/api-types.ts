@@ -765,6 +765,33 @@ export interface TicketSpend extends SpendTotals {
   url: string | null;
 }
 
+/** One pipeline shape's figures for the Usage page (#232). */
+export interface ShapeStats {
+  shape: PipelineShape;
+  /** Tickets of this shape whose first agent activity is in the range. */
+  tickets: number;
+  mergedPrs: number;
+  /** Token-equivalent cost of all those tickets, merged or not. */
+  costUsd: number;
+  costPerMergedPr: number | null;
+  /** Tickets whose runs are all still kept (earliest is the first Classifier run); the next figures cover only these. */
+  tracked: number;
+  sendBacks: number;
+  reworkPerTicket: number | null;
+  /** Tracked tickets with a pull request. */
+  prs: number;
+  changesRequested: number;
+  changesRequestedShare: number | null;
+  medianMsToPr: number | null;
+}
+
+export interface PipelineShapeStats {
+  range: UsageRange;
+  retentionDays: number;
+  /** staged, then build. */
+  shapes: ShapeStats[];
+}
+
 export interface UsageHistory {
   range: UsageRange;
   bucket: 'hour' | 'day' | 'month';

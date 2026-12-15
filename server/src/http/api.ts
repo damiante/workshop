@@ -1,3 +1,4 @@
+import { pipelineShapeStats } from '../shape-stats.ts';
 import { ticketTotals } from '../ticket-totals.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -94,6 +95,12 @@ apiRouter.get('/usage/history', (req, res) => {
   const range = req.query.range ?? '30d';
   check(typeof range === 'string' && USAGE_RANGES.includes(range as UsageRange), 'Range must be 24h, 7d, 30d, 90d or all.');
   res.json(usageHistory(range as UsageRange, getSettings().timezone));
+});
+
+apiRouter.get('/pipeline-shapes', (req, res) => {
+  const range = req.query.range ?? '30d';
+  check(typeof range === 'string' && USAGE_RANGES.includes(range as UsageRange), 'Range must be 24h, 7d, 30d, 90d or all.');
+  res.json(pipelineShapeStats(range as UsageRange));
 });
 
 apiRouter.get('/usage', (_req, res) => {
