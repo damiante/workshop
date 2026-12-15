@@ -31,6 +31,8 @@ describe('readClaudeLine', () => {
     expect(read({ type: 'system', subtype: 'init', session_id: 's', skills: ['example'], slash_commands: ['compact'] }).skills).toEqual(['example']);
     expect(read({ type: 'system', subtype: 'init', session_id: 's', slash_commands: ['compact', 'example'] }).skills).toEqual(['compact', 'example']);
     expect(read({ type: 'system', subtype: 'init', session_id: 's' }).skills).toBeUndefined();
+    expect(read({ type: 'system', subtype: 'init', session_id: 's', claude_code_version: '2.1.296' }).claudeCodeVersion).toBe('2.1.296');
+    expect(read({ type: 'system', subtype: 'init', session_id: 's' }).claudeCodeVersion).toBeUndefined();
   });
 
   it('collects session, usage windows, activity and the result', () => {

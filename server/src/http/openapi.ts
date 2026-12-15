@@ -413,6 +413,10 @@ const schemas: Record<string, Schema> = {
     protocol: str,
     maxTurns: int,
     timeoutMin: int,
+    reviewedModel: { ...nullable(str), description: 'The model the instructions and limits were last reviewed for; null until the first Claude run records it' },
+    reviewedClaudeCode: { ...nullable(str), description: 'The Claude Code version they were last reviewed for' },
+    claudeCode: { ...nullable(str), description: "The Claude Code version this agent's latest run used" },
+    drift: { ...array(enumOf('model', 'claudeCode')), description: 'What differs from the reviewed values now' },
   }),
   ModelOption: object({ id: str, label: str, billing: array(ref('Billing')) }),
   LogEntry: object({ step: enumOf('prepare', 'run', 'publish', 'workshop'), stream: enumOf('stdout', 'stderr'), text: str, container: str }, ['step', 'stream', 'text']),
@@ -505,6 +509,9 @@ const paths: Record<string, Record<string, Op>> = {
   },
   '/agents/{name}/accept-default': {
     post: { summary: "Marks a customised agent's instructions as checked against the current default, which clears the out-of-date flag.", params: ['name'], ok: ref('AgentClassView'), errors: [403, 404] },
+  },
+  '/agents/{name}/mark-reviewed': {
+    post: { summary: "Records the agent's configured model and the Claude Code version its latest run used as reviewed, which clears the drift flag and its alert.", params: ['name'], ok: ref('AgentClassView'), errors: [403, 404] },
   },
   '/hosts': { get: { summary: 'Agent hosts, with their schedules and whether each is in its schedule now.', ok: array(ref('HostView')) } },
   '/hosts/{id}': {

@@ -2,7 +2,7 @@ import { ticketTotals } from '../ticket-totals.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Router, type Request } from 'express';
-import { acceptDefault, agentViews, updateAgent } from '../agents.ts';
+import { acceptDefault, agentViews, markReviewed, updateAgent } from '../agents.ts';
 import { startLoad } from '../batches.ts';
 import { allowanceOf, allowanceViews, apiCapViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
 import type { AgentClassView, OutsidePullView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
@@ -232,6 +232,13 @@ apiRouter.post('/agents/:name/accept-default', (req, res) => {
   const name = req.params.name as AgentName;
   check(AGENT_NAMES.includes(name), 'Unknown agent.', 404);
   acceptDefault(name);
+  res.json(agentViews().find((a) => a.name === name));
+});
+
+apiRouter.post('/agents/:name/mark-reviewed', (req, res) => {
+  const name = req.params.name as AgentName;
+  check(AGENT_NAMES.includes(name), 'Unknown agent.', 404);
+  markReviewed(name);
   res.json(agentViews().find((a) => a.name === name));
 });
 

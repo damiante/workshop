@@ -499,6 +499,13 @@ export const MIGRATIONS = [
   `
   ALTER TABLE runs ADD COLUMN model_choice TEXT; -- a task run's model chosen at launch (#224); null uses the agent's own
   `,
+  `
+  -- What each agent's instructions and limits were last reviewed for (#227); null until its first Claude run records them.
+  ALTER TABLE agent_classes ADD COLUMN reviewed_model TEXT;
+  ALTER TABLE agent_classes ADD COLUMN reviewed_cc_version TEXT;
+  ALTER TABLE agent_classes ADD COLUMN drift_alerted TEXT; -- "<model> <version>" last raised as an agent-drift alert
+  ALTER TABLE runs ADD COLUMN cc_version TEXT;             -- Claude Code version from the session's init event; null for Codex and older runs
+  `,
 ];
 
 export let db: DatabaseSync;
