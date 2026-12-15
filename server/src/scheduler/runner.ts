@@ -49,8 +49,9 @@ import {
 } from '../tickets.ts';
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
+import type { Budget } from '../workflow/prompts.ts';
 import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
-import { BLOCKING_AGENTS, isLarge, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
+import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type ClassifierResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
@@ -280,13 +281,20 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
   const r = ctx.run;
   const model = getConnection(r.model_connection_id);
   if (!model) throw new Error('The Claude connection for this run was removed.');
+  const usd = r.billing === 'api' ? model.apiCaps.perRunUsd : undefined;
+  // The deadline counts from the run's first start, so a resumed run (which keeps its system.md) and a rewritten one agree.
+  const budget: Budget = {
+    maxTurns: r.max_turns ?? agent.max_turns,
+    deadline: new Date(r.started_at + (r.timeout_min ?? agent.timeout_min) * 60_000).toISOString().replace(/\.\d+Z$/, 'Z'),
+    usd,
+  };
   const env: Record<string, string> = {
     ...modelsOf(model).launchEnv(r.billing),
     MODEL: r.model,
     SESSION_ID: r.id,
     EFFORT: agent.effort ?? '',
     MAX_TURNS: String(r.max_turns ?? agent.max_turns),
-    MAX_BUDGET_USD: r.billing === 'api' ? String(model.apiCaps.perRunUsd) : '',
+    MAX_BUDGET_USD: usd === undefined ? '' : String(usd),
     RESUME: r.resumes > 0 ? '1' : '',
   };
   // A task run has no ticket to raise from, and its own result schema.
@@ -299,7 +307,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const branch = branchFor(ctx);
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL], true);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent) })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), budget })}\n\n${environment}`;
     const earlier = all<RunRow>('SELECT * FROM runs WHERE task_id = ? AND id != ? AND ended_at IS NOT NULL ORDER BY started_at, rowid', task.id, r.id);
     files['.workshop/prompt.md'] = taskRunPrompt({
       agent: r.agent,
@@ -356,7 +364,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const openTickets = r.agent === 'classifier' ? open : undefined;
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL]);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined, budget })}\n\n${environment}`;
     files['.workshop/prompt.md'] = taskPrompt({
       agent: r.agent,
       mode: r.mode,
@@ -492,6 +500,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   const overThreshold = () => {
     if (r.billing !== 'subscription' || claude.result) return null;
     if (ctx.ticket?.bypass_limits) return null; // you let this ticket past your limits
+    if (ctx.task && getTask(ctx.task.id)?.bypass_limits) return null; // or this task, maybe after it started
     const s = getSettings();
     const now = Date.now();
     const stored = r.model_connection_id ? allowanceOf(r.model_connection_id) : null;
@@ -695,6 +704,12 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   if (typeof parsed === 'string') throw new Error(`The agent's result was invalid: ${parsed}`);
   await copyBackMedia(ctx, parsed);
   await copyBackBatch(ctx);
+  // Raised before publishing, so a run that then fails (or can't publish) still reports its environment problems.
+  try {
+    raiseHarnessProblems(ctx, parsed);
+  } catch (err) {
+    warn(r.id, `Workshop couldn't raise an alert for the harness problems: ${(err as Error).message}`);
+  }
   setRun(r.id, { status: 'publishing', step: null, container_id: null, result: JSON.stringify(parsed), summary: summarize(parsed), pause_requested_at: null });
   return true;
 }
@@ -775,6 +790,16 @@ const mayRaise = (repo: RepoRow, t: TicketRow, agent: AgentName) => Boolean(repo
  */
 const mayRaiseBlockers = (repo: RepoRow, t: TicketRow, agent: AgentName) =>
   Boolean(repo.raise_tickets) && (agent === 'classifier' || BLOCKING_AGENTS.includes(agent)) && !labelsOf(t).includes(label.raised);
+
+/** Raises a warning for each environment problem the agent reported. Repeats of one stay a single alert until acknowledged. */
+function raiseHarnessProblems(ctx: Ctx, result: AgentResult) {
+  const problems = (result as WorkResult).harness_problems ?? [];
+  for (const p of problems.slice(0, MAX_HARNESS_PROBLEMS)) {
+    const detail = p.detail?.trim() ? ` ${p.detail.trim()}` : '';
+    const message = `${AGENT_INFO[ctx.run.agent].label} agent on ${ctx.ticket ? `#${ctx.ticket.number}` : 'a task'} in ${ctx.repo.full_name} reported a ${p.kind} problem: ${p.what.trim()}.${detail}`;
+    raiseAlert('warning', 'harness-problem', message, `${p.kind}:${p.what.trim().toLowerCase()}`);
+  }
+}
 
 /**
  * Opens a ticket for each thing the agent noticed outside its ticket, and returns the ones this run opened.
@@ -1094,6 +1119,12 @@ async function publishRun(ctx: Ctx) {
     await step('branch', async () => {
       await vcs.createBranch(repo, branch, { number: t.number, nodeId: t.node_id ?? undefined });
       run('UPDATE tickets SET branch = ? WHERE id = ?', branch, t.id);
+    });
+  }
+  if (r.agent === 'classifier' && (result as ClassifierResult).decision === 'accept') {
+    // A ticket keeps the shape it was classified with; re-sizing changes on a ticket in flight only fills a missing one.
+    await step('shape', async () => {
+      run(r.mode === 'delta' ? 'UPDATE tickets SET pipeline_shape = COALESCE(pipeline_shape, ?) WHERE id = ?' : 'UPDATE tickets SET pipeline_shape = ? WHERE id = ?', ctx.repo.pipeline_shape, t.id);
     });
   }
   if (plan.ui !== undefined) run('UPDATE tickets SET ui = ? WHERE id = ?', Number(plan.ui), t.id);

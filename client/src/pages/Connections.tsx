@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router';
 import { DAYS, ZONES, draftOf, scheduleBody, scheduleSummary, type ScheduleDraft } from '../host-schedule.ts';
-import type { AllowanceView, ApiCapView, ConnectionKind, ConnectionView, FieldDef, HostView, Installation, Limits, ProviderInfo, RepoAuthors, RepoView, ReworkOn, TestResult, Usage } from '../../../server/src/api-types.ts';
+import type { AllowanceView, ApiCapView, ConnectionKind, ConnectionView, FieldDef, HostView, Installation, Limits, ProviderInfo, RepoAuthors, RepoView, PipelineShape, ReworkOn, TestResult, Usage } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
 import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
 import { money } from '../format.ts';
@@ -504,7 +504,7 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
     setEnabling(enabled);
     onChange(repo.id, { enabled }).finally(() => setEnabling(null));
   };
-  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, raiseTickets: repo.raiseTickets, pushToDefault: repo.pushToDefault, reworkOn: repo.reworkOn, authors: repo.authors, selectedAuthors: repo.selectedAuthors });
+  const saved = (): RepoDraft => ({ selection: repo.selection, priority: String(repo.priority), image: repo.image ?? '', mergeWithoutReview: repo.mergeWithoutReview, raiseTickets: repo.raiseTickets, pushToDefault: repo.pushToDefault, reworkOn: repo.reworkOn, pipelineShape: repo.pipelineShape, authors: repo.authors, selectedAuthors: repo.selectedAuthors });
   const [draft, setDraft] = useState(saved);
   const [saving, setSaving] = useState(false);
   const changes = repoChanges(repo, draft);
@@ -585,6 +585,15 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
                 <option value="severe">Severe findings only</option>
                 <option value="moderate">Moderate and severe findings</option>
                 <option value="minor">All findings</option>
+              </select>
+            </label>
+            <label className="row small" title="How Workshop builds a ticket. A ticket keeps the shape it had when it was classified. For now every ticket is still built in stages.">
+              <span className="muted" style={{ whiteSpace: 'nowrap' }}>
+                Pipeline shape
+              </span>
+              <select style={{ width: 'auto' }} value={draft.pipelineShape} onChange={(e) => setDraft({ ...draft, pipelineShape: e.target.value as PipelineShape })}>
+                <option value="staged">Staged: design, implementation</option>
+                <option value="build">Single Build agent</option>
               </select>
             </label>
             <label className="row small">

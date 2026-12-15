@@ -1,4 +1,4 @@
-import type { DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
+import type { DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, PipelineShape, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
 import { getConnection, ticketsOf, vcsOf } from './providers/index.ts';
@@ -26,6 +26,7 @@ export interface RepoRow {
   raise_tickets: number;
   push_to_default: number;
   rework_on: ReworkOn;
+  pipeline_shape: PipelineShape;
   authors: RepoAuthors;
   selected_authors: string;
   merge_warning: string | null;
@@ -33,6 +34,7 @@ export interface RepoRow {
 
 export interface TicketRow {
   id: number;
+  pipeline_shape: PipelineShape | null;
   repo_id: number;
   number: number;
   node_id: string | null;
@@ -318,6 +320,7 @@ export function repoView(r: RepoRow): RepoView {
     raiseTickets: Boolean(r.raise_tickets),
     pushToDefault: Boolean(r.push_to_default),
     reworkOn: r.rework_on,
+    pipelineShape: r.pipeline_shape,
     authors: r.authors,
     selectedAuthors: JSON.parse(r.selected_authors) as string[],
   };
@@ -431,6 +434,11 @@ function buildPriorityGraph(): PriorityGraph {
   });
 }
 
+/** How a ticket is built; tickets classified before the setting existed are staged. */
+export function shapeOf(t: Pick<TicketRow, 'pipeline_shape'>): PipelineShape {
+  return t.pipeline_shape ?? 'staged';
+}
+
 export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = priorityGraph(), activeRun: string | null = activeRunId(t.id)): TicketView {
   const labels = labelsOf(t);
   const state = parseLabels(labels);
@@ -455,6 +463,7 @@ export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = p
     state: t.state,
     labels,
     size: state.size,
+    pipelineShape: state.size ? shapeOf(t) : null,
     stage: state.stage,
     needsInfo: state.needsInfo,
     skipped: state.skip,

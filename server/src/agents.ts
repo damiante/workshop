@@ -58,8 +58,8 @@ export function agentViews(): AgentClassView[] {
       defaultUnknown: row.prompt !== null && row.prompt_base === null,
       protocol:
         name === 'task'
-          ? taskProtocolText({ branch: 'workshop/task-<id>-<title>', base: '<default branch>', publishes: true })
-          : protocolText({ branch: 'workshop/<number>-<title>', base: '<default branch>', publishes: publishes(name), review: name === 'code-review' ? 'severe' : undefined }),
+          ? taskProtocolText({ branch: 'workshop/task-<id>-<title>', base: '<default branch>', publishes: true, budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } })
+          : protocolText({ branch: 'workshop/<number>-<title>', base: '<default branch>', publishes: publishes(name), review: name === 'code-review' ? 'severe' : undefined, budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } }),
       maxTurns: row.max_turns,
       timeoutMin: row.timeout_min,
     };

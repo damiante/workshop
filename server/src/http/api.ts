@@ -18,7 +18,7 @@ import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
 import { lifetimeSpend, USAGE_RANGES, usageHistory } from '../spend.ts';
 import { listSkills } from '../skills.ts';
-import { getTask, setTaskClosed, setTaskOpenPr, taskTitle, taskView, taskViews } from '../tasks.ts';
+import { getTask, setTaskBypassLimits, setTaskClosed, setTaskOpenPr, taskTitle, taskView, taskViews } from '../tasks.ts';
 import { activeRunId, dependencyGraphs, dropOutsidePull, editLabels, getRepo, getTicket, isAllowedTicket, isOutsidePull, labelsOf, listTicketViews, needsYouViews, outsidePullView, repoRef, setBypassLimits, setDismissed, setPrioritised, setPush, storeOutsidePull, ticketInScope, ticketView, vcsFor, type TicketRow } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
 import { CONTENT_TYPES, extType, validName } from '../workflow/media.ts';
@@ -437,6 +437,14 @@ apiRouter.put('/tasks/:id/open-pull-request', (req, res) => {
   const task = taskOf(req.params.id);
   check(typeof req.body?.openPullRequest === 'boolean', 'Say whether to open a pull request: openPullRequest must be true or false.');
   setTaskOpenPr(task.id, req.body.openPullRequest);
+  res.json(taskView(task.id));
+});
+
+apiRouter.put('/tasks/:id/bypass-limits', (req, res) => {
+  const task = taskOf(req.params.id);
+  check(typeof req.body?.bypassLimits === 'boolean', "Say whether this task's agents should ignore your usage limits.");
+  setTaskBypassLimits(task.id, req.body.bypassLimits);
+  if (req.body.bypassLimits) kick(); // starts its queued run, or resumes one paused at your limits
   res.json(taskView(task.id));
 });
 

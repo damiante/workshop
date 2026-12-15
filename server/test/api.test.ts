@@ -745,6 +745,37 @@ describe('send back for rework on', () => {
   });
 });
 
+describe('pipeline shape', () => {
+  it('defaults to staged, saves build and rejects anything else with a readable error', async () => {
+    const id = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled) VALUES (1, 'me/shape', 'main', 'u', 1)").lastInsertRowid);
+    const put = (body: object) => request(app).put(`/api/repos/${id}`).set('cookie', cookie).send(body);
+    const repos = await request(app).get('/api/repos').set('cookie', cookie);
+    expect(repos.body.find((r: { id: number }) => r.id === id)).toMatchObject({ pipelineShape: 'staged' });
+
+    const ok = await put({ pipelineShape: 'build' });
+    expect(ok.status).toBe(200);
+    expect(ok.body.pipelineShape).toBe('build');
+
+    for (const bad of ['sometimes', 3, null]) {
+      const res = await put({ pipelineShape: bad, priority: 4 });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toBe('Choose staged or build for "Pipeline shape".');
+    }
+    expect(one('SELECT pipeline_shape, priority FROM repos WHERE id = ?', id)).toEqual({ pipeline_shape: 'build', priority: 0 });
+  });
+
+  it('shows on a ticket once it is sized, and reads as staged when the ticket has none stored', async () => {
+    const id = Number(run("INSERT INTO repos (vcs_connection_id, full_name, default_branch, url, enabled) VALUES (1, 'me/shape2', 'main', 'u', 1)").lastInsertRowid);
+    const t = Number(run("INSERT INTO tickets (repo_id, number, title, url, author, state, labels, updated_at) VALUES (?, 1, 't', 'u', 'me', 'open', '[]', 'x')", id).lastInsertRowid);
+    const get = () => request(app).get(`/api/tickets/${t}`).set('cookie', cookie);
+    expect((await get()).body.ticket.pipelineShape).toBeNull();
+    run("UPDATE tickets SET labels = '[\"workshop/size:m\"]' WHERE id = ?", t);
+    expect((await get()).body.ticket.pipelineShape).toBe('staged');
+    run("UPDATE tickets SET pipeline_shape = 'build' WHERE id = ?", t);
+    expect((await get()).body.ticket.pipelineShape).toBe('build');
+  });
+});
+
 describe('Set up agent image', () => {
   it('opens a ticket for an agent, nominated when the repository needs that, and only one at a time', async () => {
     const conn = Number(run("INSERT INTO connections (kind, provider, name, config, secret, status, created_at, updated_at) VALUES ('tickets', 'github', 'Issues img', '{}', '', 'ok', 0, 0)").lastInsertRowid);
@@ -1201,6 +1232,26 @@ describe('tasks', () => {
     });
     expect(res.body.tasks[1]).toMatchObject({ closed: true, branchUrl: null, runs: 0, latest: null });
     expect(Object.keys(res.body.tasks[0]).sort()).toEqual(Object.keys((OPENAPI.components.schemas.TaskSummary as { properties: object }).properties).sort());
+  });
+
+  it('sets and removes the ignore-limits flag, and refuses it on a closed task', async () => {
+    const bypass = (id: number, body: object) => request(app).put(`/api/tasks/${id}/bypass-limits`).set('cookie', cookie).send(body);
+    expect((await bypass(task, { bypassLimits: 'yes' })).status).toBe(400);
+    expect((await bypass(99999, { bypassLimits: true })).status).toBe(404);
+    const on = await bypass(task, { bypassLimits: true });
+    expect(on.status).toBe(200);
+    expect(on.body.bypassLimits).toBe(true);
+    expect((await request(app).get(`/api/tasks/${task}`).set('cookie', cookie)).body.bypassLimits).toBe(true);
+    const off = await bypass(task, { bypassLimits: false });
+    expect(off.body.bypassLimits).toBe(false);
+
+    const refused = await bypass(closedTask, { bypassLimits: true });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe('Reopen this task first.');
+    run('UPDATE tasks SET bypass_limits = 1 WHERE id = ?', closedTask);
+    const removed = await bypass(closedTask, { bypassLimits: false });
+    expect(removed.status).toBe(200);
+    expect(removed.body.bypassLimits).toBe(false);
   });
 
   it('lists the skills Workshop ships, and lets a task choose them', async () => {
