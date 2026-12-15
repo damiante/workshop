@@ -357,7 +357,7 @@ connectionsRouter.get('/repos/:id/contributors', async (req, res) => {
 connectionsRouter.put('/repos/:id', async (req, res) => {
   const repo = one<RepoRow>('SELECT * FROM repos WHERE id = ?', Number(req.params.id));
   check(repo, 'Repository not found.', 404);
-  const { enabled, image, priority, selection, mergeWithoutReview, raiseTickets, pushToDefault, reworkOn, pipelineShape, authors } = req.body ?? {};
+  const { enabled, image, priority, selection, mergeWithoutReview, raiseTickets, pushToDefault, reworkOn, pipelineShape, designAdversary, authors } = req.body ?? {};
   // Check every field before writing any, so a rejected one doesn't leave the others half saved.
   if (selection !== undefined) check(selection === 'all' || selection === 'nominated', 'Choose "all" or "nominated".');
   if (image !== undefined) check(image === null || image === '' || (typeof image === 'string' && /^[\w.\-/:@]+$/.test(image)), 'The image must be a Docker image reference.');
@@ -366,6 +366,7 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
   if (raiseTickets !== undefined) check(typeof raiseTickets === 'boolean', 'Say whether agents may open tickets.');
   if (pushToDefault !== undefined) check(typeof pushToDefault === 'boolean', 'Say whether to push to the default branch.');
   if (pipelineShape !== undefined) check(pipelineShape === 'staged' || pipelineShape === 'build', 'Choose staged or build for "Pipeline shape".');
+  if (designAdversary !== undefined) check(['large', 'label', 'off'].includes(designAdversary), 'Choose large, label or off for "Design adversary".');
   if (reworkOn !== undefined) check(['severe', 'moderate', 'minor'].includes(reworkOn), 'Choose severe, moderate or minor for "Send back for rework on".');
   if (authors !== undefined) check(authors === 'yours' || authors === 'selected' || authors === 'any', 'Choose your ticket authors, selected people or anyone.');
   let selectedAuthors: string[] | undefined;
@@ -423,6 +424,11 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
   if (pushToDefault !== undefined) {
     run('UPDATE repos SET push_to_default = ? WHERE id = ?', Number(pushToDefault), repo.id);
     if (pushToDefault) syncSoon();
+  }
+  if (designAdversary !== undefined) {
+    // Repositories turned on before the label existed don't have it yet.
+    if (designAdversary === 'label' && repo.enabled && enabled !== false) await sourceFor(repo).ensureLabels(repoRef(repo), LABEL_DEFS);
+    run('UPDATE repos SET design_adversary = ? WHERE id = ?', designAdversary, repo.id);
   }
   if (pipelineShape !== undefined) run('UPDATE repos SET pipeline_shape = ? WHERE id = ?', pipelineShape, repo.id);
   if (reworkOn !== undefined) run('UPDATE repos SET rework_on = ? WHERE id = ?', reworkOn, repo.id);

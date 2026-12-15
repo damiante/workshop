@@ -1503,6 +1503,7 @@ describe('runner', () => {
       Date.now() - 5 * 60_000,
       Date.now() - 6 * 60_000,
     );
+    run('UPDATE runs SET continuations = 2 WHERE id = ?', id);
     await drive(id);
     expect(killed).toEqual(['run-container-old']);
     expect(getRun(id)).toMatchObject({ status: 'failed', error: 'Stopped after the 1-minute time limit.' });
@@ -2163,10 +2164,72 @@ describe('breaking large tickets down', () => {
     expect(fake.tickets.createTicket.mock.calls.every((c: any[]) => c[1].labels.length === 0)).toBe(true);
   });
 
+  it('continues the session of a large ticket instead of sending it back to be broken down', async () => {
+    setLabels(label.size('l'), label.stage('design'));
+    const env = new FakeEnv({ prepare: ['ok'], run: [] });
+    const cut = line({ type: 'result', subtype: 'error_max_turns', is_error: true, errors: [] });
+    const done = result({ outcome: 'done', summary: 'Done.', tests: 'ok' });
+    env.follow = async (id, skip, onLine) => {
+      if (id.startsWith('run-')) onLine({ stream: 'stdout', text: id === 'run-container-2' ? cut : done });
+      else onLine({ stream: 'stdout', text: 'ok' });
+    };
+    fake.env = env;
+    const r = await settle(go('design'));
+    expect(r).toMatchObject({ status: 'succeeded', continuations: 1, resumes: 1 });
+    expect(labels()).not.toContain(label.tooBig);
+    expect(getTicket(1)!.failures).toBe(0);
+    const runs = env.started.filter((s) => s.cmd[0] === 'run');
+    expect(runs).toHaveLength(2);
+    expect(runs[0].env!.RESUME_PROMPT).toBeUndefined();
+    expect(runs[1].env).toMatchObject({ RESUME: '1', RESUME_PROMPT: expect.stringContaining('Reached the 100-turn limit.') });
+    expect(runs[1].env!.RESUME_PROMPT).toContain('continuation 1 of 2');
+    expect(runs[1].env!.RESUME_PROMPT).toContain('git log');
+    expect(runs[1].env!.RESUME_PROMPT).toContain('## Budget');
+  });
+
+  it('continues a time-limit hit as well', async () => {
+    setLabels(label.size('l'), label.stage('design'));
+    const env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.', tests: 'ok' })] });
+    let release = () => {};
+    env.inspect = async () => ({ running: true, exitCode: 0, oomKilled: false });
+    const follow = env.follow;
+    env.follow = (id, skip, onLine) => (id === 'run-container-old' ? new Promise<void>((d) => (release = d)) : follow(id, skip, onLine));
+    env.kill = async () => release();
+    env.wait = async (id) => ({ running: false, exitCode: id === 'run-container-old' ? 137 : 0, oomKilled: false });
+    fake.env = env;
+    run(
+      `INSERT INTO runs (id, ticket_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+       VALUES ('slow-continued', 1, 1, 'design', 'normal', 1, ?, ?, 'claude-sonnet-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 1, ?, ?)`,
+      ids.env,
+      ids.model,
+      Date.now() - 5 * 60_000,
+      Date.now() - 6 * 60_000,
+    );
+    await drive('slow-continued');
+    expect(getRun('slow-continued')).toMatchObject({ status: 'succeeded', continuations: 1 });
+    expect(env.spec('run')!.env!.RESUME_PROMPT).toContain('Stopped after the 1-minute time limit.');
+    expect(labels()).not.toContain(label.tooBig);
+  });
+
+  it('leaves a Classifier that runs out of turns as it was', async () => {
+    setLabels(label.nominated);
+    const env = outOfTurns();
+    fake.env = env;
+    const r = await settle(go('classifier'));
+    expect(r).toMatchObject({ status: 'failed', continuations: 0 });
+    expect(env.started.filter((s) => s.cmd[0] === 'run')).toHaveLength(1);
+    expect(env.spec('run')!.env!.RESUME_PROMPT).toBeUndefined();
+    expect(labels()).not.toContain(label.tooBig);
+    expect(getTicket(1)!.failures).toBe(1);
+  });
+
   it('sends a large ticket back to be broken down when its agent runs out of turns', async () => {
     setLabels(label.size('xl'), label.stage('implement'));
-    fake.env = outOfTurns();
-    expect(await settle(go())).toMatchObject({ status: 'failed', error: 'Reached the 300-turn limit.' });
+    const env = outOfTurns();
+    fake.env = env;
+    expect(await settle(go())).toMatchObject({ status: 'failed', error: 'Reached the 300-turn limit.', continuations: 2 });
+    expect(env.started.filter((s) => s.cmd[0] === 'run')).toHaveLength(3);
+    expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('reached its limits 3 times'));
     expect(labels()).toEqual([label.size('xl'), label.tooBig]);
     expect(getTicket(1)!.failures).toBe(0);
     expect(fake.tickets.comment).toHaveBeenCalledWith(expect.anything(), 3, expect.stringContaining('the Classifier will break it into smaller ones next'));
@@ -2205,6 +2268,7 @@ describe('breaking large tickets down', () => {
       Date.now() - 5 * 60_000,
       Date.now() - 6 * 60_000,
     );
+    run("UPDATE runs SET continuations = 2 WHERE id = 'slow'");
     await drive('slow');
     expect(getRun('slow')).toMatchObject({ status: 'failed', error: 'Stopped after the 1-minute time limit.' });
     expect(labels()).toEqual([label.size('l'), label.tooBig]);
@@ -2291,6 +2355,7 @@ describe('usage of a session that ends without a result', () => {
       Date.now() - 5 * 60_000,
       Date.now() - 6 * 60_000,
     );
+    run("UPDATE runs SET continuations = 2 WHERE id = 'cut-short'");
     try {
       await drive('cut-short');
       expect(getRun('cut-short')).toMatchObject({ status: 'failed', error: 'Stopped after the 1-minute time limit.', input_tokens: 3000, output_tokens: 300 });

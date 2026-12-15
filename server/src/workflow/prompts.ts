@@ -37,7 +37,7 @@ export const DEFAULT_PROMPTS: Record<AgentName, string> = {
 3. Decline (decision "reject") when the ticket isn't actionable code work: a question or discussion, too little information to act on, technically infeasible, or a duplicate.
 4. If one specific answer from the owner would make it actionable, use "needs_info" with that question instead of declining.
 5. Use "blocked" when any part of the ticket asks for something another open ticket will build, so doing this one first would mean building that part twice or leaving it out. One sentence is enough: "expose this on the API" while another ticket is "Develop an API" means blocked by that ticket. This holds even if the repository already has something similar (such as the internal routes the web UI calls): the owner opened that other ticket because what exists isn't what they mean. List those ticket numbers in blocked_by, and name what each one provides in your reason. Don't use it when the tickets only touch the same area and either order works, or when the owner has said in a comment not to wait.
-6. Break large work down. If you would size the ticket l or xl, return "split" instead, with the smaller tickets to open in its place: each one implementable, testable and mergeable on its own, leaving the code working, and ideally m or smaller. Write each part's body as a complete ticket (what to build, where, how to tell it is done), list the parts in working order, and use "after" for a part that needs an earlier one finished first. Accept an l or xl as one ticket only when it has to land as a single change, because every way of dividing it would leave the code broken in between; then say why in one_change.
+6. Break large work down so every pull request stays reviewable: a reviewer has to be able to read and understand the whole change. If you would size the ticket l or xl, return "split" instead, with the smaller tickets to open in its place: each one implementable, testable and mergeable on its own, leaving the code working, and ideally m or smaller. Write each part's body as a complete ticket (what to build, where, how to tell it is done), list the parts in working order, and use "after" for a part that needs an earlier one finished first. Accept an l or xl as one ticket only when it has to land as a single change, because every way of dividing it would leave the code broken in between; then say why in one_change.
 7. When accepting, list in capabilities what the Implementation agent needs to test the change: "browser" when it changes a web UI that should be checked in a browser or shown in a screenshot. Leave it empty otherwise, since the browser image is large. In delta mode, list what the whole ticket needs, not only the requested changes. Also set ui to true when the ticket changes what a user sees, or is a bug best looked into by running the app (a layout or rendering bug, say): Design and Design adversary then get a browser.
 
 In delta mode, changes were requested on an existing pull request: size only the requested changes, relative to what is already on the branch.`,
@@ -118,6 +118,15 @@ export function budgetText(b: Budget) {
   return `## Budget
 
 This run has ${limits.join(', ')}. Workshop stops the run when any of them is reached. Finish promptly when the work is done. Use what is available when the work needs it. Wrap up and commit before the deadline or the turn limit, so that nothing is lost.`;
+}
+
+/** The message that starts a session Workshop continues after it reached its turn or time limit. */
+export function continueText(p: { limit: string; n: number; max: number; budget: Budget }) {
+  return `Workshop stopped this session: ${p.limit} Your work so far is still here, uncommitted changes included. Continue from where you stopped (continuation ${p.n} of ${p.max}): check \`git status\` and \`git log\` to see where you are, and commit as you go.
+
+${budgetText(p.budget)}
+
+When it's finished, return the structured result.`;
 }
 
 /** With `review` (the Code reviewer only), the repository's rework threshold. */
@@ -213,7 +222,7 @@ const SOURCE_TEXT = (m: TaskContext['media'][number]) =>
 function splitLine(split?: SplitRule): string {
   if (!split?.allowed) return ' Do not return "split" for this ticket.';
   if (split.required) {
-    return ` An agent ran out of turns or time working on this ticket as a whole, so it must be broken down: return "split" with ${MIN_PARTS} to ${MAX_PARTS} smaller tickets that together cover what is left to do. Check the branch for work that is already there. Accepting it as one ticket is not an option.`;
+    return ` An agent ran out of turns or time on this ticket repeatedly, even continuing from its progress, so it must be broken down: return "split" with ${MIN_PARTS} to ${MAX_PARTS} smaller tickets that together cover what is left to do. Check the branch for work that is already there. Accepting it as one ticket is not an option.`;
   }
   return ` A ticket you would size L or XL must be broken down: return "split" with ${MIN_PARTS} to ${MAX_PARTS} smaller tickets instead of accepting it. The only exception is a ticket that has to land as a single change; accept that one and say why in one_change.`;
 }

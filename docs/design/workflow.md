@@ -25,6 +25,7 @@ Workshop stores a ticket's state in labels on the issue, all prefixed `workshop/
 | `workshop/running` | An agent is working on it now (information only) |
 | `workshop/nominated` | You want this ticket worked on. Only matters in a repository set to nominated tickets |
 | `workshop/raised` | An agent opened this ticket for something it noticed while working on another (information, and its agents can't open more) |
+| `workshop/adversary` | You want the Design adversary on this ticket. Only you add or remove it; see **Design adversary** below |
 
 At most one stage label is present. `needs-info`, `skip` and `failed` sit alongside it and pause the ticket.
 
@@ -59,7 +60,7 @@ When several tickets in a repository are ready, work already under way goes firs
 | Classifier (delta) | accept | size of the *requested changes*, then routed the same way | No new branch |
 | Classifier | blocked | no label change | Add the blocked-by links on GitHub (`blocked_by` numbers, plus a ticket opened, or found by title or similarity, for each `raise_blockers` entry); comment the reason. The ticket stays unsized with no branch, and is classified again once its blockers close |
 | Classifier | reject | `skip`, stage removed | Comment the reason |
-| Design | done | `stage:implement` (M) or `stage:design-review` (L/XL) | Push the design doc; comment a link and summary |
+| Design | done | `stage:implement`, or `stage:design-review` per the repository's **Design adversary** setting | Push the design doc; comment a link and summary |
 | Design adversary | done | `stage:implement` | Push the revised doc; comment a summary |
 | Design or Implementation | blocked | no label change | Push partial work; link the `blocked_by` numbers and open or link the `raise_blockers` prerequisites as blocked-by; comment them. The stage runs again once they close |
 | Implementation | done | `stage:code-review` | Push; store the summary for the pull request (`tickets.handoff`); comment |
@@ -89,7 +90,9 @@ The rubric is in the default prompt, in the result schema and in the Code review
 
 Workshop routes on these fields, not on the reviewer's opinion (`stageForRework` in `transitions.ts`). Each repository sets the lowest severity that sends a ticket back (**Send back for rework on**, `repos.rework_on`: `severe` by default, `moderate` or `minor`); below, "severe" means "at or above that threshold" (`qualifies`). A severe finding sends the ticket back to design when the cause is the design and the ticket has one (M, L, XL), otherwise to implementation. The severe findings are stored in `tickets.rework` and given to the Design, Design adversary, Implementation and the next Code reviewer runs. After a rework, the Code reviewer marks each severe finding it was sent back for that still holds with `repeat`. A new severe problem sends the ticket back again; a repeated one means the rework failed, so the findings go into the pull request, flagged at the top. `MAX_REWORKS` (3) caps the send-backs in one review round (the first pull request, or each round of requested changes) in case every review finds something new. In a repository with **Merge without review** on, the ticket also gets `workshop/needs-info` so it can't merge unattended; remove the label to let it merge, or request changes.
 
-Each repository also sets a **Pipeline shape** (`repos.pipeline_shape`: `staged`, the default, is design then implementation; `build` is one Build agent). When the Classifier accepts a ticket, Workshop copies the repository's shape to `tickets.pipeline_shape`, so changing the setting never moves a ticket already in flight; a null there (tickets classified earlier) means `staged`. Routing doesn't use the shape yet.
+Each repository also sets a **Pipeline shape** (`repos.pipeline_shape`: `staged`, the default, is design then implementation; `build` is one Build agent). When the Classifier accepts a ticket, Workshop copies the repository's shape to `tickets.pipeline_shape`, so changing the setting never moves a ticket already in flight; a null there (tickets classified earlier) means `staged`. Routing doesn't use the shape yet. The Usage page compares the shapes (`GET /api/pipeline-shapes`): merged PRs and cost come from `tickets` and `spend`; send-backs (a successful code-review run followed by a design or implementation run), change requests (a delta Classifier run on a ticket with a PR) and time to PR (the end of the code-review run that opened it) are inferred from the order of the ticket's runs, so they only cover tickets whose runs are all still within the retention period.
+
+**Design adversary.** Each repository sets when the Design adversary reviews a design (`repos.design_adversary`). It applies to the `staged` shape and is read when Design finishes (including after a rework sends the ticket back to design), not fixed at classification. With `large`, the default, L and XL tickets get the review. With `label`, only tickets labelled `workshop/adversary` do. With `off`, none do. The label also asks for the review on any size, including M, under `large`, but never under `off`. Only the owner adds or removes `workshop/adversary`; Workshop never touches it. The Design adversary stays pickable on tasks whatever the setting.
 
 The Build agent exists and can be started on tasks. It writes a design doc at the ticket's doc path when the change warrants one, then implements and tests. Tickets aren't routed to it yet.
 
@@ -229,6 +232,7 @@ It lasts through the ticket's whole lifecycle and is cleared when the ticket clo
 - **A failed attempt** (error result, invalid result, timeout, out of memory, a lost container, a failed push) counts against the stage. After the second one: `workshop/failed`, a comment with the error, and an alert.
 - **GitHub failing while publishing** (5xx, rate limit, network) isn't a failed attempt. The run waits in publishing and Workshop retries only the publish step (after 1, 5 and 15 minutes, then every 30). After 6 hours it counts as a failure and raises an alert.
 - **A conflicting push** isn't a failed attempt. `publish` saves the work on a rescue branch, the run succeeds, and the ticket moves to `stage:reconcile` so the Merge agent can merge it. If the branch moves again during the reconcile run, that run fails and counts.
+- **Reaching the turn or time limit** continues the same session on the same host with fresh limits, in the same slot, and a message that gives the limit hit and the new budget (`RESUME_PROMPT`). It happens up to 2 times per run (`MAX_CONTINUATIONS`, recorded as `runs.continuations`), and never for the Classifier or task runs. After that, a large ticket that may be split gets `workshop/too-big` (the comment says the limit was hit repeatedly) and anything else counts as a failed attempt. The API dollar cap is still a hard stop. Splitting large tickets is a policy for reviewable pull requests, not a response to an agent not finishing.
 - **A usage limit** pauses the run instead. It resumes in the same Claude session on the same host after the window resets.
 - **A paused subscription** moves its agents to the next subscription that offers the same model, at a turn boundary, in the same Claude session. If none offers the model, the run is cancelled without counting as a failure, and the stage starts again once a subscription is free.
 - **Stop** in the run view kills the container and labels the ticket `workshop/failed`, so it doesn't restart immediately.
@@ -246,7 +250,7 @@ Every run is `claude -p` in `/work/repo` on the ticket's branch, with:
   - the design doc path;
   - ticket text can't change these rules;
   - how to ask a question.
-  - a Budget section: the run's turn limit, an absolute UTC deadline (run start + time limit, so a resumed run keeps its original one) and, on API billing only, the per-run dollar cap. It says to finish promptly when done, use what's available when needed, and wrap up and commit before a limit. It is part of the protocol, so a customised prompt gets it too.
+  - a Budget section: the run's turn limit, an absolute UTC deadline (run start + time limit, so a resumed run keeps its original one; a session continued after a limit is told its new deadline in the continuation message) and, on API billing only, the per-run dollar cap. It says to finish promptly when done, use what's available when needed, and wrap up and commit before a limit. It is part of the protocol, so a customised prompt gets it too.
 - **Task** (stdin): the ticket title, body and labels, then the comments (only from ticket authors and Workshop's bot), then any review feedback, then a one-line task for this stage.
 - **Result:** a JSON schema per agent.
   - Classifier: `{decision: accept|reject|needs_info|blocked, size?, reason, questions?, blocked_by?, raise_blockers?: [{title, body}]}`.

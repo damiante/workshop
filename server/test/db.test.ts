@@ -42,7 +42,7 @@ describe('the tasks migration', () => {
     db.exec("INSERT INTO run_stats (run_id, turns, files, additions, deletions) VALUES ('old', 12, 3, 40, 5), ('active', 1, NULL, NULL, NULL)");
     const old = db.prepare("SELECT * FROM runs WHERE id = 'old'").get();
     apply(db);
-    expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0, queue_reason: null, cc_version: null, model_choice: null });
+    expect(db.prepare("SELECT * FROM runs WHERE id = 'old'").get()).toEqual({ ...old, task_id: null, repo_id: 5, prompt: null, browser: 0, queue_reason: null, cc_version: null, model_choice: null, continuations: 0 });
     expect(db.prepare("SELECT repo_id FROM runs WHERE id = 'active'").get()).toEqual({ repo_id: 5 });
     // Dropping the old runs table cascades into run_stats; the migration puts the rows back.
     expect(db.prepare('SELECT run_id, turns, files FROM run_stats ORDER BY run_id').all()).toEqual([
@@ -134,6 +134,22 @@ describe('the pipeline shape migration', () => {
     expect(ticketShape).toBeNull();
     expect(repoRest).toEqual(repoBefore);
     expect(ticketRest).toEqual(ticketBefore);
+  });
+});
+
+describe('the design adversary migration', () => {
+  it('is additive: existing repositories read as large', () => {
+    const db = before();
+    db.exec('BEGIN');
+    const last = MIGRATIONS.findIndex((m) => m.includes('design_adversary'));
+    expect(MIGRATIONS[last]).toContain('design_adversary');
+    for (const m of MIGRATIONS.slice(TASKS, last)) db.exec(m);
+    db.exec('COMMIT');
+    const repoBefore = db.prepare('SELECT * FROM repos WHERE id = 5').get();
+    db.exec(MIGRATIONS[last]);
+    const { design_adversary: setting, ...rest } = db.prepare('SELECT * FROM repos WHERE id = 5').get() as Record<string, unknown>;
+    expect(setting).toBe('large');
+    expect(rest).toEqual(repoBefore);
   });
 });
 

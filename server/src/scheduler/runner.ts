@@ -50,7 +50,7 @@ import {
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
 import type { Budget } from '../workflow/prompts.ts';
-import { AGENT_INFO, capabilitiesOf, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
+import { AGENT_INFO, capabilitiesOf, continueText, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
 import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type ClassifierResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
@@ -71,6 +71,8 @@ type StepName = 'prepare' | 'run' | 'publish';
 class HostUnreachable extends Error {}
 /** The agent used up its turns or its time without finishing. */
 class LimitReached extends Error {}
+/** How many times a run's session continues after reaching its turn or time limit; after that the old path runs. */
+export const MAX_CONTINUATIONS = 2;
 
 /** Whether the Classifier may break this ticket into smaller ones, and whether it has to. Never, with the setting off. */
 function splitRule(t: TicketRow, mode: 'normal' | 'delta'): SplitRule {
@@ -125,6 +127,8 @@ interface Ctx {
   host: { name: string; cfg: DockerConfig };
   image: string;
   labels: Record<string, string>;
+  /** The limit message that ended the previous session, set only for the segment started right after it. */
+  continued?: string;
 }
 
 function context(r: RunRow): Ctx {
@@ -283,9 +287,10 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
   if (!model) throw new Error('The Claude connection for this run was removed.');
   const usd = r.billing === 'api' ? model.apiCaps.perRunUsd : undefined;
   // The deadline counts from the run's first start, so a resumed run (which keeps its system.md) and a rewritten one agree.
+  const isoSeconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, 'Z');
   const budget: Budget = {
     maxTurns: r.max_turns ?? agent.max_turns,
-    deadline: new Date(r.started_at + (r.timeout_min ?? agent.timeout_min) * 60_000).toISOString().replace(/\.\d+Z$/, 'Z'),
+    deadline: isoSeconds(r.started_at + (r.timeout_min ?? agent.timeout_min) * 60_000),
     usd,
   };
   const env: Record<string, string> = {
@@ -297,6 +302,12 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     MAX_BUDGET_USD: usd === undefined ? '' : String(usd),
     RESUME: r.resumes > 0 ? '1' : '',
   };
+  if (ctx.continued) {
+    // A fresh time limit starts now, so the deadline moves with it.
+    const deadline = isoSeconds(Date.now() + (r.timeout_min ?? agent.timeout_min) * 60_000);
+    env.RESUME_PROMPT = continueText({ limit: ctx.continued, n: r.continuations, max: MAX_CONTINUATIONS, budget: { ...budget, deadline } });
+    ctx.continued = undefined;
+  }
   // A task run has no ticket to raise from, and its own result schema.
   const blockers = ctx.ticket ? mayRaiseBlockers(ctx.repo, ctx.ticket, r.agent) : false;
   const schema = ctx.task ? taskSchemaFor(r.agent) : schemaFor(r.agent, { noticed: ctx.ticket ? mayRaise(ctx.repo, ctx.ticket, r.agent) : false, blockers });
@@ -962,6 +973,7 @@ async function publishRun(ctx: Ctx) {
         pushToDefault: Boolean(ctx.repo.push_to_default),
         hasPr: t.pr_number !== null,
         reworkOn: ctx.repo.rework_on,
+        designAdversary: ctx.repo.design_adversary,
         raiseTickets: Boolean(ctx.repo.raise_tickets),
       },
       result,
@@ -1264,7 +1276,14 @@ export async function drive(runId: string) {
       setRun(runId, { status: 'running', step: null, container_id: null });
       Object.assign(ctx.run, { status: 'running', step: null, container_id: null });
     }
-    if (ctx.run.status === 'running' && !(await runAgent(ctx))) return;
+    while (ctx.run.status === 'running') {
+      try {
+        if (!(await runAgent(ctx))) return;
+        break;
+      } catch (err) {
+        if (!(err instanceof LimitReached) || !continueAfterLimit(ctx, err.message)) throw err;
+      }
+    }
     const latest = getRun(runId)!;
     if (latest.status === 'publishing') {
       ctx.run = latest;
@@ -1288,6 +1307,21 @@ export async function drive(runId: string) {
     driving.delete(runId);
     if (!lost) settled();
   }
+}
+
+/**
+ * A ticket run reached its turn or time limit: its session and workspace are still on the volume, so it continues
+ * from there with fresh limits. Returns false when that doesn't apply (a Classifier or task run, a stopped run, or the cap).
+ */
+function continueAfterLimit(ctx: Ctx, message: string): boolean {
+  const r = getRun(ctx.run.id);
+  if (!r || !ctx.ticket || r.agent === 'classifier' || r.status !== 'running' || r.continuations >= MAX_CONTINUATIONS) return false;
+  const n = r.continuations + 1;
+  setRun(r.id, { step: 'run', container_id: null, continuations: n, resumes: r.resumes + 1 });
+  appendLog(r.id, { step: 'workshop', stream: 'stdout', text: `${message} Workshop continues the session from where it stopped (continuation ${n} of ${MAX_CONTINUATIONS}).` });
+  ctx.run = getRun(r.id)!;
+  ctx.continued = message;
+  return true;
 }
 
 function errorText(err: unknown): string {
@@ -1524,8 +1558,8 @@ export function cancelPause(runId: string): boolean {
 }
 
 /**
- * An agent ran out of turns or time on an L or XL ticket: trying the whole thing again would run out again, so the
- * ticket goes back to the Classifier, which must break it into smaller ones. Returns false when that doesn't apply.
+ * An agent ran out of turns or time on an L or XL ticket, even after continuing from its progress, so the ticket goes
+ * back to the Classifier, which must break it into smaller ones. Returns false when that doesn't apply.
  */
 async function sendBackToSplit(r: RunRow, t: TicketRow, message: string): Promise<boolean> {
   const labels = labelsOf(t);
@@ -1538,7 +1572,7 @@ async function sendBackToSplit(r: RunRow, t: TicketRow, message: string): Promis
     await sourceFor(repo).comment(
       repoRef(repo),
       t.number,
-      `**${name}** couldn't finish this ticket in one go:\n\n> ${message}\n\nIt's too big to work on as one ticket, so the Classifier will break it into smaller ones next.`,
+      `**${name}** reached its limits ${r.continuations + 1} times on this ticket, continuing from its progress each time:\n\n> ${message}\n\nIt's too big to work on as one ticket, so the Classifier will break it into smaller ones next.`,
     );
     return true;
   } catch (err) {

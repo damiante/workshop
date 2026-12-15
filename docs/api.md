@@ -55,6 +55,9 @@ curl $WORKSHOP/api/usage/lifetime -H "Authorization: Bearer $TOKEN"
 # Usage over time with projections, burn rates, and when open tickets should finish and what they should cost, and the cost of each ticket: range 24h, 7d, 30d (default), 90d or all
 curl "$WORKSHOP/api/usage/history?range=7d" -H "Authorization: Bearer $TOKEN"
 
+# Compare pipeline shapes (staged and build): merged PRs, cost per merged PR, code-review send-backs, changes requested and time to PR; the last three only cover tickets whose runs are still kept
+curl "$WORKSHOP/api/pipeline-shapes?range=90d" -H "Authorization: Bearer $TOKEN"
+
 # The dependency graph of each enabled repository: which tickets wait for which, closed ones included
 curl $WORKSHOP/api/dependencies -H "Authorization: Bearer $TOKEN"
 
@@ -203,7 +206,7 @@ A push is refused with 409 and the reason when the ticket is closed, failed, ski
 
 ## Run progress
 
-`GET /api/runs/{id}` includes the limits the agent's session started with: `maxTurns` and `timeoutMin` (minutes), plus `stepStartedAt`, when the current step's container started. The time limit counts from `stepStartedAt`, and both limits start again when a paused run resumes. They're null for runs from before Workshop recorded them.
+`GET /api/runs/{id}` includes the limits the agent's session started with: `maxTurns` and `timeoutMin` (minutes), plus `stepStartedAt`, when the current step's container started. The time limit counts from `stepStartedAt`, and both limits start again when a paused run resumes. They're null for runs from before Workshop recorded them. `continuations` counts how many times the session was continued after reaching its turn or time limit (at most 2).
 
 ## Agent instructions
 

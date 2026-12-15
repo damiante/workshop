@@ -59,9 +59,9 @@ case "${1:-}" in
     if [ -n "${MAX_TURNS:-}" ]; then args+=(--max-turns "$MAX_TURNS"); fi
     if [ -n "${MAX_BUDGET_USD:-}" ]; then args+=(--max-budget-usd "$MAX_BUDGET_USD"); fi
     if [ -n "${RESUME:-}" ]; then
-      # Paused (usage or by hand): same session, same workspace.
-      exec claude "${args[@]}" --resume "$SESSION_ID" \
-        "Continue the task from where you stopped. When it's finished, return the structured result."
+      # Paused (usage or by hand) or continued after a turn or time limit: same session, same workspace.
+      resume_prompt="Continue the task from where you stopped. When it's finished, return the structured result."
+      exec claude "${args[@]}" --resume "$SESSION_ID" "${RESUME_PROMPT:-$resume_prompt}"
     fi
     exec claude "${args[@]}" --session-id "$SESSION_ID" \
       --append-system-prompt-file /work/.workshop/system.md < /work/.workshop/prompt.md

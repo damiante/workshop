@@ -59,6 +59,7 @@ function RunProgress({ run, t, now }: { run: Run; t: Transcript; now: number }) 
         {timing && (
           <Progress label="Time limit" value={minutes} max={run.timeoutMin!} text={`${minutes} of ${run.timeoutMin} min`} />
         )}
+        {run.continuations > 0 && <Row label="Continued">{run.continuations === 1 ? 'Once' : `${run.continuations} times`} after reaching a limit</Row>}
         {t.todos.length > 0 && (
           <Row label="To-dos">
             {done} of {t.todos.length} done

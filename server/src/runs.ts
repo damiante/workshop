@@ -32,6 +32,8 @@ export interface RunRow {
   container_id: string | null;
   volume: string | null;
   resumes: number;
+  /** Times the agent's session was continued after it reached its turn or time limit. */
+  continuations: number;
   exit_code: number | null;
   result: string | null;
   summary: string | null;
@@ -152,6 +154,7 @@ export function toView(r: ViewRow): RunView {
     mediaCount: r.media_count,
     batch: r.batch_tickets === null ? null : { tickets: JSON.parse(r.batch_tickets), errors: JSON.parse(r.batch_errors ?? '[]'), load: JSON.parse(r.batch_load ?? '{}'), status: r.batch_status ?? 'idle', error: r.batch_error, waitingUntil: r.batch_wait_until },
     maxTurns: r.max_turns,
+    continuations: r.continuations,
     timeoutMin: r.timeout_min,
     stepStartedAt: r.step_started_at,
     publishRetryAt: r.publish_retry_at,

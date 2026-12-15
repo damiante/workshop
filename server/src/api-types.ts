@@ -97,6 +97,8 @@ export interface RepoView {
   reworkOn: ReworkOn;
   /** How tickets are built. Tickets keep the shape they were classified with. */
   pipelineShape: PipelineShape;
+  /** When the Design adversary reviews a design. */
+  designAdversary: DesignAdversary;
   /** Whose tickets this repository works on. Your ticket authors (Settings) and Workshop's App always count. */
   authors: RepoAuthors;
   selectedAuthors: string[];
@@ -109,6 +111,9 @@ export type ReworkOn = 'severe' | 'moderate' | 'minor';
 
 /** How a ticket is built: in stages (design, then implementation) or by one Build agent. */
 export type PipelineShape = 'staged' | 'build';
+
+/** When the Design adversary reviews a design: L and XL tickets, only tickets labelled workshop/adversary, or never. A labelled ticket always gets it unless it's off. */
+export type DesignAdversary = 'large' | 'label' | 'off';
 
 export type AgentName = 'classifier' | 'design' | 'design-review' | 'implement' | 'build' | 'code-review' | 'merge' | 'task';
 export type Billing = 'subscription' | 'api';
@@ -301,6 +306,8 @@ export interface RunView {
   batch: RunBatch | null;
   /** The turn limit the agent's current or last session ran with; null for runs from before Workshop recorded it. */
   maxTurns: number | null;
+  /** Times the agent's session was continued after it reached its turn or time limit. */
+  continuations: number;
   /** The time limit in minutes for each agent session (it restarts when a paused run resumes); null for older runs. */
   timeoutMin: number | null;
   /** When the current step's container started: the time limit counts from here. */
@@ -763,6 +770,33 @@ export interface TicketSpend extends SpendTotals {
   /** Null when Workshop no longer has the ticket. */
   title: string | null;
   url: string | null;
+}
+
+/** One pipeline shape's figures for the Usage page (#232). */
+export interface ShapeStats {
+  shape: PipelineShape;
+  /** Tickets of this shape whose first agent activity is in the range. */
+  tickets: number;
+  mergedPrs: number;
+  /** Token-equivalent cost of all those tickets, merged or not. */
+  costUsd: number;
+  costPerMergedPr: number | null;
+  /** Tickets whose runs are all still kept (earliest is the first Classifier run); the next figures cover only these. */
+  tracked: number;
+  sendBacks: number;
+  reworkPerTicket: number | null;
+  /** Tracked tickets with a pull request. */
+  prs: number;
+  changesRequested: number;
+  changesRequestedShare: number | null;
+  medianMsToPr: number | null;
+}
+
+export interface PipelineShapeStats {
+  range: UsageRange;
+  retentionDays: number;
+  /** staged, then build. */
+  shapes: ShapeStats[];
 }
 
 export interface UsageHistory {
