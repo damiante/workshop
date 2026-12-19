@@ -11,7 +11,9 @@ import {
   isAllowedAuthor,
   isOutsidePull,
   labelsOf,
+  lazy,
   partsOf,
+  pendingShapeSwitch,
   linkCount,
   linkRef,
   priorityGraph,
@@ -22,6 +24,7 @@ import {
   sourceFor,
   storeOutsidePull,
   vcsFor,
+  workedTickets,
   type RepoRow,
   type TicketRow,
 } from '../tickets.ts';
@@ -51,6 +54,7 @@ export async function syncRepo(repo: RepoRow) {
     const complete = await syncBlockers(repo, changed);
     await syncReviews(repo);
     await syncOutsidePulls(repo);
+    await switchShapes(repo);
     if (complete) run('UPDATE repos SET synced_at = ? WHERE id = ?', started, repo.id);
   } finally {
     // A failed or rate-limited sync leaves the stored holds as they were, as before this set existed.
@@ -130,6 +134,36 @@ export async function closeFinishedSplits(repo: RepoRow) {
       raiseAlert('warning', 'split-close', `Couldn't close ${repo.full_name}#${t.number} after its parts were finished: ${(err as Error).message}`, `ticket:${t.id}`);
     }
   }
+}
+
+/** Tickets moved onto a repository's new pipeline shape per sync: each is a label edit on GitHub. */
+export const SHAPE_SWITCHES_PER_SYNC = 50;
+
+/**
+ * After the repository's pipeline shape changes, moves the classified tickets that no agent has worked on since the
+ * Classifier onto the new shape (`pendingShapeSwitch`): the stage label first, then the stored shape. Until then the
+ * queue holds them, so the old shape's first agent never starts on one. A failure leaves that ticket for the next
+ * sync; a rate limit ends the round.
+ */
+async function switchShapes(repo: RepoRow) {
+  const rows = all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND state = 'open' AND COALESCE(pipeline_shape, 'staged') != ? ORDER BY id", repo.id, repo.pipeline_shape);
+  const worked = lazy(workedTickets);
+  let moved = 0;
+  for (const t of rows) {
+    if (moved >= SHAPE_SWITCHES_PER_SYNC) break;
+    const stage = pendingShapeSwitch(t, repo, worked);
+    if (!stage) continue;
+    try {
+      const { add, remove } = moveTo(labelsOf(t), stage);
+      await editLabels(t, add, remove);
+      run('UPDATE tickets SET pipeline_shape = ? WHERE id = ?', repo.pipeline_shape, t.id);
+      moved++;
+    } catch (err) {
+      console.warn(`Couldn't move ${repo.full_name}#${t.number} to the ${repo.pipeline_shape} pipeline shape: ${(err as Error).message}`);
+      if (isRateLimited(err)) break;
+    }
+  }
+  if (moved) publish('tickets');
 }
 
 /** Held tickets re-read per repo per sync, beyond those you prioritised or pushed. */

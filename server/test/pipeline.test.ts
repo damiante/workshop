@@ -36,7 +36,7 @@ const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled
 const { advanceMerge } = await import('../src/scheduler/merge.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, PROBE_TIMEOUT_MS, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
-const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
+const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC, SHAPE_SWITCHES_PER_SYNC } = await import('../src/scheduler/sync.ts');
 const { cleanUpClosedIssue, pushMessage } = await import('../src/scheduler/merge.ts');
 const { getSettings, saveSettings } = await import('../src/settings.ts');
 const { label } = await import('../src/workflow/labels.ts');
@@ -1728,6 +1728,107 @@ describe('runner', () => {
       await classify({ decision: 'accept', size: 'm', reason: 'Bigger than it looked.' }, 'delta');
       expect(ticketLabels()).toContain(label.stage('design'));
       expect(shape()).toBe('staged');
+    });
+
+    // Regression: switching a repository to the build shape left every classified ticket on staged, even those no
+    // agent had touched since the Classifier, so the old pipeline kept running. Classification is common to both
+    // shapes: only a ticket with work in a shape's own stages should keep its shape.
+    describe('after the repository setting changes', () => {
+      const repo = () => one<any>('SELECT * FROM repos WHERE id = 1');
+      const sync = async () => {
+        fake.tickets.listChanged = async () => [];
+        fake.vcs.pullRequestState = async () => ({ number: 7, url: 'u', state: 'open', headSha: 'abc', mergeable: 'clean', decision: null });
+        await syncRepo(repo());
+      };
+      const at = (size: 'xs' | 's' | 'm' | 'l', stage: 'design' | 'implement' | 'build' | 'design-review', stored: 'staged' | 'build' | null = 'staged') =>
+        run('UPDATE tickets SET pipeline_shape = ?, labels = ? WHERE id = 1', stored, JSON.stringify([label.size(size), label.stage(stage)]));
+      const queued = () => buildQueue().find((c) => c.ticket.id === 1);
+      // Earlier tests leave runs on ticket 1, which would count as work done on it.
+      const forgetWork = () => {
+        run('DELETE FROM runs WHERE ticket_id = 1');
+        run('DELETE FROM spend WHERE ticket = 3');
+      };
+      beforeEach(forgetWork);
+      afterEach(forgetWork);
+
+      it('moves a classified ticket nothing has worked on to the new shape, holding it until the sync does', async () => {
+        at('m', 'design');
+        run("UPDATE repos SET pipeline_shape = 'build'");
+        expect(queued()).toMatchObject({ agent: 'design', blockedBy: 'Moving to the build pipeline shape you chose for this repository' });
+        await sync();
+        expect(ticketLabels()).toEqual(expect.arrayContaining([label.size('m'), label.stage('build')]));
+        expect(ticketLabels()).not.toContain(label.stage('design'));
+        expect(shape()).toBe('build');
+        expect(queued()).toMatchObject({ agent: 'build' });
+        expect(queued()?.blockedBy ?? '').not.toMatch(/Moving to/);
+      });
+
+      it('moves small tickets waiting for Implementation, tickets with no stored shape, and back from build to staged', async () => {
+        at('s', 'implement', null);
+        run("UPDATE repos SET pipeline_shape = 'build'");
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('build'));
+        run("UPDATE repos SET pipeline_shape = 'staged'");
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('implement'));
+        expect(shape()).toBe('staged');
+        at('l', 'build', 'build');
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('design'));
+        expect(shape()).toBe('staged');
+      });
+
+      it('keeps the shape of a ticket an agent has worked on since the Classifier', async () => {
+        at('m', 'design');
+        run("UPDATE repos SET pipeline_shape = 'build'");
+        // A Design run that asked a question or failed leaves the ticket at stage:design.
+        run("INSERT INTO runs (id, ticket_id, repo_id, agent, attempt, environment_id, size, model, billing, status, started_at, ended_at) VALUES ('old-design', 1, 1, 'design', 1, ?, 'standard', 'm', 'subscription', 'failed', 0, 1)", ids.env);
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('design'));
+        expect(shape()).toBe('staged');
+        expect(queued()?.blockedBy ?? '').not.toMatch(/Moving to/);
+        // The run row is gone after the retention period, but its spend is kept.
+        run("DELETE FROM runs WHERE id = 'old-design'");
+        run("INSERT INTO spend (run_id, ts, model, billing, input_tokens, output_tokens, cost_usd, repo, agent, ticket) VALUES ('old-design', 1, 'm', 'subscription', 1, 1, 0, 'me/app', 'design', 3)");
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('design'));
+        // The Classifier's own work doesn't count.
+        run("DELETE FROM spend WHERE ticket = 3");
+        run("INSERT INTO spend (run_id, ts, model, billing, input_tokens, output_tokens, cost_usd, repo, agent, ticket) VALUES ('old-classify', 1, 'm', 'subscription', 1, 1, 0, 'me/app', 'classifier', 3)");
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('build'));
+      });
+
+      it('keeps the shape of a ticket past its first stage, or failed', async () => {
+        run("UPDATE repos SET pipeline_shape = 'build'");
+        at('l', 'design-review');
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('design-review'));
+        at('m', 'implement'); // past Design
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('implement'));
+        run('UPDATE tickets SET labels = ? WHERE id = 1', JSON.stringify([label.size('m'), label.stage('design'), label.failed]));
+        await sync();
+        expect(ticketLabels()).toContain(label.stage('design'));
+        expect(shape()).toBe('staged');
+      });
+
+      it('moves at most SHAPE_SWITCHES_PER_SYNC tickets per sync', async () => {
+        at('m', 'implement'); // not moving, so only the tickets below count
+        run("UPDATE repos SET pipeline_shape = 'build'");
+        const extra = Array.from({ length: SHAPE_SWITCHES_PER_SYNC + 2 }, (_, i) =>
+          Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, pipeline_shape, updated_at) VALUES (1, ?, 'Waiting', '', 'u', 'me', 'open', ?, 'staged', '2026-10-13T00:00:00Z')", 5000 + i, JSON.stringify([label.size('m'), label.stage('design')])).lastInsertRowid),
+        );
+        try {
+          await sync();
+          const moved = () => one<{ n: number }>("SELECT COUNT(*) AS n FROM tickets WHERE number >= 5000 AND pipeline_shape = 'build'")!.n;
+          expect(moved()).toBe(SHAPE_SWITCHES_PER_SYNC);
+          await sync();
+          expect(moved()).toBe(SHAPE_SWITCHES_PER_SYNC + 2);
+        } finally {
+          for (const id of extra) run('DELETE FROM tickets WHERE id = ?', id);
+        }
+      });
     });
 
     it('routes a ticket with no stored shape to staged when changes are re-sized, even if the repository is on build', async () => {

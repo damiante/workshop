@@ -15,7 +15,7 @@ import { check, HttpError } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
 import { getSettings } from '../settings.ts';
 import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '../tasks.ts';
-import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
+import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, lazy, openTicketsSql, pendingShapeSwitch, priorityGraph, workedTickets, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
 import { allowanceBlock, apiCapBlock, failingCheckBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
@@ -879,6 +879,7 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
   const graph = priorityGraph();
   const active = activeRunIds();
   const lanes = mergeLanes(now);
+  const worked = lazy(workedTickets);
   const out: Ranked[] = [];
   for (const t of rows) {
     const repo = repos.get(t.repo_id)!;
@@ -892,7 +893,9 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     const prioritisedFor = graph.prioritisedFor(t, repo).map((r) => r.ref);
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
     const dependencyHeld = blockersOf(t).length > 0 || checkingBlockers.has(t.id);
-    let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
+    // The sync moves it to the repository's new pipeline shape; the old shape's agent mustn't start on it meanwhile.
+    const switching = pendingShapeSwitch(t, repo, worked) ? `Moving to the ${repo.pipeline_shape} pipeline shape you chose for this repository` : null;
+    let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? switching ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);

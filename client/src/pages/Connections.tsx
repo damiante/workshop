@@ -587,7 +587,7 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
                 <option value="minor">All findings</option>
               </select>
             </label>
-            <label className="row small" title="How Workshop builds a ticket. A ticket keeps the shape it had when it was classified.">
+            <label className="row small" title="How Workshop builds a ticket. Changing it moves classified tickets no agent has started on to the new shape; tickets already in design, implementation or build finish on the shape they started with.">
               <span className="muted" style={{ whiteSpace: 'nowrap' }}>
                 Pipeline shape
               </span>

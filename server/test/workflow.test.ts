@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addNeeds, agentSize, applyEdits, branchFor, describeStep, labelDiff, imageFor, label, nextStep, parseLabels, stageAfterClassify, stateEdits } from '../src/workflow/labels.ts';
+import { addNeeds, agentSize, applyEdits, branchFor, describeStep, labelDiff, imageFor, label, nextStep, parseLabels, shapeSwitchStage, stageAfterClassify, stateEdits } from '../src/workflow/labels.ts';
 import { parseResult, schemaFor, taskSchemaFor, type ClassifierResult, type Finding, type Rescue } from '../src/workflow/schemas.ts';
 import { effectiveFindings, followUpBody, MAX_FINDINGS_SHOWN, MAX_REWORKS, planTransition, reviewSection, stageForRework, type PlanContext } from '../src/workflow/transitions.ts';
 import { budgetText, capabilitiesOf, continueText, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
@@ -44,6 +44,23 @@ describe('nextStep (the ticket state machine)', () => {
     expect(stageAfterClassify('s')).toBe('implement');
     expect(stageAfterClassify('m')).toBe('design');
     expect(stageAfterClassify('xl')).toBe('design');
+  });
+
+  // Regression: a repository switched to the build shape kept its classified tickets on staged.
+  it('moves a ticket waiting at its shape\'s first stage to the new shape, and nothing further along', () => {
+    const st = (labels: string[]) => parseLabels(labels);
+    expect(shapeSwitchStage(st([label.size('m'), label.stage('design')]), 'staged', 'build')).toBe('build');
+    expect(shapeSwitchStage(st([label.size('s'), label.stage('implement')]), 'staged', 'build')).toBe('build');
+    expect(shapeSwitchStage(st([label.size('m'), label.stage('build')]), 'build', 'staged')).toBe('design');
+    expect(shapeSwitchStage(st([label.size('xs'), label.stage('build')]), 'build', 'staged')).toBe('implement');
+    // Same shape, past the first stage, unclassified, failed or skipped: left alone.
+    expect(shapeSwitchStage(st([label.size('m'), label.stage('design')]), 'staged', 'staged')).toBeNull();
+    expect(shapeSwitchStage(st([label.size('m'), label.stage('implement')]), 'staged', 'build')).toBeNull();
+    expect(shapeSwitchStage(st([label.size('l'), label.stage('design-review')]), 'staged', 'build')).toBeNull();
+    expect(shapeSwitchStage(st([label.size('m'), label.stage('code-review')]), 'build', 'staged')).toBeNull();
+    expect(shapeSwitchStage(st([]), 'staged', 'build')).toBeNull();
+    expect(shapeSwitchStage(st([label.size('m'), label.stage('design'), label.failed]), 'staged', 'build')).toBeNull();
+    expect(shapeSwitchStage(st([label.size('m'), label.stage('design'), label.skip]), 'staged', 'build')).toBeNull();
   });
 
   it('routes every size to Build in the build shape, and Build is an agent step', () => {

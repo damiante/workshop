@@ -432,7 +432,10 @@ connectionsRouter.put('/repos/:id', async (req, res) => {
   }
   // Repositories turned on before the build stage existed don't have its label yet.
   if (pipelineShape === 'build' && repo.enabled && enabled !== false) await sourceFor(repo).ensureLabels(repoRef(repo), LABEL_DEFS);
-  if (pipelineShape !== undefined) run('UPDATE repos SET pipeline_shape = ? WHERE id = ?', pipelineShape, repo.id);
+  if (pipelineShape !== undefined && pipelineShape !== repo.pipeline_shape) {
+    run('UPDATE repos SET pipeline_shape = ? WHERE id = ?', pipelineShape, repo.id);
+    syncSoon(); // classified tickets nothing has worked on yet move to the new shape on the next sync
+  }
   if (reworkOn !== undefined) run('UPDATE repos SET rework_on = ? WHERE id = ?', reworkOn, repo.id);
   const authorsChanged = (authors !== undefined && authors !== repo.authors) || (selectedAuthors !== undefined && JSON.stringify(selectedAuthors) !== repo.selected_authors);
   if (authorsChanged) {

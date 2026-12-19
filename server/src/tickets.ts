@@ -1,4 +1,4 @@
-import type { DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, PipelineShape, DesignAdversary, RepoView, ReworkOn, TicketRefView, TicketView, Topic } from './api-types.ts';
+import type { DependencyGraph, OutsidePullView, RepoAuthors, DependencyNode, Push, RepoSelection, PipelineShape, DesignAdversary, RepoView, ReworkOn, Stage, TicketRefView, TicketView, Topic } from './api-types.ts';
 import { all, one, run } from './db.ts';
 import { bus, publish } from './events.ts';
 import { getConnection, ticketsOf, vcsOf } from './providers/index.ts';
@@ -7,7 +7,7 @@ import { mediaCount } from './media.ts';
 import { getSettings } from './settings.ts';
 import { dependencyBlock, implicitPriority, inScope, waitingCounts } from './scheduler/gates.ts';
 import type { FollowUps, Handoff, Rescue, Rework } from './workflow/schemas.ts';
-import { branchFor, describeStep, label, nextStep, parseLabels } from './workflow/labels.ts';
+import { branchFor, describeStep, label, nextStep, parseLabels, shapeSwitchStage } from './workflow/labels.ts';
 
 export interface RepoRow {
   id: number;
@@ -439,6 +439,36 @@ function buildPriorityGraph(): PriorityGraph {
 /** How a ticket is built; tickets classified before the setting existed are staged. */
 export function shapeOf(t: Pick<TicketRow, 'pipeline_shape'>): PipelineShape {
   return t.pipeline_shape ?? 'staged';
+}
+
+/**
+ * Tickets an agent other than the Classifier has worked on, as `refKey`s (`owner/repo#n`, lower case): from runs, and
+ * from the spend ledger, which keeps a row for every Claude session after run cleanup has removed the run.
+ */
+export function workedTickets(): Set<string> {
+  const rows = all<{ ref: string }>(
+    `SELECT lower(r.full_name) || '#' || t.number AS ref FROM runs u JOIN tickets t ON t.id = u.ticket_id JOIN repos r ON r.id = t.repo_id WHERE u.agent != 'classifier'
+     UNION SELECT lower(repo) || '#' || ticket FROM spend WHERE ticket IS NOT NULL AND repo IS NOT NULL AND agent IS NOT NULL AND agent != 'classifier'`,
+  );
+  return new Set(rows.map((r) => r.ref));
+}
+
+/**
+ * The stage a ticket moves to because its repository's pipeline shape changed since it was classified, or null: only
+ * while it waits at its shape's first stage, no agent is working on it, and none but the Classifier ever has
+ * (`shapeSwitchStage`). `worked` is `workedTickets`, passed in so a caller checking many tickets reads it once.
+ */
+export function pendingShapeSwitch(t: TicketRow, repo: RepoRow, worked: () => Set<string>): Stage | null {
+  if (t.state !== 'open') return null;
+  const stage = shapeSwitchStage(parseLabels(labelsOf(t)), shapeOf(t), repo.pipeline_shape);
+  if (!stage || activeRunId(t.id) || worked().has(`${repo.full_name.toLowerCase()}#${t.number}`)) return null;
+  return stage;
+}
+
+/** `fn`'s result, computed on first use and then kept. */
+export function lazy<T>(fn: () => T): () => T {
+  let value: { v: T } | null = null;
+  return () => (value ??= { v: fn() }).v;
 }
 
 export function ticketView(t: TicketRow, repo: RepoRow, graph: PriorityGraph = priorityGraph(), activeRun: string | null = activeRunId(t.id)): TicketView {

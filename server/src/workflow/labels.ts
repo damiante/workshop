@@ -127,6 +127,18 @@ export function stageAfterClassify(size: Size, shape: PipelineShape = 'staged'):
   return size === 'xs' || size === 's' ? 'implement' : 'design';
 }
 
+/**
+ * Where a classified ticket goes when its repository's pipeline shape is no longer the one it was classified with,
+ * or null to keep its own. Classification is the same for both shapes, so a ticket still waiting at its shape's first
+ * stage takes the repository's current shape; one further along keeps its own. The caller also checks that no agent
+ * has worked on it since the Classifier. A failed or skipped ticket stays as it is.
+ */
+export function shapeSwitchStage(state: TicketState, stored: PipelineShape, current: PipelineShape): Stage | null {
+  if (!state.size || stored === current || state.failed || state.skip) return null;
+  if (state.stage !== stageAfterClassify(state.size, stored)) return null;
+  return stageAfterClassify(state.size, current);
+}
+
 /** M, L and XL get a design; the Design adversary reviews it per the repository's setting (undefined is large). */
 export function stageAfterDesign(size: Size | null, labels: string[], setting: DesignAdversary = 'large'): 'implement' | 'design-review' {
   if (setting === 'off') return 'implement';
