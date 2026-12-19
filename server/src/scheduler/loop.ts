@@ -1,6 +1,6 @@
 import { getAgent } from '../agents.ts';
 import { resumeLoads } from '../batches.ts';
-import { clearAlert, raiseAlert } from '../alerts.ts';
+import { clearAlert, raiseAlert, updateAlert } from '../alerts.ts';
 import { allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
 import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostSchedule, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
 import { config } from '../config.ts';
@@ -39,6 +39,8 @@ const lastSync = new Map<number, number>();
 const hostFailures = new Map<number, number>();
 const probing = new Map<number, ReturnType<typeof readAllowance>>();
 const probeFailedAt = new Map<number, number>();
+/** Failed usage checks in a row per connection, since the first: one alert counts them instead of one alert each. */
+const probeStreak = new Map<number, { since: number; count: number }>();
 
 /** A wait that `withTimeout` gave up on. */
 class TimedOut extends Error {}
@@ -951,7 +953,10 @@ export function queueView(): QueueItem[] {
  * the same thing for free, so this only runs when no recent reading exists. Fails closed.
  */
 /** A removed connection's id can be reused, so its failed check mustn't carry over. */
-export const forgetProbe = (connectionId: number) => probeFailedAt.delete(connectionId);
+export const forgetProbe = (connectionId: number) => {
+  probeFailedAt.delete(connectionId);
+  probeStreak.delete(connectionId);
+};
 
 /** The last allowance check of this connection failed less than 10 minutes ago. */
 const probeFailing = (connectionId: number, now: number) => now - (probeFailedAt.get(connectionId) ?? 0) < 10 * 60_000;
@@ -1066,13 +1071,21 @@ async function readAllowance(connectionId: number) {
     const { fiveHour, sevenDay } = usage;
     recordProbe(connectionId, fiveHour, sevenDay);
     probeFailedAt.delete(connectionId);
+    probeStreak.delete(connectionId);
     clearAlert('allowance-probe', `model:${connectionId}`);
     kick();
     return { fiveHour, sevenDay };
   } catch (e) {
-    probeFailedAt.set(connectionId, Date.now());
+    const now = Date.now();
+    probeFailedAt.set(connectionId, now);
+    const streak = probeStreak.get(connectionId) ?? { since: now, count: 0 };
+    streak.count++;
+    probeStreak.set(connectionId, streak);
     const reason = (e as Error).message.replace(/\.+$/, '');
-    raiseAlert('warning', 'allowance-probe', `Couldn't read your ${conn.provider === 'openai' ? 'ChatGPT' : 'Claude'} usage (${conn.name}): ${reason}. ${FAILING_NOTE}`, `model:${connectionId}`);
+    const what = `Couldn't read your ${conn.provider === 'openai' ? 'ChatGPT' : 'Claude'} usage (${conn.name})`;
+    // One alert for the whole run of failures: how many, since when, and the latest reason.
+    const message = streak.count === 1 ? `${what}: ${reason}. ${FAILING_NOTE}` : `${what} ${streak.count} times since ${formatTime(streak.since, getSettings().timezone, now)}. Latest: ${reason}. ${FAILING_NOTE}`;
+    updateAlert('warning', 'allowance-probe', message, `model:${connectionId}`);
     throw e;
   }
 }

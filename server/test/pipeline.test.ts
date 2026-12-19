@@ -1484,6 +1484,28 @@ describe('runner', () => {
         expect(alert()).toMatch(/^Couldn't read your Claude usage \(Claude\): on box: Connection error\. on tv: Overloaded\. Until it works, one agent at a time starts/);
       });
 
+      // Regression: an open alert swallowed every later failure, so a reason that changed stayed hidden until you
+      // acknowledged the alert, and nothing recorded the failures in between.
+      it('keeps one alert for repeated failures, with how many, since when and the latest reason, and logs each', async () => {
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        envs.set(tv, new FakeEnv({ usage: [line({ type: 'result', subtype: 'success', is_error: true, result: 'Overloaded', usage: {} })] }));
+        await expect(probeAllowance(ids.model, true)).rejects.toThrow();
+        envs.set(tv, new FakeEnv({ usage: [line({ type: 'result', subtype: 'success', is_error: true, result: 'Rate limited', usage: {} })] }));
+        await expect(probeAllowance(ids.model, true)).rejects.toThrow();
+        const open = all<{ message: string }>("SELECT message FROM alerts WHERE kind = 'allowance-probe' AND ref = ? AND ack_at IS NULL", `model:${ids.model}`);
+        expect(open).toHaveLength(1);
+        expect(open[0].message).toMatch(/^Couldn't read your Claude usage \(Claude\) 2 times since \d\d:\d\d\. Latest: on box: Connection error\. on tv: Rate limited\. Until it works/);
+        expect(log.mock.calls.filter(([m]) => String(m).startsWith('[alert] warning allowance-probe'))).toHaveLength(2);
+        log.mockRestore();
+        // A check that works ends the run of failures: the next one starts counting again.
+        envs.set(tv, new FakeEnv({ usage: [RATE, result({})] }));
+        await probeAllowance(ids.model, true);
+        expect(alert()).toBeUndefined();
+        envs.set(tv, new FakeEnv({ usage: [line({ type: 'result', subtype: 'success', is_error: true, result: 'Overloaded', usage: {} })] }));
+        await expect(probeAllowance(ids.model, true)).rejects.toThrow();
+        expect(alert()).toMatch(/^Couldn't read your Claude usage \(Claude\): on box/);
+      });
+
       it('says so when no host is switched on', async () => {
         run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, available: false }), ids.env);
         setConnectionStatus(tv, 'error', 'unreachable');
