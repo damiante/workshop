@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AllowanceView, HostSchedule, Limits, Settings } from '../src/api-types.ts';
 import { byQuality } from '../src/providers/anthropic/index.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
-import { allowanceBlock, apiCapBlock, failingCheckBlock, ONE_AT_A_TIME, clockTopics, hostInSchedule, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
+import { allowanceBlock, apiCapBlock, failingCheckBlock, hostNetworkProblem, ONE_AT_A_TIME, clockTopics, hostInSchedule, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
 
 const s = (over: Partial<Settings> = {}): Settings => ({ ...DEFAULT_SETTINGS, timezone: 'Australia/Melbourne', ...over });
 const h = (over: Partial<HostSchedule> = {}) => ({ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', ...over, timezone: over.timezone ?? 'Australia/Melbourne' });
@@ -492,5 +492,16 @@ describe('byQuality', () => {
 
   it('places a custom model after the known ones of its class', () => {
     expect(byQuality(['claude-sonnet-5-5', 'my-opus-x', 'claude-opus-5-5'])).toEqual(['claude-opus-5-5', 'my-opus-x', 'claude-sonnet-5-5']);
+  });
+});
+
+describe('hostNetworkProblem', () => {
+  it('finds a container that had no network, and nothing else', () => {
+    expect(hostNetworkProblem(['From x', "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com"])).toBe("unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com");
+    expect(hostNetworkProblem(['curl: (6) Could not resolve host: api.anthropic.com'])).toBe('Could not resolve host: api.anthropic.com');
+    expect(hostNetworkProblem(['curl: (7) Failed to connect to github.com port 443 after 3 ms: Network is unreachable'])).toMatch(/^Failed to connect/);
+    expect(hostNetworkProblem(["fatal: Authentication failed for 'https://github.com/a/b.git/'"])).toBeNull();
+    expect(hostNetworkProblem(['remote: Repository not found.', "fatal: repository 'https://github.com/a/b.git/' not found"])).toBeNull();
+    expect(hostNetworkProblem([])).toBeNull();
   });
 });

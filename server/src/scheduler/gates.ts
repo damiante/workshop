@@ -319,6 +319,15 @@ export function clockTopics(prev: ClockState | null, next: ClockState): Topic[] 
   return out;
 }
 
+/** Output lines that mean a container couldn't reach the network (git and curl wording), as opposed to a refusal or a missing repository. */
+const NETWORK_PROBLEM = /could not resolve host|temporary failure in name resolution|name or service not known|network is unreachable|no route to host|connection timed out|failed to connect to|could not connect to server|connection reset by peer/i;
+
+/** The first line that shows a container had no network (DNS, route or connection), cleaned up, or null. */
+export function hostNetworkProblem(lines: string[]): string | null {
+  const line = lines.find((l) => NETWORK_PROBLEM.test(l));
+  return line ? line.replace(/^(?:fatal:|error:|curl: \(\d+\))\s*/i, '').trim() : null;
+}
+
 /** Minutes between publish retries: 1, 5, 15, then every 30. */
 const PUBLISH_RETRY_MIN = [1, 5, 15, 30];
 export const publishRetryMinutes = (retries: number) => PUBLISH_RETRY_MIN[Math.min(retries, PUBLISH_RETRY_MIN.length - 1)];

@@ -34,6 +34,7 @@ const { createTask, getTask, setTaskBypassLimits, setTaskClosed, taskPrBody, tas
 const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, RESULT_TASKS_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { advanceMerge } = await import('../src/scheduler/merge.ts');
+const { forgetNetwork, NETWORK_FAIL_RECHECK_MS } = await import('../src/scheduler/host-network.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, PROBE_TIMEOUT_MS, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
 const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC, SHAPE_SWITCHES_PER_SYNC, SHAPE_SWITCHES_PER_HOUR, resetShapeSwitches } = await import('../src/scheduler/sync.ts');
@@ -3179,6 +3180,74 @@ describe('allocation', () => {
     expect(second).toBe(first);
     expect(await second).toEqual(await first);
     expect(fake.env.started.filter((spec: StepSpec) => spec.cmd[0] === 'usage-probe')).toHaveLength(1);
+  });
+});
+
+// Regression: Porygon-Z's containers lost DNS while its container engine still answered pings, so it stayed healthy,
+// took every ticket it could, and failed each one twice at "Preparing the repository" (git: Could not resolve host),
+// marking 8 good tickets workshop/failed within five minutes.
+describe('agent hosts whose containers have no network', () => {
+  const noDns = "fatal: unable to access 'https://github.com/me/app.git/': Could not resolve host: github.com";
+  const hostAlert = () => one<{ message: string }>("SELECT message FROM alerts WHERE kind = 'host-network' AND ref = ? AND ack_at IS NULL", `host:${ids.env}`)?.message;
+  const reset = () => {
+    setConnectionStatus(ids.env, 'ok');
+    forgetNetwork();
+    clearAlert('host-network', `host:${ids.env}`);
+    clearAlert('ticket-failed', 'ticket:1');
+  };
+  beforeEach(reset);
+  afterEach(() => {
+    vi.useRealTimers();
+    reset();
+  });
+
+  it("doesn't count a prepare that failed for want of the network against the ticket, and takes the host out of use", async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      setConnectionStatus(ids.env, 'ok');
+      const env = new FakeEnv({ prepare: [noDns] });
+      env.exitCodes = { prepare: 128 };
+      fake.env = env;
+      const r = await settle(go());
+      expect(r.status).toBe('failed');
+      expect(r.error).toBe("Preparing the repository failed because the agent host box has no network (unable to access 'https://github.com/me/app.git/': Could not resolve host: github.com). This doesn't count as a failed attempt at the ticket.");
+      expect(getTicket(1)!.failures).toBe(0);
+      expect(getConnection(ids.env)).toMatchObject({ status: 'error', error: expect.stringMatching(/^Containers can't reach the network: unable to access/) });
+      expect(hostLoads().find((h) => h.id === ids.env)!.healthy).toBe(false);
+    }
+    expect(ticketLabels()).not.toContain(label.failed);
+    expect(fake.tickets.comment).not.toHaveBeenCalled();
+    expect(hostAlert()).toMatch(/^Containers on agent host box can't reach the network: unable to access .*Could not resolve host: github\.com\. Workshop starts no agents there/);
+  });
+
+  it('still counts a prepare that failed for another reason', async () => {
+    const env = new FakeEnv({ prepare: ["fatal: Authentication failed for 'https://github.com/me/app.git/'"] });
+    env.exitCodes = { prepare: 128 };
+    fake.env = env;
+    const r = await settle(go());
+    expect(r.error).toBe('Preparing the repository failed (exit 128). See the run log.');
+    expect(getTicket(1)!.failures).toBe(1);
+    expect(getConnection(ids.env)!.status).toBe('ok');
+  });
+
+  it('checks from a container that the host reaches the network, unhealthy until it does', async () => {
+    const env = new FakeEnv({ net: ['curl: (6) Could not resolve host: github.com'] });
+    env.exitCodes = { net: 6 };
+    fake.env = env;
+    await tick();
+    await vi.waitFor(() => expect(getConnection(ids.env)!.status).toBe('error'));
+    expect(getConnection(ids.env)!.error).toBe("Containers can't reach the network: Could not resolve host: github.com");
+    expect(env.spec('net-check')).toMatchObject({ entrypoint: ['sh', '-c', expect.stringContaining('curl')], image: config.agentImage });
+    expect(hostAlert()).toMatch(/^Containers on agent host box can't reach the network: Could not resolve host: github\.com/);
+    // Its engine still answers pings, but it stays unhealthy until a check passes.
+    await tick();
+    expect(getConnection(ids.env)!.status).toBe('error');
+    // The network is back: the next check, once due, makes it healthy again.
+    fake.env = new FakeEnv({});
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + NETWORK_FAIL_RECHECK_MS + 1000);
+    await tick();
+    await vi.waitFor(() => expect(getConnection(ids.env)!.status).toBe('ok'));
+    expect(hostAlert()).toBeUndefined();
   });
 });
 

@@ -57,7 +57,8 @@ import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
 import { check } from '../http/util.ts';
-import { ALLOWANCE_MAX_AGE_MS, formatTime, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
+import { ALLOWANCE_MAX_AGE_MS, formatTime, hostNetworkProblem, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
+import { networkDown } from './host-network.ts';
 import { advanceMerge, carryBranch } from './merge.ts';
 import { checkRaiseRate, MAX_RAISED_BODY, MAX_RAISED_TITLE, sameTitle, score, storeCreated } from './raise.ts';
 
@@ -1271,7 +1272,12 @@ export async function drive(runId: string) {
       }
       const state = await runContainer(ctx, 'prepare', () => prepareSpec(ctx));
       if (getRun(runId)!.status !== 'starting') return; // stopped meanwhile
-      if (state.exitCode !== 0) throw new Error(`Preparing the repository failed (exit ${state.exitCode}). See the run log.`);
+      if (state.exitCode !== 0) {
+        // No network in the container is the host's problem, not the ticket's.
+        const problem = hostNetworkProblem(readLog(runId).filter((e) => e.step === 'prepare').map((e) => e.text));
+        if (problem) throw new HostNetworkProblem(problem);
+        throw new Error(`Preparing the repository failed (exit ${state.exitCode}). See the run log.`);
+      }
       setRun(runId, { status: 'running', step: null, container_id: null });
       Object.assign(ctx.run, { status: 'running', step: null, container_id: null });
     }
@@ -1298,6 +1304,12 @@ export async function drive(runId: string) {
       // The run still holds its slot, and kicking here would only re-attach to the unreachable host again.
       lost = true;
       raiseAlert('warning', 'run-detached', `${err.message} The agent may still be working; Workshop reconnects when the host is back.`, `run:${runId}`);
+      return;
+    }
+    if (err instanceof HostNetworkProblem) {
+      const host = getConnection(getRun(runId)?.environment_id);
+      if (host) networkDown(host, err.reason);
+      await fail(runId, `Preparing the repository failed because the agent host${host ? ` ${host.name}` : ''} has no network (${err.reason}). This doesn't count as a failed attempt at the ticket.`, false, false);
       return;
     }
     console.error(`[run ${runId}]`, err);
@@ -1580,7 +1592,17 @@ async function sendBackToSplit(r: RunRow, t: TicketRow, message: string): Promis
   }
 }
 
-export async function fail(runId: string, message: string, limitReached = false) {
+/** A step failed because its container couldn't reach the network: the host's problem, not the ticket's. */
+class HostNetworkProblem extends Error {
+  reason: string;
+  constructor(reason: string) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
+/** Ends a run as failed. With `countAttempt` false (the host failed it, not the ticket), the ticket's failure count stays as it was. */
+export async function fail(runId: string, message: string, limitReached = false, countAttempt = true) {
   const r = getRun(runId);
   if (!r || !ACTIVE_STATUSES.includes(r.status)) return;
   setRun(runId, { status: 'failed', error: message, step: null, container_id: null, ended_at: Date.now() });
@@ -1589,6 +1611,7 @@ export async function fail(runId: string, message: string, limitReached = false)
   const t = r.ticket_id === null ? undefined : getTicket(r.ticket_id);
   if (!t) return;
   if (limitReached && (await sendBackToSplit(r, t, message))) return;
+  if (!countAttempt) return void (await markRunning(t, false));
   const failures = t.failures + 1;
   run('UPDATE tickets SET failures = ? WHERE id = ?', failures, t.id);
   await markRunning(t, false);

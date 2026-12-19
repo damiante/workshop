@@ -22,6 +22,7 @@ import { allowanceBlock, apiCapBlock, failingCheckBlock, formatTime, pickSubscri
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, queueRun, resume, startQueued, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
+import { pingedStatus, refreshNetwork } from './host-network.ts';
 
 const TICK_MS = 60_000;
 /** How long Refresh waits for its allowance checks: a check gives up after 120 s of output, plus time to start it. */
@@ -369,9 +370,12 @@ async function checkHosts() {
     try {
       await withTimeout(environmentOf(c).ping(), 15_000);
       hostFailures.delete(c.id);
-      setConnectionStatus(c.id, 'ok');
-      if (c.status !== 'ok') kick(); // a host that's back has free slots again
+      // The engine answering isn't enough: its containers must reach the network too (checked in the background).
+      const { status, error } = pingedStatus(c.id);
+      setConnectionStatus(c.id, status, error);
+      if (status === 'ok' && c.status !== 'ok') kick(); // a host that's back has free slots again
       clearAlert('host-offline', `host:${c.id}`);
+      void refreshNetwork(c, kick).catch((err) => console.warn(`[scheduler] network check on ${c.name}:`, err));
     } catch (err) {
       const failures = (hostFailures.get(c.id) ?? 0) + 1;
       hostFailures.set(c.id, failures);
