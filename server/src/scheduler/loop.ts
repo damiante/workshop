@@ -894,14 +894,15 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
     const dependencyHeld = blockersOf(t).length > 0 || checkingBlockers.has(t.id);
     // The sync moves it to the repository's new pipeline shape; the old shape's agent mustn't start on it meanwhile.
-    const switching = pendingShapeSwitch(t, repo, worked) ? `Moving to the ${repo.pipeline_shape} pipeline shape you chose for this repository` : null;
+    const switchTo = pendingShapeSwitch(t, repo, worked);
+    const switching = switchTo ? `Moving to the ${repo.pipeline_shape} pipeline shape you chose for this repository` : null;
     let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? switching ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
     const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
-    out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, dependencyHeld, priority: stepPriority(step), repoPriority: repo.priority });
+    out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, dependencyHeld, priority: stepPriority(switchTo ? { kind: 'agent', agent: switchTo as AgentName, mode: 'normal' } : step), repoPriority: repo.priority });
   }
   return out;
 }
@@ -932,6 +933,16 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
   // before the dependency graph so tickets further along finish first instead of every prerequisite
   // moving one stage at a time. The sort is stable, so the ticket order setting (from the query) decides ties.
   return out.sort((a, b) => Number(a.dependencyHeld) - Number(b.dependencyHeld) || Number(b.pushed) - Number(a.pushed) || Number(b.boosted) - Number(a.boosted) || b.repoPriority - a.repoPriority || a.priority - b.priority || b.unblocks - a.unblocks);
+}
+
+/**
+ * The repository's tickets in the order the queue would start them, for moving tickets onto a new pipeline shape
+ * next-first: a ticket waiting to move is ranked by the stage it moves to (see `ticketCandidates`).
+ */
+export function queueOrder(repoId: number): number[] {
+  return buildQueue(getSettings(), Date.now(), { ignoreMode: true })
+    .filter((c) => c.repo.id === repoId)
+    .map((c) => c.ticket.id);
 }
 
 export function queueView(): QueueItem[] {

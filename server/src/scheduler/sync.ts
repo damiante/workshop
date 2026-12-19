@@ -34,6 +34,7 @@ import { raiseAlert } from '../alerts.ts';
 import { cleanUpClosedIssue, finishMerged, reviewedCommits, stopAfterClosedPr, trustHead } from './merge.ts';
 import { stopRun } from './runner.ts';
 import { isRateLimited, isTransient } from './gates.ts';
+import { queueOrder } from './loop.ts';
 
 /**
  * Open tickets the sync has just stored that list open blockers it hasn't read yet. Allocation runs during a sync,
@@ -136,27 +137,46 @@ export async function closeFinishedSplits(repo: RepoRow) {
   }
 }
 
-/** Tickets moved onto a repository's new pipeline shape per sync: each is a label edit on GitHub. */
-export const SHAPE_SWITCHES_PER_SYNC = 50;
+/**
+ * Tickets moved onto a repository's new pipeline shape per sync, and per hour across syncs. Each move is two writes on
+ * GitHub (add the new stage label, remove the old), and GitHub allows about 80 writes a minute and 500 an hour before
+ * its secondary rate limit, which would hold every launch. 60 an hour is 120 writes, leaving room for the agents' own,
+ * and still moves tickets faster than agents start on them, so the ones next in the queue are always moved in time.
+ */
+export const SHAPE_SWITCHES_PER_SYNC = 20;
+export const SHAPE_SWITCHES_PER_HOUR = 60;
+/** When each recent move happened, for the hourly budget. */
+const switchedAt: number[] = [];
+export const resetShapeSwitches = () => void (switchedAt.length = 0);
 
 /**
  * After the repository's pipeline shape changes, moves the classified tickets that no agent has worked on since the
  * Classifier onto the new shape (`pendingShapeSwitch`): the stage label first, then the stored shape. Until then the
- * queue holds them, so the old shape's first agent never starts on one. A failure leaves that ticket for the next
- * sync; a rate limit ends the round.
+ * queue holds them, so the old shape's first agent never starts on one. They move in queue order (`queueOrder`), so
+ * the next tickets to run move first and the rest are backfilled within the per-sync and hourly budgets. A failure
+ * leaves that ticket for the next sync; a rate limit ends the round.
  */
 async function switchShapes(repo: RepoRow) {
   const rows = all<TicketRow>("SELECT * FROM tickets WHERE repo_id = ? AND state = 'open' AND COALESCE(pipeline_shape, 'staged') != ? ORDER BY id", repo.id, repo.pipeline_shape);
+  if (!rows.length) return;
+  const now = Date.now();
+  while (switchedAt.length && switchedAt[0] <= now - 3600_000) switchedAt.shift();
+  const budget = Math.min(SHAPE_SWITCHES_PER_SYNC, SHAPE_SWITCHES_PER_HOUR - switchedAt.length);
+  if (budget <= 0) return;
+  // Tickets the queue doesn't list (out of scope, say) go after it, oldest first.
+  const rank = new Map(queueOrder(repo.id).map((id, i) => [id, i]));
+  rows.sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) || a.id - b.id);
   const worked = lazy(workedTickets);
   let moved = 0;
   for (const t of rows) {
-    if (moved >= SHAPE_SWITCHES_PER_SYNC) break;
+    if (moved >= budget) break;
     const stage = pendingShapeSwitch(t, repo, worked);
     if (!stage) continue;
     try {
       const { add, remove } = moveTo(labelsOf(t), stage);
       await editLabels(t, add, remove);
       run('UPDATE tickets SET pipeline_shape = ? WHERE id = ?', repo.pipeline_shape, t.id);
+      switchedAt.push(Date.now());
       moved++;
     } catch (err) {
       console.warn(`Couldn't move ${repo.full_name}#${t.number} to the ${repo.pipeline_shape} pipeline shape: ${(err as Error).message}`);

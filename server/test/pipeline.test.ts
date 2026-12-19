@@ -36,7 +36,7 @@ const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled
 const { advanceMerge } = await import('../src/scheduler/merge.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, PROBE_TIMEOUT_MS, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
-const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC, SHAPE_SWITCHES_PER_SYNC } = await import('../src/scheduler/sync.ts');
+const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC, SHAPE_SWITCHES_PER_SYNC, SHAPE_SWITCHES_PER_HOUR, resetShapeSwitches } = await import('../src/scheduler/sync.ts');
 const { cleanUpClosedIssue, pushMessage } = await import('../src/scheduler/merge.ts');
 const { getSettings, saveSettings } = await import('../src/settings.ts');
 const { label } = await import('../src/workflow/labels.ts');
@@ -1748,7 +1748,10 @@ describe('runner', () => {
         run('DELETE FROM runs WHERE ticket_id = 1');
         run('DELETE FROM spend WHERE ticket = 3');
       };
-      beforeEach(forgetWork);
+      beforeEach(() => {
+        forgetWork();
+        resetShapeSwitches();
+      });
       afterEach(forgetWork);
 
       it('moves a classified ticket nothing has worked on to the new shape, holding it until the sync does', async () => {
@@ -1813,20 +1816,69 @@ describe('runner', () => {
         expect(shape()).toBe('staged');
       });
 
-      it('moves at most SHAPE_SWITCHES_PER_SYNC tickets per sync', async () => {
+      const waiting = (n: number, first = 5000) =>
+        Array.from({ length: n }, (_, i) =>
+          Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, pipeline_shape, created_at, updated_at) VALUES (1, ?, 'Waiting', '', 'u', 'me', 'open', ?, 'staged', ?, '2026-10-13T00:00:00Z')", first + i, JSON.stringify([label.size('m'), label.stage('design')]), `2026-10-${String(10 + (i % 18)).padStart(2, '0')}T00:00:00Z`).lastInsertRowid),
+        );
+      const moved = () => one<{ n: number }>("SELECT COUNT(*) AS n FROM tickets WHERE number >= 5000 AND pipeline_shape = 'build'")!.n;
+
+      // GitHub's secondary rate limit (about 500 writes an hour) would hold every launch, and each move is two writes.
+      it('moves at most SHAPE_SWITCHES_PER_SYNC tickets per sync and SHAPE_SWITCHES_PER_HOUR an hour', async () => {
         at('m', 'implement'); // not moving, so only the tickets below count
         run("UPDATE repos SET pipeline_shape = 'build'");
-        const extra = Array.from({ length: SHAPE_SWITCHES_PER_SYNC + 2 }, (_, i) =>
-          Number(run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, pipeline_shape, updated_at) VALUES (1, ?, 'Waiting', '', 'u', 'me', 'open', ?, 'staged', '2026-10-13T00:00:00Z')", 5000 + i, JSON.stringify([label.size('m'), label.stage('design')])).lastInsertRowid),
-        );
+        const extra = waiting(SHAPE_SWITCHES_PER_HOUR + 5);
         try {
           await sync();
-          const moved = () => one<{ n: number }>("SELECT COUNT(*) AS n FROM tickets WHERE number >= 5000 AND pipeline_shape = 'build'")!.n;
           expect(moved()).toBe(SHAPE_SWITCHES_PER_SYNC);
+          for (let i = 0; i < 10; i++) await sync();
+          expect(moved()).toBe(SHAPE_SWITCHES_PER_HOUR);
+          resetShapeSwitches(); // an hour later
           await sync();
-          expect(moved()).toBe(SHAPE_SWITCHES_PER_SYNC + 2);
+          expect(moved()).toBe(SHAPE_SWITCHES_PER_HOUR + 5);
         } finally {
           for (const id of extra) run('DELETE FROM tickets WHERE id = ?', id);
+        }
+      });
+
+      // Regression: tickets moved in id order, so the next tickets to run could wait for hundreds of others first.
+      it('moves the tickets next in the queue first', async () => {
+        at('m', 'implement');
+        run("UPDATE repos SET pipeline_shape = 'build'");
+        saveSettings({ ticketOrder: 'created-asc' });
+        const extra = waiting(SHAPE_SWITCHES_PER_SYNC + 10);
+        try {
+          // The last one created would be last; prioritising it puts it first. One waiting on another ticket goes last.
+          const prioritised = extra[extra.length - 1];
+          const held = extra[0];
+          run('UPDATE tickets SET prioritised = 1 WHERE id = ?', prioritised);
+          run(`UPDATE tickets SET blocked_by = '["#2"]' WHERE id = ?`, held);
+          // The sync re-reads holds before moving anything: #2 is still open.
+          fake.tickets.blockers = vi.fn(async (_r: unknown, n: number) => (n === 5000 ? [{ repo: 'me/app', number: 2, state: 'open', url: '' }] : []));
+          publish('tickets');
+          const expected = buildQueue().filter((c) => extra.includes(c.ticket.id)).map((c) => c.ticket.id).slice(0, SHAPE_SWITCHES_PER_SYNC);
+          expect(expected[0]).toBe(prioritised);
+          expect(expected).not.toContain(held);
+          await sync();
+          const movedIds = all<{ id: number }>("SELECT id FROM tickets WHERE number >= 5000 AND pipeline_shape = 'build'").map((r) => r.id);
+          expect(movedIds.sort((a, b) => a - b)).toEqual([...expected].sort((a, b) => a - b));
+        } finally {
+          for (const id of extra) run('DELETE FROM tickets WHERE id = ?', id);
+          saveSettings({ ticketOrder: 'updated-asc' });
+        }
+      });
+
+      it('ranks a ticket waiting to move by the stage it moves to', () => {
+        run("UPDATE repos SET pipeline_shape = 'build'");
+        at('s', 'implement'); // Implementation outranks Design, but both are moving to Build
+        const later = waiting(1, 6000)[0];
+        run("UPDATE tickets SET created_at = '2026-01-01T00:00:00Z' WHERE id = ?", later);
+        saveSettings({ ticketOrder: 'created-asc' });
+        try {
+          const order = buildQueue().map((c) => c.ticket.id);
+          expect(order.indexOf(later)).toBeLessThan(order.indexOf(1));
+        } finally {
+          run('DELETE FROM tickets WHERE id = ?', later);
+          saveSettings({ ticketOrder: 'updated-asc' });
         }
       });
     });
