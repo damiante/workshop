@@ -57,6 +57,16 @@ function validTimeZone(tz: unknown) {
 
 export const apiRouter = Router();
 
+/** Dependency holds name their ticket ("Depends on #12"), so they're counted as one reason. */
+const reasonGroup = (r: string | null) => (r?.startsWith('Depends on ') ? 'Depends on other tickets' : r);
+
+/** How many queued tickets each reason holds back, most first: the first few rows alone can hide why nothing starts. */
+export function waitingSummary(queue: { blockedBy: string | null }[]): Overview['queueWaiting'] {
+  const counts = new Map<string | null, number>();
+  for (const q of queue) counts.set(reasonGroup(q.blockedBy), (counts.get(reasonGroup(q.blockedBy)) ?? 0) + 1);
+  return [...counts].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count);
+}
+
 apiRouter.get('/overview', (_req, res) => {
   const s = getSettings();
   const waiting = needsYouViews();
@@ -71,6 +81,7 @@ apiRouter.get('/overview', (_req, res) => {
     dismissed: waiting.filter((t) => t.dismissed),
     queue: queue.slice(0, OVERVIEW_QUEUE_LIMIT),
     queueTotal: queue.length,
+    queueWaiting: waitingSummary(queue),
     hosts: hostViews(),
     alerts: alertViews('ack_at IS NULL', 20),
   };

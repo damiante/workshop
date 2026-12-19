@@ -9,7 +9,7 @@ import { sweepMedia } from '../media.ts';
 import { publish } from '../events.ts';
 import { readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { slotsBySize, type DockerConfig } from '../providers/docker/index.ts';
-import { environmentOf, getConnection, hasSubscription, listConnections, modelsOf, setConnectionStatus } from '../providers/index.ts';
+import { environmentOf, getConnection, hasSubscription, listConnections, modelsOf, setConnectionStatus, type Connection } from '../providers/index.ts';
 import { appendLog, deleteLog, getRun, RUNNING_SQL, type RunRow } from '../runs.ts';
 import { check, HttpError } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
@@ -18,7 +18,7 @@ import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '
 import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, openTicketsSql, priorityGraph, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
-import { allowanceBlock, apiCapBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
+import { allowanceBlock, apiCapBlock, failingCheckBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, queueRun, resume, startQueued, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
@@ -40,10 +40,13 @@ const hostFailures = new Map<number, number>();
 const probing = new Map<number, ReturnType<typeof readAllowance>>();
 const probeFailedAt = new Map<number, number>();
 
+/** A wait that `withTimeout` gave up on. */
+class TimedOut extends Error {}
+
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: NodeJS.Timeout;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`no answer after ${ms / 1000} s`)), ms);
+    timer = setTimeout(() => reject(new TimedOut(`no answer after ${ms / 1000} s`)), ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -442,6 +445,14 @@ export async function mergeApproved(pushedOnly: boolean) {
   }
 }
 
+/** What holds a subscription's launches back: its allowance, or while its usage check is failing, `failingCheckBlock`. */
+function subscriptionBlock(connectionId: number, s: Settings, now: number, ignoreLimits: boolean): string | null {
+  const a = allowanceOf(connectionId);
+  const block = allowanceBlock(a, s, now, ignoreLimits);
+  if (block !== 'Checking allowance' || !probeFailing(connectionId, now)) return block;
+  return failingCheckBlock(a, s, now, unfinishedOn(connectionId), ignoreLimits);
+}
+
 /**
  * Every subscription in your order that isn't paused, with the models it offers and what holds it back. One with a
  * limit of its own (Codex) also says which agents it takes (`roles`), whether it is at that limit (`full`), and
@@ -457,7 +468,7 @@ function subscriptions(s: Settings, now: number, ignoreLimits = false) {
         id: c.id,
         provider: c.provider,
         models: provider.models().map((m) => m.id),
-        block: allowanceBlock(allowanceOf(c.id), s, now, ignoreLimits),
+        block: subscriptionBlock(c.id, s, now, ignoreLimits),
         failing: probeFailing(c.id, now),
         roles: provider.roles?.() ?? null,
         full: limit !== undefined && unfinishedOn(c.id) >= limit,
@@ -844,7 +855,7 @@ export async function newTask(p: { repoId: number; title: string; body: string; 
   return task.id;
 }
 
-type Ranked = Candidate & { priority: number; repoPriority: number; boosted: boolean };
+type Ranked = Candidate & { priority: number; repoPriority: number; boosted: boolean; dependencyHeld: boolean };
 
 /** Every ticket Workshop could work on next, with the reason it's waiting (if any) but no host yet, in no order. */
 function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean }): Ranked[] {
@@ -878,13 +889,14 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     // A ticket a prioritised ticket waits on goes first as if you'd prioritised it too.
     const prioritisedFor = graph.prioritisedFor(t, repo).map((r) => r.ref);
     const boosted = Boolean(t.prioritised) || prioritisedFor.length > 0;
+    const dependencyHeld = blockersOf(t).length > 0 || checkingBlockers.has(t.id);
     let reason = dependencyBlock(blockersOf(t)) ?? (checkingBlockers.has(t.id) ? 'Checking what it depends on' : null) ?? githubBlock.get(repo.id) ?? (t.push ? null : modeReason);
     if (!reason && step.kind === 'merge' && lanes.has(repo.id)) reason = `Waits for #${lanes.get(repo.id)} to merge first, so its conflicts are resolved once`;
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
     const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);
     const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
-    out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, priority: stepPriority(step), repoPriority: repo.priority });
+    out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, dependencyHeld, priority: stepPriority(step), repoPriority: repo.priority });
   }
   return out;
 }
@@ -909,10 +921,12 @@ export function buildQueue(s: Settings = getSettings(), now = Date.now(), opts: 
   // fits a free slot, so a higher repo's ticket wins a slot it can use and leaves the rest to others.
   const queued = out.map((c) => ({ repo: c.repo.full_name, priority: c.repoPriority }));
   for (const c of out) if (!c.pushed && !c.boosted) c.after = priorityAhead(c.repoPriority, queued);
-  // Pushed, prioritised, repository priority, then step, then tickets more open work waits on. Step goes
+  // Tickets waiting on other tickets go last: they can't start until those finish, so listing them first
+  // (a ticket further along outranks the earlier-stage ticket it waits on) only hides what will actually run.
+  // Then pushed, prioritised, repository priority, then step, then tickets more open work waits on. Step goes
   // before the dependency graph so tickets further along finish first instead of every prerequisite
   // moving one stage at a time. The sort is stable, so the ticket order setting (from the query) decides ties.
-  return out.sort((a, b) => Number(b.pushed) - Number(a.pushed) || Number(b.boosted) - Number(a.boosted) || b.repoPriority - a.repoPriority || a.priority - b.priority || b.unblocks - a.unblocks);
+  return out.sort((a, b) => Number(a.dependencyHeld) - Number(b.dependencyHeld) || Number(b.pushed) - Number(a.pushed) || Number(b.boosted) - Number(a.boosted) || b.repoPriority - a.repoPriority || a.priority - b.priority || b.unblocks - a.unblocks);
 }
 
 export function queueView(): QueueItem[] {
@@ -952,39 +966,104 @@ export function probeAllowance(connectionId: number, force = false) {
   return pending;
 }
 
+/** What the alert says happens while the usage check keeps failing. */
+const FAILING_NOTE = 'Until it works, one agent at a time starts, judged on your last reading';
+
+/** How long one host's usage check may take before Workshop gives up on it and tries the next host. */
+export const PROBE_TIMEOUT_MS = 120_000;
+
+/**
+ * The hosts an allowance check may run on: switched on, healthy ones first in your order, then ones not checked yet.
+ * A host whose check failed is skipped, and a schedule doesn't matter (a check is brief).
+ */
+function probeHosts() {
+  const on = listConnections('environment').filter((h) => h.status !== 'error' && (h.config as { available?: boolean }).available !== false);
+  return [...on.filter((h) => h.status === 'ok'), ...on.filter((h) => h.status !== 'ok')];
+}
+
+/** The last few lines a probe printed, cut short, for an alert that says what Claude Code was doing. */
+function lastOutput(lines: string[]): string {
+  const text = lines.slice(-3).join(' ').replace(/\s+/g, ' ').trim();
+  return text.length > 300 ? `…${text.slice(-300)}` : text;
+}
+
+/**
+ * One usage check on one host. A reading that arrives before the timeout counts even if the container's log never
+ * closes (Podman's log stream sometimes stays open after the container exits). Otherwise the error says what the
+ * check saw: whether Claude Code was still running, and its last output.
+ */
+async function probeOn(host: Connection, conn: Connection) {
+  const env = environmentOf(host);
+  await env.ensureImage(config.agentImage);
+  const own = modelsOf(conn).step?.('probe');
+  const id = await env.start({
+    image: config.agentImage,
+    cmd: ['usage-probe'],
+    ...own,
+    env: { ...modelsOf(conn).launchEnv('subscription'), ...own?.env },
+    labels: { 'workshop.instance': config.instance, 'workshop.probe': String(conn.id) },
+  });
+  const claude: ClaudeRun = {};
+  const out: string[] = [];
+  const err: string[] = [];
+  let state;
+  try {
+    try {
+      await withTimeout(
+        env.follow(id, 0, (l) => {
+          if (l.stream === 'stdout') {
+            out.push(l.text);
+            readClaudeLine(claude, l.text);
+          } else err.push(l.text);
+        }),
+        PROBE_TIMEOUT_MS,
+      );
+      state = await env.wait(id);
+    } catch (e) {
+      if (claude.usage) return claude.usage;
+      if (!(e instanceof TimedOut)) throw e;
+      const left = await env.inspect(id).catch(() => null);
+      const what = !left ? '' : left.running ? 'Claude Code was still running' : `Claude Code exited with ${left.exitCode} but its log never closed`;
+      const seen = lastOutput(err.length ? err : out);
+      throw new Error([(e as Error).message.replace(/\.+$/, ''), what, seen && `last output: ${seen}`].filter(Boolean).join('; '));
+    }
+  } finally {
+    await env.remove(id).catch(() => {}); // force-removes, so a stuck probe doesn't linger
+  }
+  // Some accounts answer without reporting their usage windows: it works, but the usage is unknown.
+  if (!claude.usage && claude.result?.subtype === 'success' && !claude.result.isError) claude.usage = { fiveHour: null, sevenDay: null };
+  if (!claude.usage) {
+    const reason = claude.result?.errors.join(' ') || claude.result?.text || lastOutput(err);
+    throw new Error(reason || `Claude Code didn't report usage (exit ${state.exitCode})`);
+  }
+  return claude.usage;
+}
+
 async function readAllowance(connectionId: number) {
   const conn = getConnection(connectionId);
   if (!hasSubscription(conn)) throw new Error('This Claude connection has no subscription token.');
-  const hosts = listConnections('environment');
-  const host = hosts.find((h) => h.status === 'ok') ?? hosts[0];
-  if (!host) throw new Error('Add an agent host first: Workshop checks your allowance by briefly running Claude Code on one.');
   try {
-    const env = environmentOf(host);
-    await env.ensureImage(config.agentImage);
-    const own = modelsOf(conn).step?.('probe');
-    const id = await env.start({
-      image: config.agentImage,
-      cmd: ['usage-probe'],
-      ...own,
-      env: { ...modelsOf(conn).launchEnv('subscription'), ...own?.env },
-      labels: { 'workshop.instance': config.instance, 'workshop.probe': String(connectionId) },
-    });
-    const claude: ClaudeRun = {};
-    const err: string[] = [];
-    let state;
-    try {
-      await withTimeout(env.follow(id, 0, (l) => (l.stream === 'stdout' ? readClaudeLine(claude, l.text) : err.push(l.text))), 120_000);
-      state = await env.wait(id);
-    } finally {
-      await env.remove(id).catch(() => {}); // force-removes, so a stuck probe doesn't linger
+    const hosts = probeHosts();
+    if (!hosts.length) {
+      throw new Error(
+        listConnections('environment').length
+          ? 'No agent host is switched on and reachable, and Workshop checks your allowance by briefly running Claude Code on one'
+          : 'Add an agent host first: Workshop checks your allowance by briefly running Claude Code on one',
+      );
     }
-    // Some accounts answer without reporting their usage windows: it works, but the usage is unknown.
-    if (!claude.usage && claude.result?.subtype === 'success' && !claude.result.isError) claude.usage = { fiveHour: null, sevenDay: null };
-    if (!claude.usage) {
-      const reason = claude.result?.errors.join(' ') || claude.result?.text || err.slice(-3).join(' ').trim();
-      throw new Error(reason || `Claude Code didn't report usage (exit ${state.exitCode})`);
+    // Each host in turn, so one host that can't reach Claude doesn't hold every launch back.
+    const failures: string[] = [];
+    let usage: ClaudeRun['usage'];
+    for (const host of hosts) {
+      try {
+        usage = await probeOn(host, conn);
+        break;
+      } catch (e) {
+        failures.push(hosts.length > 1 ? `on ${host.name}: ${(e as Error).message.replace(/\.+$/, '')}` : (e as Error).message.replace(/\.+$/, ''));
+      }
     }
-    const { fiveHour, sevenDay } = claude.usage;
+    if (!usage) throw new Error(failures.join('. '));
+    const { fiveHour, sevenDay } = usage;
     recordProbe(connectionId, fiveHour, sevenDay);
     probeFailedAt.delete(connectionId);
     clearAlert('allowance-probe', `model:${connectionId}`);
@@ -993,7 +1072,7 @@ async function readAllowance(connectionId: number) {
   } catch (e) {
     probeFailedAt.set(connectionId, Date.now());
     const reason = (e as Error).message.replace(/\.+$/, '');
-    raiseAlert('warning', 'allowance-probe', `Couldn't read your ${conn.provider === 'openai' ? 'ChatGPT' : 'Claude'} usage (${conn.name}): ${reason}. Subscription launches wait until this works.`, `model:${connectionId}`);
+    raiseAlert('warning', 'allowance-probe', `Couldn't read your ${conn.provider === 'openai' ? 'ChatGPT' : 'Claude'} usage (${conn.name}): ${reason}. ${FAILING_NOTE}`, `model:${connectionId}`);
     throw e;
   }
 }

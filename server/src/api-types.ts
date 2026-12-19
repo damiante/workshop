@@ -615,6 +615,8 @@ export interface Overview {
   queue: QueueItem[];
   /** Every queued ticket; `queue` holds only the first few. */
   queueTotal: number;
+  /** Why the whole queue waits: each reason with how many queued tickets it holds back, most first. `null` counts tickets that could start. */
+  queueWaiting: { reason: string | null; count: number }[];
   hosts: HostView[];
   alerts: AlertView[];
 }

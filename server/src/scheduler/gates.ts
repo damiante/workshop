@@ -104,6 +104,24 @@ export function thresholdBlock(
   return null;
 }
 
+/** Why a subscription waits while its usage check is failing and an agent already runs on it. */
+export const ONE_AT_A_TIME = 'The usage check is failing, so one agent runs at a time until a reading comes in';
+
+/**
+ * Why a subscription blocks a launch while its usage check keeps failing, or null. Waiting for a fresh reading
+ * would wait forever: an idle Workshop learns its usage only from the check, and a running agent reports it
+ * itself. So one agent at a time may start, judged on the last reading (a window that has since reset counts as
+ * empty). With no reading at all there is nothing to judge by, and it still waits.
+ */
+export function failingCheckBlock(a: AllowanceView | undefined, s: Settings, now: number, unfinished: number, ignoreLimits = false): string | null {
+  if (!a?.sampledAt) return 'Checking allowance';
+  if (a.blockedUntil && a.blockedUntil > now) return allowanceBlock(a, s, now, ignoreLimits);
+  if (unfinished > 0) return ONE_AT_A_TIME;
+  if (ignoreLimits) return null;
+  const burndown = a.burndown?.enabled ? a.burndown.ceiling : null;
+  return thresholdBlock(a, a.limits, s, now, burndown)?.reason ?? null;
+}
+
 /**
  * Which subscription a launch uses: the first in your order that isn't blocked. One that's still being checked is waited
  * for, unless its last check failed, so a broken token doesn't hold up the rest. With none free, the first one's reason stands.

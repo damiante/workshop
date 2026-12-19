@@ -9,10 +9,11 @@ import type { StepSpec } from '../src/providers/types.ts';
 // `modelsFor`, when set, gives each connection its own models provider (its token and model list).
 /** What the fake Claude connection offers: agents name a model, and a connection must offer it to run it. */
 const OFFERED = ['claude-sonnet-5-5', 'claude-opus-5-5'].map((id) => ({ id, label: id }));
-const fake = vi.hoisted(() => ({ env: null as any, vcs: null as any, tickets: null as any, models: null as any, modelsFor: null as ((c: any) => any) | null }));
+// `envFor`, when set, gives a host its own fake environment (by connection), for tests about which host is used.
+const fake = vi.hoisted(() => ({ env: null as any, envFor: null as ((c: any) => any) | null, vcs: null as any, tickets: null as any, models: null as any, modelsFor: null as ((c: any) => any) | null }));
 vi.mock('../src/providers/index.ts', async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  environmentOf: () => fake.env,
+  environmentOf: (c: unknown) => fake.envFor?.(c) ?? fake.env,
   vcsOf: () => fake.vcs,
   ticketsOf: () => fake.tickets,
   modelsOf: (c: unknown) => fake.modelsFor?.(c) ?? fake.models,
@@ -21,7 +22,7 @@ vi.mock('../src/providers/index.ts', async (importOriginal) => ({
 const { agentViews, getAgent, markReviewed, seedAgents, updateAgent } = await import('../src/agents.ts');
 const { clearAlert } = await import('../src/alerts.ts');
 const { allowanceOf, closeWeeks, forgetRates, recordLimit, recordProbe } = await import('../src/allowance.ts');
-const { allowanceBlock } = await import('../src/scheduler/gates.ts');
+const { allowanceBlock, ONE_AT_A_TIME } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
 const { initCrypto } = await import('../src/crypto.ts');
 const { all, initDb, one, run } = await import('../src/db.ts');
@@ -33,7 +34,7 @@ const { createTask, getTask, setTaskBypassLimits, setTaskClosed, taskPrBody, tas
 const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, RESULT_TASKS_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { advanceMerge } = await import('../src/scheduler/merge.ts');
-const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
+const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, PROBE_TIMEOUT_MS, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
 const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC } = await import('../src/scheduler/sync.ts');
 const { cleanUpClosedIssue, pushMessage } = await import('../src/scheduler/merge.ts');
@@ -1439,6 +1440,106 @@ describe('runner', () => {
       await probeAllowance(ids.model, true);
       expect(allowanceOf(ids.model)).toMatchObject({ unknown: false, fiveHour: { pct: 44, resetsAt: 1791897000_000 } });
     });
+
+    // Regression: the check always ran on the first healthy host, even one you had switched off, so one host that
+    // couldn't reach Claude held every launch back.
+    describe('hosts', () => {
+      let tv: number;
+      let envs: Map<number, FakeEnv>;
+      const probesOn = (host: number) => envs.get(host)!.started.filter((spec: StepSpec) => spec.cmd[0] === 'usage-probe').length;
+      const alert = () => one<{ message: string }>("SELECT message FROM alerts WHERE kind = 'allowance-probe' AND ref = ? AND ack_at IS NULL", `model:${ids.model}`)?.message;
+      beforeEach(() => {
+        tv = createConnection('environment', 'docker', 'tv', { mode: 'socket', slots: 1, cpus: 2, memoryGb: 4 }, {});
+        setConnectionStatus(ids.env, 'ok');
+        setConnectionStatus(tv, 'ok');
+        envs = new Map([
+          [ids.env, new FakeEnv({ usage: [line({ type: 'result', subtype: 'success', is_error: true, result: 'Connection error', usage: {} })] })],
+          [tv, new FakeEnv({ usage: [RATE, result({})] })],
+        ]);
+        fake.envFor = (c: { id: number }) => envs.get(c.id);
+      });
+      afterEach(() => {
+        fake.envFor = null;
+        run('DELETE FROM connections WHERE id = ?', tv);
+        run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4 }), ids.env);
+        clearAlert('allowance-probe', `model:${ids.model}`);
+        forgetProbe(ids.model);
+      });
+
+      it('tries the next host when one fails', async () => {
+        expect(await probeAllowance(ids.model, true)).toMatchObject({ fiveHour: { pct: 44 } });
+        expect([probesOn(ids.env), probesOn(tv)]).toEqual([1, 1]);
+        expect(alert()).toBeUndefined();
+      });
+
+      it("skips a host you switched off", async () => {
+        run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, available: false }), ids.env);
+        await probeAllowance(ids.model, true);
+        expect([probesOn(ids.env), probesOn(tv)]).toEqual([0, 1]);
+      });
+
+      it('names each host and what it saw when every one fails', async () => {
+        envs.set(tv, new FakeEnv({ usage: [line({ type: 'result', subtype: 'success', is_error: true, result: 'Overloaded', usage: {} })] }));
+        await expect(probeAllowance(ids.model, true)).rejects.toThrow('on box: Connection error. on tv: Overloaded');
+        expect(alert()).toMatch(/^Couldn't read your Claude usage \(Claude\): on box: Connection error\. on tv: Overloaded\. Until it works, one agent at a time starts/);
+      });
+
+      it('says so when no host is switched on', async () => {
+        run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4, available: false }), ids.env);
+        setConnectionStatus(tv, 'error', 'unreachable');
+        await expect(probeAllowance(ids.model, true)).rejects.toThrow('No agent host is switched on and reachable');
+        expect([probesOn(ids.env), probesOn(tv)]).toEqual([0, 0]);
+      });
+    });
+
+    // Regression: a check that didn't finish in time was reported only as "no answer after 120 s", with what Claude
+    // Code printed thrown away, and a reading it had already printed was lost if the log stream stayed open.
+    describe('a check that does not finish in time', () => {
+      /** A container that prints these lines and whose log never closes. */
+      const hanging = (lines: { stream: 'stdout' | 'stderr'; text: string }[], running: boolean) => {
+        const removed: string[] = [];
+        return Object.assign(new FakeEnv({}), {
+          removed,
+          follow: (_id: string, _skip: number, onLine: (l: { stream: 'stdout' | 'stderr'; text: string }) => void) => {
+            for (const l of lines) onLine(l);
+            return new Promise<void>(() => {});
+          },
+          inspect: async () => ({ running, exitCode: 0, oomKilled: false }),
+          remove: async (id: string) => void removed.push(id),
+        });
+      };
+      beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }));
+      afterEach(() => {
+        vi.useRealTimers();
+        clearAlert('allowance-probe', `model:${ids.model}`);
+        forgetProbe(ids.model);
+      });
+
+      it('keeps a reading printed before the timeout', async () => {
+        const env = hanging([{ stream: 'stdout', text: RATE }], false);
+        fake.env = env;
+        const probe = probeAllowance(ids.model, true);
+        await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+        expect(await probe).toMatchObject({ fiveHour: { pct: 44 } });
+        expect(env.removed).toHaveLength(1);
+      });
+
+      it('says whether Claude Code was still running, and its last output', async () => {
+        fake.env = hanging([{ stream: 'stderr', text: 'API error (Connection error.) · Retrying in 32 seconds… (attempt 6/10)' }], true);
+        const probe = probeAllowance(ids.model, true);
+        const failed = expect(probe).rejects.toThrow('no answer after 120 s; Claude Code was still running; last output: API error (Connection error.) · Retrying in 32 seconds… (attempt 6/10)');
+        await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+        await failed;
+      });
+
+      it('says when Claude Code exited but its log never closed', async () => {
+        fake.env = hanging([{ stream: 'stdout', text: line({ type: 'system', subtype: 'init' }) }], false);
+        const probe = probeAllowance(ids.model, true);
+        const failed = expect(probe).rejects.toThrow(/^no answer after 120 s; Claude Code exited with 0 but its log never closed/);
+        await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);
+        await failed;
+      });
+    });
   });
 
   it('adds up a paused run and its resume', async () => {
@@ -2727,6 +2828,67 @@ describe('allocation', () => {
     expect(started()).toHaveLength(2);
     expect(hostLoads().find((h) => h.id === ids.env)!.pools.standard).toEqual({ slots: 3, busy: 3, borrowed: 0 });
     expect(queue.map((c) => c.blockedBy)).toEqual(['Every agent host is busy or offline']);
+  });
+
+  // Regression: the usage check failed for six hours, and every launch waited for a fresh reading that only the
+  // check (or a running agent) could give, so Workshop sat idle with every slot free.
+  describe('while the usage check keeps failing', () => {
+    const failingCheck = () => new FakeEnv({ ...script(), usage: [line({ type: 'result', subtype: 'success', is_error: true, result: 'Overloaded', usage: {} })] });
+    beforeEach(() => {
+      configure(3);
+      run('UPDATE allowance_samples SET ts = ?', Date.now() - 6 * 3600_000);
+    });
+    afterEach(() => {
+      clearAlert('allowance-probe', `model:${ids.model}`);
+      forgetProbe(ids.model);
+    });
+
+    it('waits for the check before it has failed', () => {
+      forgetProbe(ids.model);
+      const queue = allocate(getSettings(), Date.now());
+      expect(started()).toHaveLength(0);
+      expect(queue.every((c) => c.blockedBy === 'Checking allowance')).toBe(true);
+    });
+
+    it('starts one agent at a time on the last reading', async () => {
+      fake.env = failingCheck();
+      await expect(probeAllowance(ids.model, true)).rejects.toThrow('Overloaded');
+      const queue = allocate(getSettings(), Date.now());
+      expect(started()).toHaveLength(1);
+      expect(queue.length).toBeGreaterThan(0);
+      expect(queue.every((c) => c.blockedBy === ONE_AT_A_TIME)).toBe(true);
+    });
+
+    it('still judges the last reading against your limits', async () => {
+      recordProbe(ids.model, { pct: 95, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
+      run('UPDATE allowance_samples SET ts = ?', Date.now() - 6 * 3600_000);
+      fake.env = failingCheck();
+      await expect(probeAllowance(ids.model, true)).rejects.toThrow('Overloaded');
+      const queue = allocate(getSettings(), Date.now());
+      expect(started()).toHaveLength(0);
+      expect(queue[0].blockedBy).toMatch(/^5-hour allowance at 95%/);
+    });
+
+    it('waits with no reading at all', async () => {
+      run('DELETE FROM allowance_samples');
+      fake.env = failingCheck();
+      await expect(probeAllowance(ids.model, true)).rejects.toThrow('Overloaded');
+      allocate(getSettings(), Date.now());
+      expect(started()).toHaveLength(0);
+    });
+  });
+
+  // Regression: a ticket further along (Implement) that waits on an earlier-stage ticket (Design) was listed ahead
+  // of it, so the head of the queue showed tickets that couldn't start and hid the ones that could.
+  it('lists a ticket that waits on another after the ticket it waits on', () => {
+    const [waiting, blocker] = [ticketIds().find((id) => getTicket(id)!.number === 20)!, ticketIds().find((id) => getTicket(id)!.number === 21)!];
+    run(`UPDATE tickets SET blocked_by = '["#21"]' WHERE id = ?`, waiting);
+    run('UPDATE tickets SET labels = ? WHERE id = ?', JSON.stringify([label.size('s'), label.stage('design')]), blocker);
+    publish('tickets');
+    const order = buildQueue().map((c) => c.ticket.id);
+    expect(buildQueue().find((c) => c.ticket.id === waiting)?.blockedBy).toBe('Depends on #21');
+    expect(order.indexOf(blocker)).toBeLessThan(order.indexOf(waiting));
+    expect(order[order.length - 1]).toBe(waiting);
   });
 
   it('waits on Refresh for the allowance check, then fills the free slots', async () => {

@@ -213,9 +213,14 @@ export function Dashboard() {
                 ))}
               </ul>
               {data.queueTotal > data.queue.length && (
-                <p className="small muted" style={{ padding: '8px 16px' }}>
-                  And {data.queueTotal - data.queue.length} more in the queue.
-                </p>
+                <div className="small muted stack" style={{ padding: '8px 16px', gap: 2 }}>
+                  <span>And {data.queueTotal - data.queue.length} more in the queue. All {data.queueTotal}:</span>
+                  {data.queueWaiting.map((w) => (
+                    <span key={w.reason ?? ''}>
+                      {w.count} {w.reason === null ? 'ready to start' : `waiting: ${w.reason}`}
+                    </span>
+                  ))}
+                </div>
               )}
             </>
           ) : (

@@ -15,7 +15,7 @@ import { publish } from '../src/events.ts';
 import { appendLog, readLog } from '../src/runs.ts';
 import { getSettings, saveSettings } from '../src/settings.ts';
 import { getTicket, setLinks } from '../src/tickets.ts';
-import { apiRouter } from '../src/http/api.ts';
+import { apiRouter, waitingSummary } from '../src/http/api.ts';
 import { OPENAPI } from '../src/http/openapi.ts';
 import { sweepExpiredTokens } from '../src/http/tokens.ts';
 
@@ -76,7 +76,22 @@ describe('authenticated API', () => {
   it('starts paused with nothing queued', async () => {
     const res = await request(app).get('/api/overview').set('cookie', cookie);
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ mode: 'paused', queue: [], running: [], hosts: [] });
+    expect(res.body).toMatchObject({ mode: 'paused', queue: [], queueWaiting: [], running: [], hosts: [] });
+  });
+
+  // Regression: the overview showed only the first 8 queued tickets, all dependency holds, which hid that every
+  // other ticket was waiting on a failing usage check.
+  it("summarises why the whole queue waits, not only the rows the overview shows", () => {
+    const queue = [
+      ...Array.from({ length: 8 }, (_, i) => ({ blockedBy: `Depends on #${i + 1}` })),
+      ...Array.from({ length: 20 }, () => ({ blockedBy: 'Checking allowance' })),
+      { blockedBy: null },
+    ];
+    expect(waitingSummary(queue)).toEqual([
+      { reason: 'Checking allowance', count: 20 },
+      { reason: 'Depends on other tickets', count: 8 },
+      { reason: null, count: 1 },
+    ]);
   });
 
   it('validates settings', async () => {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AllowanceView, HostSchedule, Limits, Settings } from '../src/api-types.ts';
 import { byQuality } from '../src/providers/anthropic/index.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
-import { allowanceBlock, apiCapBlock, clockTopics, hostInSchedule, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
+import { allowanceBlock, apiCapBlock, failingCheckBlock, ONE_AT_A_TIME, clockTopics, hostInSchedule, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
 
 const s = (over: Partial<Settings> = {}): Settings => ({ ...DEFAULT_SETTINGS, timezone: 'Australia/Melbourne', ...over });
 const h = (over: Partial<HostSchedule> = {}) => ({ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', ...over, timezone: over.timezone ?? 'Australia/Melbourne' });
@@ -129,6 +129,36 @@ describe('allowance gate', () => {
     const lastWeek = { sevenDay: { pct: 90, resetsAt: now - 60_000 } };
     expect(allowanceBlock(a({ ...lastWeek, burndown: on(0.1) }), s(), now)).toBe('Checking allowance');
     expect(allowanceBlock(a({ ...lastWeek, burndown: on(0.1, false) }), s(), now)).toBeNull();
+  });
+
+  // Regression: the usage check timed out for hours, and with no fresh reading every launch waited for it. An idle
+  // Workshop learns its usage only from the check, so nothing started again until a person stepped in.
+  describe('failingCheckBlock (the usage check keeps failing)', () => {
+    const stale = (over: Partial<AllowanceView> = {}) => a({ sampledAt: now - 6 * 3600_000, ...over });
+
+    it('lets one agent start on the last reading, then holds the rest until it reports usage', () => {
+      expect(failingCheckBlock(stale(), s(), now, 0)).toBeNull();
+      expect(failingCheckBlock(stale(), s(), now, 1)).toBe(ONE_AT_A_TIME);
+    });
+
+    it('still waits with no reading at all', () => {
+      expect(failingCheckBlock(undefined, s(), now, 0)).toBe('Checking allowance');
+      expect(failingCheckBlock(a({ sampledAt: null }), s(), now, 0)).toBe('Checking allowance');
+    });
+
+    it('judges the last reading against your limits and the burndown, and a limit Claude reported', () => {
+      expect(failingCheckBlock(stale({ sevenDay: { pct: 85, resetsAt: now + 86400_000 } }), s(), now, 0)).toMatch(/^Weekly allowance at 85%/);
+      expect(failingCheckBlock(stale({ burndown: { ...a().burndown, enabled: true, ceiling: 40 } }), s(), now, 0)).toMatch(/over the burndown ceiling of 40%/);
+      expect(failingCheckBlock(stale({ blockedUntil: now + 60_000 }), s(), now, 0)).toMatch(/usage limit/);
+      // A window that has reset since the reading counts as empty.
+      expect(failingCheckBlock(stale({ fiveHour: { pct: 95, resetsAt: now - 1 } }), s(), now, 0)).toBeNull();
+    });
+
+    it('skips your limits, but not one at a time, for a ticket you let past them', () => {
+      const over = stale({ fiveHour: { pct: 95, resetsAt: null } });
+      expect(failingCheckBlock(over, s(), now, 0, true)).toBeNull();
+      expect(failingCheckBlock(over, s(), now, 1, true)).toBe(ONE_AT_A_TIME);
+    });
   });
 });
 

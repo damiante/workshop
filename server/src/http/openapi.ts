@@ -410,6 +410,7 @@ const schemas: Record<string, Schema> = {
     dismissed: array(ref('TicketView')),
     queue: array(ref('QueueItem')),
     queueTotal: int,
+    queueWaiting: array(object({ reason: nullable(str), count: int })),
     hosts: array(ref('HostView')),
     alerts: array(ref('AlertView')),
   }),
