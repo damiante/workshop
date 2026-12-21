@@ -10,7 +10,7 @@ import { publish } from '../events.ts';
 import { readClaudeLine, type ClaudeRun } from '../providers/anthropic/index.ts';
 import { slotsBySize, type DockerConfig } from '../providers/docker/index.ts';
 import { environmentOf, getConnection, hasSubscription, listConnections, modelsOf, setConnectionStatus, type Connection } from '../providers/index.ts';
-import { appendLog, deleteLog, getRun, RUNNING_SQL, type RunRow } from '../runs.ts';
+import { appendLog, deleteLog, getRun, OOM_ERROR, RUNNING_SQL, type RunRow } from '../runs.ts';
 import { check, HttpError } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
 import { getSettings } from '../settings.ts';
@@ -561,6 +561,18 @@ export function resumePaused(s: Settings, now: number) {
   }
 }
 
+/**
+ * The size for a ticket's next run of an agent: one above its last run's when that one ran out of memory,
+ * and never below the usual. Only the latest run counts, so each kill in a row moves up one more size and
+ * the first run that gets through puts the ticket back on its usual size.
+ */
+export function sizeAfterOom(ticketId: number, agent: AgentName, usual: AgentSize): AgentSize {
+  const last = one<{ size: AgentSize | null; error: string | null }>('SELECT size, error FROM runs WHERE ticket_id = ? AND agent = ? ORDER BY started_at DESC LIMIT 1', ticketId, agent);
+  if (!last?.error?.startsWith(OOM_ERROR)) return usual;
+  const next = Math.min(AGENT_SIZES.indexOf(last.size ?? 'standard') + 1, AGENT_SIZES.length - 1);
+  return AGENT_SIZES[Math.max(next, AGENT_SIZES.indexOf(usual))];
+}
+
 export interface Candidate {
   ticket: TicketRow;
   repo: RepoRow;
@@ -897,7 +909,7 @@ function ticketCandidates(s: Settings, now: number, opts: { ignoreMode?: boolean
     // A ticket held back for its own reasons keeps no connection.
     const cls = getAgent(agent);
     const gate: Gate = reason ? { blockedBy: reason, modelConnectionId: null, model: cls.model, billing: cls.billing } : agentGate(agent, t.bypass_limits ? bypassPool : pool, spentToday);
-    const size = agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui));
+    const size = sizeAfterOom(t.id, agent, agentSize(agent, parseLabels(labelsOf(t)), Boolean(t.ui)));
     out.push({ ticket: t, repo, agent, mode, blockedBy: gate.blockedBy, hostId: null, size, slot: null, modelConnectionId: gate.modelConnectionId, model: gate.model, billing: gate.billing, pushed: Boolean(t.push), prioritised: Boolean(t.prioritised), bypassLimits: Boolean(t.bypass_limits), prioritisedFor, after: [], unblocks: graph.unblocks(t, repo), boosted, dependencyHeld, priority: stepPriority(switchTo ? { kind: 'agent', agent: switchTo as AgentName, mode: 'normal' } : step), repoPriority: repo.priority });
   }
   return out;
