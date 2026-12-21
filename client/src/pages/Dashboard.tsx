@@ -18,6 +18,7 @@ function RunLine({ run, now }: { run: RunView; now: number }) {
         <Status tone={status.tone}>{status.label}</Status>
       </div>
       <span>{runTitle(run)}</span>
+      {run.doing && <span className="small">{run.doing}</span>}
       {run.activity && <span className="mono muted">{run.activity}</span>}
       <div className="row small muted">
         <span>{run.model}</span>

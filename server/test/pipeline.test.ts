@@ -7900,3 +7900,35 @@ describe('agent drift', () => {
     expect(getAgent('implement')).toMatchObject({ reviewed_model: null, reviewed_cc_version: null });
   });
 });
+
+describe('saying what agents are working on', () => {
+  it('covers a task run, which has no ticket, and leaves a switched-off host alone', async () => {
+    const { narrate, resetNarration } = await import('../src/scheduler/narrate.ts');
+    const task = createTask({ repoId: 1, title: 'Tidy the docs', body: 'Tidy.', openPr: false, skills: [] });
+    run("INSERT INTO runs (id, task_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, started_at) VALUES ('narrated', ?, 1, 'task', 'normal', 1, ?, ?, 'm', 'subscription', 'running', 'run', ?)", task.id, ids.env, ids.model, Date.now());
+    appendLog('narrated', { step: 'run', stream: 'stdout', text: '{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the README."}]}}' });
+    const off = createConnection('environment', 'docker', 'off', { mode: 'socket', slots: 1, available: false }, {});
+    setConnectionStatus(off, 'ok');
+    setConnectionStatus(ids.env, 'ok');
+    reorderConnections([off, ids.env]);
+    const asked = vi.fn((_billing: string, _system: string, _prompt: string) => ({ entrypoint: [], cmd: ['ask'], env: {}, mounts: [] }));
+    fake.models = { ...fake.models, ask: asked };
+    fake.env = new FakeEnv({ ask: [line({ type: 'result', subtype: 'success', is_error: false, result: '1: Tidying the README.' })] });
+    const offEnv = new FakeEnv({});
+    fake.envFor = (c) => (c.id === off ? offEnv : fake.env);
+    saveSettings({ summaries: true });
+    resetNarration();
+    try {
+      await narrate();
+      expect(asked.mock.calls[0]![2]).toContain('Ticket: Tidy the docs\n');
+      expect(runView('narrated')!.doing).toBe('Tidying the README.');
+      expect(offEnv.started).toEqual([]);
+    } finally {
+      saveSettings({ summaries: false });
+      resetNarration();
+      fake.envFor = null;
+      run('DELETE FROM connections WHERE id = ?', off);
+      run('DELETE FROM tasks WHERE id = ?', task.id);
+    }
+  });
+});

@@ -92,6 +92,7 @@ function RunBlock({ taskId, run, n, now, pullRequestUrl }: { taskId: number; run
         </>
       ) : (
         <>
+          {run.doing && <span className="small">{run.doing}</span>}
           {run.activity && <span className="mono muted">{run.activity}</span>}
           {run.error && <span style={{ color: 'var(--error-text)', overflowWrap: 'anywhere' }}>{run.error}</span>}
         </>

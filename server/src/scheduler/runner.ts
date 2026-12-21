@@ -13,7 +13,7 @@ import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
 import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
 import { collectAgentMedia, deleteMedia, fetchTicketImages, listMedia, mediaFiles, warn, type IssueImage } from '../media.ts';
-import { ACTIVE_STATUSES, OOM_ERROR, activity, appendLog, getRun, linesFrom, readLog, saveBatch, taskResultOf, type RunRow } from '../runs.ts';
+import { ACTIVE_STATUSES, OOM_ERROR, activity, appendLog, doing, getRun, linesFrom, readLog, saveBatch, taskResultOf, type RunRow } from '../runs.ts';
 import { getSettings } from '../settings.ts';
 import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
@@ -674,6 +674,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   });
   clearTimeout(trailing);
   activity.delete(r.id);
+  doing.delete(r.id);
   publish('runs');
   const res = claude.result;
   // A session that was killed or paused prints no result, so its usage comes from the responses counted on the way.
@@ -1611,6 +1612,7 @@ export async function fail(runId: string, message: string, limitReached = false,
   if (!r || !ACTIVE_STATUSES.includes(r.status)) return;
   setRun(runId, { status: 'failed', error: message, step: null, container_id: null, ended_at: Date.now() });
   activity.delete(runId);
+  doing.delete(runId);
   touchTask(r.task_id);
   const t = r.ticket_id === null ? undefined : getTicket(r.ticket_id);
   if (!t) return;
@@ -1641,6 +1643,7 @@ export async function stopRun(runId: string, reason: string, hold: boolean) {
   if (!r || !ACTIVE_STATUSES.includes(r.status)) return;
   setRun(runId, { status: 'cancelled', error: reason, queue_reason: null, ended_at: Date.now() });
   activity.delete(runId);
+  doing.delete(runId);
   touchTask(r.task_id);
   const conn = getConnection(r.environment_id);
   if (conn && r.container_id) await environmentOf(conn).kill(r.container_id).catch(() => {});
