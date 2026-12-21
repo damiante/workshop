@@ -516,6 +516,11 @@ export const MIGRATIONS = [
   INSERT OR IGNORE INTO agent_classes (name, model, effort, billing, max_turns, timeout_min)
     SELECT 'build', model, effort, billing, max_turns, timeout_min FROM agent_classes WHERE name = 'implement';
   `,
+  `
+  -- The models a connection was found to offer, as JSON (FoundModels); null until the first check that worked.
+  ALTER TABLE connections ADD COLUMN models TEXT;
+  ALTER TABLE connections ADD COLUMN models_checked_at INTEGER;
+  `,
 ];
 
 export let db: DatabaseSync;

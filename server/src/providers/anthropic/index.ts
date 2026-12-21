@@ -1,6 +1,7 @@
+import fs from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import type { Billing, ProviderInfo, UsageWindow } from '../../api-types.ts';
-import type { ModelInfo, ModelProvider } from '../types.ts';
+import type { FoundModels, ModelInfo, ModelProvider, StepOverride } from '../types.ts';
 import { classOf } from '../openai/index.ts';
 
 export interface AnthropicConfig {
@@ -13,27 +14,52 @@ export interface AnthropicSecret {
   apiKey?: string;
 }
 
-/** Oldest and smallest first, newest and largest last: `byQuality` reads the order, so keep new models at the end. */
+/** The models assumed until a connection's own have been looked up, and tried on every subscription besides those Claude Code lists. Smallest first. */
 export const KNOWN_MODELS: ModelInfo[] = [
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
   { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+  { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+  { id: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
   { id: 'claude-fable-5-1', label: 'Claude Fable 5.1' },
   { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
 ];
 
-/** Model ids best first: large before standard before small, newest first within a class, custom ids after the known ones. */
+const FAMILIES = ['haiku', 'sonnet', 'opus', 'fable'];
+
+/** The family and version in an id such as `claude-opus-5-6` or `claude-haiku-4-5-20251001`; null for any other shape. */
+function parseId(id: string) {
+  const m = /^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id);
+  return m && FAMILIES.includes(m[1]) ? { family: m[1], major: Number(m[2]), minor: Number(m[3] ?? 0), version: m[3] ? `${m[2]}.${m[3]}` : m[2] } : null;
+}
+
+/** A model's name, worked out from its id so that it reads the same whichever connection found it. */
+export function modelLabel(id: string, fallback = id): string {
+  const p = parseId(id);
+  return p ? `Claude ${p.family[0].toUpperCase()}${p.family.slice(1)} ${p.version}` : fallback;
+}
+
+/** Model ids best first: large before standard before small, newest first within a family, ids of another shape after the rest of their class. */
 export function byQuality(ids: string[]): string[] {
   const rank = ['large', 'standard', 'small'];
   const key = (id: string) => {
-    const at = KNOWN_MODELS.findIndex((m) => m.id === id);
-    return [rank.indexOf(classOf(id)), at < 0 ? 1 : 0, at < 0 ? 0 : -at];
+    const p = parseId(id);
+    return [rank.indexOf(classOf(id)), p ? 0 : 1, p ? -FAMILIES.indexOf(p.family) : 0, p ? -p.major : 0, p ? -p.minor : 0];
   };
   return ids
-    .map((id, i) => ({ id, i, k: key(id) }))
-    .sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2] || a.i - b.i)
+    .map((id) => ({ id, k: key(id) }))
+    .sort((a, b) => a.k.map((n, i) => n - b.k[i]).find((d) => d !== 0) ?? 0)
     .map((x) => x.id);
 }
+
+/** The order model lists are shown in: Haiku, Sonnet, Opus, Fable, each oldest first, then other ids. */
+function smallestFirst(a: ModelInfo, b: ModelInfo): number {
+  const [x, y] = [parseId(a.id), parseId(b.id)];
+  if (!x || !y) return Number(!x) - Number(!y);
+  return FAMILIES.indexOf(x.family) - FAMILIES.indexOf(y.family) || x.major - y.major || x.minor - y.minor;
+}
+
+const MODELS_SCRIPT = fs.readFileSync(new URL('./claude-models.mjs', import.meta.url), 'utf8');
 
 export const anthropicInfo: ProviderInfo = {
   id: 'anthropic',
@@ -62,15 +88,29 @@ export const anthropicInfo: ProviderInfo = {
 export class AnthropicProvider implements ModelProvider {
   private cfg: AnthropicConfig;
   private secret: AnthropicSecret;
+  private found: FoundModels | null;
 
-  constructor(cfg: AnthropicConfig, secret: AnthropicSecret) {
+  constructor(cfg: AnthropicConfig, secret: AnthropicSecret, found: FoundModels | null = null) {
+    this.found = found;
     this.cfg = cfg;
     this.secret = secret;
   }
 
-  models(): ModelInfo[] {
+  models(billing?: Billing): ModelInfo[] {
+    const modes = billing ? [billing] : this.billing();
+    const offered = modes.length ? modes.flatMap((b) => this.found?.[b] ?? KNOWN_MODELS) : KNOWN_MODELS;
     const extra = (this.cfg.customModels ?? '').split(',').map((id) => id.trim()).filter(Boolean);
-    return [...KNOWN_MODELS, ...extra.filter((id) => !KNOWN_MODELS.some((m) => m.id === id)).map((id) => ({ id, label: id }))];
+    return [...new Map([...extra.map((id) => ({ id, label: modelLabel(id) })), ...offered].map((m) => [m.id, m])).values()].sort(smallestFirst);
+  }
+
+  /** Claude Code doesn't say what a plan includes, so the step tries each model (see claude-models.mjs). */
+  modelsStep(skip: string[]): Omit<StepOverride, 'mounts'> {
+    const known = [...KNOWN_MODELS, ...(this.found?.subscription ?? [])].map((m) => m.id);
+    return {
+      entrypoint: ['bash', '-c'],
+      cmd: [`printf '%s' "$MODELS_SCRIPT" > /tmp/claude-models.mjs; unset MODELS_SCRIPT; exec node /tmp/claude-models.mjs`],
+      env: { MODELS_SCRIPT, TRY_MODELS: [...new Set(known)].join(','), SKIP_MODELS: skip.join(',') },
+    };
   }
 
   billing(): Billing[] {
@@ -90,12 +130,11 @@ export class AnthropicProvider implements ModelProvider {
     return { CLAUDE_CODE_OAUTH_TOKEN: this.secret.oauthToken };
   }
 
-  /** Confirms the API key works; returns how many models it can use. */
-  async checkApiKey(): Promise<number> {
+  async apiModels(): Promise<ModelInfo[]> {
     const client = new Anthropic({ apiKey: this.secret.apiKey });
-    let count = 0;
-    for await (const _model of client.models.list()) count++;
-    return count;
+    const models: ModelInfo[] = [];
+    for await (const m of client.models.list()) models.push({ id: m.id, label: modelLabel(m.id, m.display_name) });
+    return models;
   }
 }
 

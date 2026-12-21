@@ -6,7 +6,7 @@ import { AnthropicProvider, anthropicInfo, type AnthropicConfig, type AnthropicS
 import { CodexProvider, codexInfo, type CodexConfig } from './openai/index.ts';
 import { DockerEnvironment, dockerInfo, type DockerConfig, type DockerSecret } from './docker/index.ts';
 import { GitHubApp, githubInfo, githubIssuesInfo, type GitHubConfig, type GitHubSecret } from './github/index.ts';
-import type { ModelProvider, TicketSource } from './types.ts';
+import type { FoundModels, ModelProvider, TicketSource } from './types.ts';
 
 export const PROVIDERS: ProviderInfo[] = [githubInfo, githubIssuesInfo, dockerInfo, anthropicInfo, codexInfo];
 
@@ -30,6 +30,8 @@ interface Row {
   paused: number;
   burndown: number;
   burndown_margin: number;
+  models: string | null;
+  models_checked_at: number | null;
 }
 
 export interface Connection<C = Record<string, unknown>, S = Record<string, string>> {
@@ -51,6 +53,9 @@ export interface Connection<C = Record<string, unknown>, S = Record<string, stri
   /** The weekly limit follows the burndown (Claude subscriptions only), and the margin it keeps under 100%. */
   burndown: boolean;
   burndownMargin: number;
+  /** The models it was found to offer; null until they have been looked up. */
+  models: FoundModels | null;
+  modelsCheckedAt: number | null;
 }
 
 function fromRow(row: Row): Connection {
@@ -70,6 +75,8 @@ function fromRow(row: Row): Connection {
     paused: Boolean(row.paused),
     burndown: Boolean(row.burndown),
     burndownMargin: row.burndown_margin,
+    models: row.models ? JSON.parse(row.models) : null,
+    modelsCheckedAt: row.models_checked_at,
   };
 }
 
@@ -87,7 +94,8 @@ export function listConnections(kind?: ConnectionKind): Connection[] {
 export function toView(c: Connection): ConnectionView {
   const secrets: Record<string, string> = {};
   for (const [key, value] of Object.entries(c.secret)) if (value) secrets[key] = `…${String(value).trim().slice(-4)}`;
-  return { id: c.id, kind: c.kind, provider: c.provider, name: c.name, config: c.config, secrets, status: c.status, checkedAt: c.checkedAt, error: c.error, paused: c.paused };
+  const offers = c.kind === 'model' ? { models: modelsOf(c).models().map((m) => m.label), modelsCheckedAt: c.modelsCheckedAt } : {};
+  return { ...offers, id: c.id, kind: c.kind, provider: c.provider, name: c.name, config: c.config, secrets, status: c.status, checkedAt: c.checkedAt, error: c.error, paused: c.paused };
 }
 
 export function createConnection(kind: ConnectionKind, provider: string, name: string, config: object, secret: object): number {
@@ -132,6 +140,14 @@ export function updateConnection(id: number, patch: { name?: string; config?: ob
     Date.now(),
     id,
   );
+  // New credentials may be another account: what the old one offered says nothing about it.
+  if (Object.entries(secret).some(([k, v]) => current.secret[k] !== v)) run('UPDATE connections SET models = NULL, models_checked_at = NULL WHERE id = ?', id);
+  publish('connections');
+}
+
+/** Stores the models a connection was found to offer. `complete` is false when part of the look-up failed, so it is still due. */
+export function setModels(id: number, models: FoundModels, complete = true) {
+  run('UPDATE connections SET models = ?, models_checked_at = COALESCE(?, models_checked_at) WHERE id = ?', JSON.stringify(models), complete ? Date.now() : null, id);
   publish('connections');
 }
 
@@ -161,13 +177,15 @@ export function setConnectionStatus(id: number, status: ConnectionStatus, error:
   if (before?.status !== status || before?.error !== error) publish('connections');
 }
 
-const instances = new Map<number, { updatedAt: number; value: unknown }>();
+const instances = new Map<number, { updatedAt: number; models: string; value: unknown }>();
 
 function cached<T>(c: Connection, make: () => T): T {
   const hit = instances.get(c.id);
-  if (hit && hit.updatedAt === c.updatedAt) return hit.value as T;
+  // A model connection's settings count too, so a reused id never answers with a removed connection's list.
+  const models = c.kind === 'model' ? JSON.stringify([c.models, c.config]) : '';
+  if (hit && hit.updatedAt === c.updatedAt && hit.models === models) return hit.value as T;
   const value = make();
-  instances.set(c.id, { updatedAt: c.updatedAt, value });
+  instances.set(c.id, { updatedAt: c.updatedAt, models, value });
   return value;
 }
 
@@ -199,9 +217,9 @@ export function ticketsOf(c: Connection): TicketSource {
   return githubOf(app);
 }
 
-export function modelsOf(c: Connection): ModelProvider & { checkApiKey?(): Promise<number> } {
-  if (c.provider === 'openai') return cached(c, () => new CodexProvider(c.config as CodexConfig));
-  return cached(c, () => new AnthropicProvider(c.config as AnthropicConfig, c.secret as AnthropicSecret));
+export function modelsOf(c: Connection): ModelProvider {
+  if (c.provider === 'openai') return cached(c, () => new CodexProvider(c.config as CodexConfig, c.models));
+  return cached(c, () => new AnthropicProvider(c.config as AnthropicConfig, c.secret as AnthropicSecret, c.models));
 }
 
 /** A model connection with an API key: its runs can be billed to the key. */

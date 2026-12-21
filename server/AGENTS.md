@@ -92,6 +92,8 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 - Don't use `--bare`: it skips the repository's CLAUDE.md/AGENTS.md and subscription sign-in.
 - Claude Code refuses to bypass permissions as root, so the image runs as user `agent` (uid 1000).
 
+- `providers/anthropic/claude-models.mjs` runs in the agent image to find a subscription's models (`scheduler/models.ts`). It reads `models[].resolvedModel` from the `initialize` control response, assistant `error` categories (`model_not_found` and others), and `rate_limit_info.{isUsingOverage,rateLimitType,errorCode}`. Re-check those too when bumping the version.
+
 ## Docker notes
 
 - Logs are followed **without timestamps**. Docker splits lines over 16 KB and would prefix every fragment, corrupting long stream-json lines. `docker.integration.test.ts` checks a 50 KB line.
@@ -134,6 +136,7 @@ Add a schema change as a **new entry** at the end of `MIGRATIONS` in `db.ts`. Ne
 
 - `test/workflow.test.ts`, `test/gates.test.ts`: the state machine, transitions, prompts, host schedules (including time zones and DST), allowance.
 - `test/pipeline.test.ts`: runner and sync end to end, with `vi.mock` replacing the provider factories (fake Docker host and GitHub).
+- `test/models.test.ts`: the models each connection offers, looked up on a fake host.
 - `test/api.test.ts`: sign-in, lockout, validation, cross-site refusal (supertest).
 - `test/claude-stream.test.ts`: stream-json parsing, using shapes copied from real output.
 - `test/docker.integration.test.ts`: real engine, opt-in through `WORKSHOP_TEST_DOCKER_SOCKET`.

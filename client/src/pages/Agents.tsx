@@ -61,7 +61,7 @@ function AgentForm({ agent, models }: { agent: AgentClassView; models: ModelOpti
                 set({ model: m?.id ?? null });
               }}
             >
-              <option value="">Choose a model</option>
+              <option value="">{draft.model && !selected ? `${draft.model} (no connection offers it)` : 'Choose a model'}</option>
               {models.map((m) => (
                 <option key={key(m)} value={key(m)}>
                   {m.label}

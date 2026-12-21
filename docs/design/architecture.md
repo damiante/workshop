@@ -80,6 +80,18 @@ Claude Code reports both windows in every `rate_limit_event` of a headless run, 
 
 The plan originally used the status-line JSON from an interactive session driven in a pseudo-terminal, because headless output didn't report usage until recently. Setup tokens from `claude setup-token` can't read the `/api/oauth/usage` endpoint (it needs `user:profile`) and that endpoint is undocumented, so it isn't used. `unifiedWindows` isn't in the Agent SDK's published types yet. If it disappears, the status-line approach is the fallback, and it fits in `usage-probe` without changing the server.
 
+### Finding out which models a connection offers
+
+Each AI model connection keeps its own list (`connections.models`), because two subscriptions with one provider can be on different plans. `scheduler/models.ts` looks it up when a connection is added, edited or checked, and once a day for connections that aren't paused (an hour after a failure). Until the first look-up works, the built-in `KNOWN_MODELS` is assumed. A changed token or key clears the list.
+
+- **API key:** Anthropic's model list. It is kept apart from the subscription's when a connection has both, so an API-billed agent and a subscription agent each see what they can use.
+- **Claude subscription:** a step on an agent host tries each model with the usage check's one-word turn (about 700 input tokens each), Haiku first: if Haiku fails, the problem isn't the model and the old list stays. Asking Claude Code isn't enough. Its `initialize` answer lists models, but a token from `claude setup-token` can't read the account's profile, so that list is the one built into its version (checked with 2.1.296 in December 2026). The models tried are that list, `KNOWN_MODELS`, and those found last time.
+- **Codex:** `model/list` from `codex app-server`, which answers for the signed-in account.
+
+A model the plan only answers for as paid extra usage is left out. Trying it costs a fraction of a cent, so the daily look-up skips it and only **Check connection** tries it again. A model that is overloaded or over its own limit that moment keeps its place. Names come from the id (`modelLabel`), so a model reads the same whichever connection found it.
+
+A brand-new model turns up once the agent image's Claude Code lists it (bump `CLAUDE_CODE_VERSION`), or once it is in `KNOWN_MODELS`. Before that, add it under **Extra model IDs**, which are offered without being tried.
+
 ### Merges usually need no LLM
 
 An approved, cleanly mergeable pull request is squash-merged through the API, and the ticket is closed. If GitHub reports the branch behind the base, Workshop uses GitHub's "update branch" (also no LLM). Only real conflicts launch the Merge agent. A pull request known to conflict isn't checked again on each pass while it waits for the Merge agent (the review sync still notices it being merged or closed), and the review sync doesn't overwrite that status; the Merge agent clears it when it finishes, so the next pass checks again. No merge checks run while GitHub's rate limit is used up. If new commits dismiss your approval, the ticket goes back to waiting for your review.

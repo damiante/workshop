@@ -490,6 +490,10 @@ describe('byQuality', () => {
     expect(byQuality(['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-1', 'claude-fable-5-2'])).toEqual(['claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']);
   });
 
+  it('places a model it has never heard of by the version in its id', () => {
+    expect(byQuality(['claude-opus-5-5', 'claude-opus-6', 'claude-opus-5-10', 'claude-haiku-4-5-20251001', 'claude-haiku-5-5', 'claude-fable-5-1'])).toEqual(['claude-fable-5-1', 'claude-opus-6', 'claude-opus-5-10', 'claude-opus-5-5', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001']);
+  });
+
   it('places a custom model after the known ones of its class', () => {
     expect(byQuality(['claude-sonnet-5-5', 'my-opus-x', 'claude-opus-5-5'])).toEqual(['claude-opus-5-5', 'my-opus-x', 'claude-sonnet-5-5']);
   });

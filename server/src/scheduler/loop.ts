@@ -23,6 +23,8 @@ import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, queueRun, resume, startQueued, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
 import { pingedStatus, refreshNetwork } from './host-network.ts';
+import { forgetModels, refreshDueModels } from './models.ts';
+import { probeHosts, TimedOut, withTimeout } from './probe.ts';
 
 const TICK_MS = 60_000;
 /** How long Refresh waits for its allowance checks: a check gives up after 120 s of output, plus time to start it. */
@@ -42,17 +44,6 @@ const probing = new Map<number, ReturnType<typeof readAllowance>>();
 const probeFailedAt = new Map<number, number>();
 /** Failed usage checks in a row per connection, since the first: one alert counts them instead of one alert each. */
 const probeStreak = new Map<number, { since: number; count: number }>();
-
-/** A wait that `withTimeout` gave up on. */
-class TimedOut extends Error {}
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new TimedOut(`no answer after ${ms / 1000} s`)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
 
 /**
  * Runs `pass` one call at a time. A call made while it runs queues exactly one more run (however many
@@ -292,6 +283,7 @@ export async function tick() {
     await allocatePass();
     void syncPass(); // GitHub runs on its own: a long sync never holds allocation back
     probeIdle(Date.now());
+    void refreshDueModels(Date.now());
     // Every repository, so the alert clears once the hour has passed, even after raising was turned off.
     for (const repo of all<RepoRow>('SELECT * FROM repos')) checkRaiseRate(repo);
     const now = Date.now();
@@ -473,7 +465,7 @@ function subscriptions(s: Settings, now: number, ignoreLimits = false) {
       return {
         id: c.id,
         provider: c.provider,
-        models: provider.models().map((m) => m.id),
+        models: provider.models('subscription').map((m) => m.id),
         block: subscriptionBlock(c.id, s, now, ignoreLimits),
         failing: probeFailing(c.id, now),
         roles: provider.roles?.() ?? null,
@@ -500,7 +492,7 @@ const apiConnectionFor = (model: string, spentToday: (id: number) => number) =>
     listConnections('model')
       .filter((c) => {
         const p = modelsOf(c);
-        return !p.model && p.billing().includes('api') && p.models().some((m) => m.id === model);
+        return !p.model && p.billing().includes('api') && p.models('api').some((m) => m.id === model);
       })
       .map((c) => ({ id: c.id, block: apiCapBlock(spentToday(c.id), c.apiCaps.dailyUsd, c.name), failing: false })),
   );
@@ -974,6 +966,7 @@ export function queueView(): QueueItem[] {
 export const forgetProbe = (connectionId: number) => {
   probeFailedAt.delete(connectionId);
   probeStreak.delete(connectionId);
+  forgetModels(connectionId);
 };
 
 /** The last allowance check of this connection failed less than 10 minutes ago. */
@@ -994,15 +987,6 @@ const FAILING_NOTE = 'Until it works, one agent at a time starts, judged on your
 
 /** How long one host's usage check may take before Workshop gives up on it and tries the next host. */
 export const PROBE_TIMEOUT_MS = 120_000;
-
-/**
- * The hosts an allowance check may run on: switched on, healthy ones first in your order, then ones not checked yet.
- * A host whose check failed is skipped, and a schedule doesn't matter (a check is brief).
- */
-function probeHosts() {
-  const on = listConnections('environment').filter((h) => h.status !== 'error' && (h.config as { available?: boolean }).available !== false);
-  return [...on.filter((h) => h.status === 'ok'), ...on.filter((h) => h.status !== 'ok')];
-}
 
 /** The last few lines a probe printed, cut short, for an alert that says what Claude Code was doing. */
 function lastOutput(lines: string[]): string {

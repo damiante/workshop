@@ -1,6 +1,6 @@
 // Runs inside the agent container, in place of Claude Code: it runs one Codex session and prints what
 // Workshop's runner already reads, Claude Code's stream-json. So the runner, the run page and the summaries
-// treat a Codex run like any other. `probe` only reports the plan's usage.
+// treat a Codex run like any other. `probe` only reports the plan's usage, and `models` the models it offers.
 //
 // Codex differs in four ways this file covers: its output schema must list every property as required (the
 // optional ones become nullable, and nulls are dropped from the result); it names its own session, kept in
@@ -40,8 +40,8 @@ export function dropNulls(v) {
   return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null).map(([k, x]) => [k, dropNulls(x)]));
 }
 
-/** The plan's rate limits from `codex app-server` (JSON-RPC on stdio), or null when it doesn't answer. */
-function rateLimits(timeoutMs = 30_000) {
+/** One request's result from `codex app-server` (JSON-RPC on stdio), `{ error }`, or null when it doesn't answer. */
+function ask(method, params, timeoutMs = 30_000) {
   return new Promise((resolve) => {
     const p = spawn(CODEX, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'] });
     const done = (v) => {
@@ -67,8 +67,8 @@ function rateLimits(timeoutMs = 30_000) {
         if (m.id === 1) {
           if (m.error) return done({ error: m.error.message ?? 'initialize failed' });
           send({ method: 'initialized' });
-          send({ id: 2, method: 'account/rateLimits/read' });
-        } else if (m.id === 2) done(m.error ? { error: m.error.message ?? 'no rate limits' } : (m.result?.rateLimits ?? {}));
+          send({ id: 2, method, params });
+        } else if (m.id === 2) done(m.error ? { error: m.error.message ?? `${method} failed` } : (m.result ?? {}));
       }
     });
     send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'workshop', title: 'Workshop', version: '1' } } });
@@ -80,8 +80,9 @@ function rateLimits(timeoutMs = 30_000) {
  * anything longer the weekly one. Returns true when the plan says no more work is allowed.
  */
 async function reportUsage() {
-  const limits = await rateLimits();
-  if (!limits || limits.error) return { ok: false, reason: limits?.error ?? "Codex didn't report the plan's usage." };
+  const answer = await ask('account/rateLimits/read');
+  if (!answer || answer.error) return { ok: false, reason: answer?.error ?? "Codex didn't report the plan's usage." };
+  const limits = answer.rateLimits ?? {};
   const windows = {};
   let resetsAt;
   for (const w of [limits.primary, limits.secondary]) {
@@ -238,8 +239,17 @@ async function probe() {
   return usage.ok ? 0 : 1;
 }
 
+/** Prints the models the sign-in offers. Signed out, Codex lists its built-in ones, so the account is checked first. */
+async function models() {
+  const account = await ask('account/read', { refreshToken: false });
+  const answer = account?.account ? await ask('model/list', { limit: 100 }) : (account?.error ? account : { error: 'Codex is not signed in.' });
+  const found = (answer?.data ?? []).filter((m) => !m.hidden).map((m) => ({ id: m.model ?? m.id, is: 'yes', label: m.displayName }));
+  out({ type: 'workshop_models', ...(found.length ? { models: found } : { error: answer?.error ?? "Codex didn't list any models." }) });
+  return found.length ? 0 : 1;
+}
+
 if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop())) {
-  (process.argv[2] === 'probe' ? probe() : run()).then(
+  ({ probe, models }[process.argv[2]] ?? run)().then(
     (code) => process.exit(code),
     (err) => {
       out({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: [String(err?.message ?? err)], num_turns: 0 });

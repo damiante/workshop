@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import type { AgentName, Billing, ProviderInfo } from '../../api-types.ts';
-import type { ModelInfo, ModelProvider, StepOverride } from '../types.ts';
+import type { FoundModels, ModelInfo, ModelProvider, StepOverride } from '../types.ts';
 
 /**
  * Codex on a ChatGPT plan, as a side lane: a few agents at a time, for the roles the connection names, whenever
@@ -96,7 +96,10 @@ const list = (s: string | undefined) => (s ?? '').split(',').map((x) => x.trim()
 export class CodexProvider implements ModelProvider {
   private cfg: CodexConfig;
 
-  constructor(cfg: CodexConfig) {
+  private found: FoundModels | null;
+
+  constructor(cfg: CodexConfig, found: FoundModels | null = null) {
+    this.found = found;
     this.cfg = cfg;
   }
 
@@ -114,7 +117,10 @@ export class CodexProvider implements ModelProvider {
 
   models(): ModelInfo[] {
     const ids = [...new Set([...(['large', 'standard', 'small'] as const).map((c) => this.cfg[c]?.trim() || DEFAULT_CLASS[c]), ...list(this.cfg.customModels)])];
-    return [...KNOWN_MODELS.map(({ id, label }) => ({ id, label })), ...ids.filter((id) => !KNOWN_MODELS.some((m) => m.id === id)).map((id) => ({ id, label: id }))];
+    const offered = this.found?.subscription ?? KNOWN_MODELS;
+    // The built-in names say what a model is for, so they win over Codex's own.
+    const name = (id: string) => KNOWN_MODELS.find((m) => m.id === id)?.label ?? offered.find((m) => m.id === id)?.label ?? id;
+    return [...new Set([...offered.map((m) => m.id), ...ids])].map((id) => ({ id, label: name(id) }));
   }
 
   billing(): Billing[] {
@@ -149,10 +155,14 @@ export class CodexProvider implements ModelProvider {
     };
   }
 
+  modelsStep(): StepOverride {
+    return this.step('models');
+  }
+
   /** The agent image's entrypoint only knows Claude Code, so a Codex step brings its own. */
-  step(kind: 'run' | 'probe'): StepOverride {
+  step(kind: 'run' | 'probe' | 'models'): StepOverride {
     const install = `[ -x "$CODEX_BIN" ] || npm install --silent --no-audit --no-fund --prefix /codex/cli @openai/codex@${CODEX_VERSION} >&2`;
-    const go = kind === 'run' ? 'cd /work/repo && exec node /tmp/codex-run.mjs' : 'exec node /tmp/codex-run.mjs probe';
+    const go = kind === 'run' ? 'cd /work/repo && exec node /tmp/codex-run.mjs' : `exec node /tmp/codex-run.mjs ${kind}`;
     return {
       entrypoint: ['bash', '-c'],
       // The adapter is passed in the environment: a probe has no volume to put a file on.

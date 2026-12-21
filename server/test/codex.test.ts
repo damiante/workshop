@@ -54,6 +54,16 @@ describe('the Codex adapter', () => {
     expect(effortOf({ ...env, EFFORT: '' })).toBe('high');
   });
 
+  it("offers the models its plan was found to have, under the built-in names, and the ones it is set to use", () => {
+    const codex = new CodexProvider({ small: 'gpt-7-luna' }, { subscription: [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' }, { id: 'gpt-7-astra', label: 'GPT-7-Astra' }] });
+    expect(codex.models()).toEqual([
+      { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol (go-to)' },
+      { id: 'gpt-7-astra', label: 'GPT-7-Astra' },
+      { id: 'gpt-6.2-astra', label: 'GPT-6.2 Astra (most capable)' },
+      { id: 'gpt-7-luna', label: 'gpt-7-luna' },
+    ]);
+  });
+
   it('drops the nulls from a result', () => {
     expect(dropNulls({ a: 1, b: null, c: [{ d: null, e: 'x' }], f: { g: null } })).toEqual({ a: 1, c: [{ e: 'x' }], f: {} });
   });

@@ -24,6 +24,7 @@ import {
   type Connection,
 } from '../providers/index.ts';
 import { forgetProbe, kick, probeAllowance, syncSoon } from '../scheduler/loop.ts';
+import { refreshModels } from '../scheduler/models.ts';
 import { mergeWithoutReviewVerdict, UNCHECKED_TAIL } from '../scheduler/merge.ts';
 import { connectionPaused } from '../scheduler/runner.ts';
 import { getSettings, getValue, saveSettings, setValue } from '../settings.ts';
@@ -104,22 +105,26 @@ async function describe(c: Connection): Promise<string> {
     }
     case 'anthropic': {
       const parts: string[] = [];
-      if (c.secret.apiKey) parts.push(`API key works (${await modelsOf(c).checkApiKey!()} models)`);
+      // Side by side: together they'd take longer than some proxies wait for an answer.
+      const [models, usage] = await Promise.all([refreshModels(c.id, true), c.secret.oauthToken ? probeAllowance(c.id, true) : undefined]);
+      if (c.secret.apiKey) {
+        if (models.apiError) throw new Error(models.apiError);
+        parts.push('API key works');
+      }
       if (c.secret.oauthToken) {
-        const usage = await probeAllowance(c.id, true);
         if (!usage) parts.push('A usage check is already running');
         else if (!usage.fiveHour && !usage.sevenDay) parts.push("Subscription works, but Claude doesn't report its usage, so Workshop counts its tokens instead and can't hold agents at your limits");
         else parts.push(`Subscription works: 5-hour ${pct(usage.fiveHour)}, weekly ${pct(usage.sevenDay)}`);
       }
       check(parts.length, 'Add a subscription token, an API key, or both.');
-      return `${parts.join('. ')}.`;
+      return `${[...parts, ...models.notes].join('. ')}.`;
     }
   }
   if (c.provider === 'openai') {
-    const usage = await probeAllowance(c.id, true);
+    const [models, usage] = await Promise.all([refreshModels(c.id, true), probeAllowance(c.id, true)]);
     if (!usage) return 'A usage check is already running.';
     const windows = [usage.fiveHour ? `short window ${pct(usage.fiveHour)}` : '', usage.sevenDay ? `weekly ${pct(usage.sevenDay)}` : ''].filter(Boolean);
-    return `Codex is signed in${windows.length ? `: ${windows.join(', ')}` : ", but the plan doesn't report its usage"}.`;
+    return `Codex is signed in${windows.length ? `: ${windows.join(', ')}` : ", but the plan doesn't report its usage"}. ${models.notes.join('. ')}.`;
   }
   throw new Error(`Unknown provider ${c.provider}`);
 }

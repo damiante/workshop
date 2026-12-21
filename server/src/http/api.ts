@@ -274,8 +274,9 @@ apiRouter.get('/models', (req, res) => {
     if (provider.model || (usable && c.paused)) continue;
     for (const m of provider.models()) {
       const seen = options.get(m.id);
-      if (seen) seen.billing = [...new Set([...seen.billing, ...provider.billing()])];
-      else options.set(m.id, { id: m.id, label: pairing ? `${m.label} / ${short(pairing.model!(m.id))}` : m.label, billing: provider.billing() });
+      const billing = provider.billing().filter((b) => provider.models(b).some((x) => x.id === m.id));
+      if (seen) seen.billing = [...new Set([...seen.billing, ...billing])];
+      else options.set(m.id, { id: m.id, label: pairing ? `${m.label} / ${short(pairing.model!(m.id))}` : m.label, billing });
     }
   }
   if (!usable) return void res.json([...options.values()]);

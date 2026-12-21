@@ -288,8 +288,21 @@ export interface StepOverride {
   mounts: { volume: string; target: string }[];
 }
 
+/** The models a connection was last found to offer, by how they are billed: a plan and an API key on one connection can differ. */
+export interface FoundModels {
+  subscription?: ModelInfo[];
+  api?: ModelInfo[];
+  /** Models the subscription only answers for extra money: left out, and not tried again by the daily check, since trying costs too. */
+  credits?: string[];
+}
+
 export interface ModelProvider {
-  models(): ModelInfo[];
+  /** The models it offers with this billing, or with any: what was found, or the built-in list before that, plus the connection's extra IDs. */
+  models(billing?: Billing): ModelInfo[];
+  /** A step that prints which models the subscription offers, as one `workshop_models` line. `skip` names models not to try. */
+  modelsStep?(skip: string[]): Omit<StepOverride, 'mounts'> & Partial<Pick<StepOverride, 'mounts'>>;
+  /** The models its API key can use. */
+  apiModels?(): Promise<ModelInfo[]>;
   billing(): Billing[];
   /** Environment for the agent container; credentials for exactly one billing mode. */
   launchEnv(billing: Billing): Record<string, string>;

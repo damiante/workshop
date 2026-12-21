@@ -61,6 +61,9 @@ export interface ConnectionView {
   status: ConnectionStatus;
   checkedAt: number | null;
   error: string | null;
+  /** AI model connections only: the names of the models it offers, and when they were last looked up (null: never, so this is Workshop's built-in list). */
+  models?: string[];
+  modelsCheckedAt?: number | null;
   /** AI model connections only: subscription agents don't use it and move off it, but API-billed agents still use its key. Its settings are kept. */
   paused: boolean;
 }

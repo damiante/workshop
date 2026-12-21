@@ -415,6 +415,11 @@ export function ConnectionItem(props: { c: ConnectionView; provider: ProviderInf
       {c.kind === 'model' && c.paused && (
         <span className="small muted">Paused: subscription agents use your other subscriptions, and running ones move over after their current step. API-billed agents still use its API key. Its settings are kept.</span>
       )}
+      {c.models && c.models.length > 0 && (
+        <span className="small muted">
+          {c.modelsCheckedAt ? `Models: ${c.models.join(', ')}. Checked ${new Date(c.modelsCheckedAt).toLocaleString()}.` : `Models not looked up yet. Until then Workshop assumes: ${c.models.join(', ')}.`}
+        </span>
+      )}
       {specs && <span className="small muted">{specs}</span>}
       {credentials && <span className="small muted">{credentials}</span>}
       {c.status === 'error' && c.error && <span className="small error-text">{c.error}</span>}
