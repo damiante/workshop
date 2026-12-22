@@ -1,9 +1,9 @@
-import type { AgentClassView, AgentName, Billing } from './api-types.ts';
+import type { AgentClassView, AgentName, AgentProfile, Billing, PipelineShape } from './api-types.ts';
 import { clearAlert, raiseAlert } from './alerts.ts';
 import { sha256 } from './crypto.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
-import { AGENT_INFO, AGENT_NAMES, DEFAULT_PROMPTS, protocolText, publishes, taskProtocolText } from './workflow/prompts.ts';
+import { AGENT_INFO, AGENT_NAMES, agentDefaults, isShared, protocolText, publishes, shapesOf, taskProtocolText } from './workflow/prompts.ts';
 
 export interface AgentRow {
   name: AgentName;
@@ -15,6 +15,10 @@ export interface AgentRow {
   prompt_base: string | null;
   /** sha256 of the default last raised as a prompt-default alert. */
   prompt_alerted: string | null;
+  /** The same three for the build shape, used only for the agents both shapes run. */
+  build_prompt: string | null;
+  build_prompt_base: string | null;
+  build_prompt_alerted: string | null;
   max_turns: number;
   timeout_min: number;
   /** The model and Claude Code version the instructions and limits were last reviewed for; null until the first Claude run. */
@@ -44,7 +48,30 @@ export function seedAgents() {
 
 export const getAgent = (name: AgentName) => one<AgentRow>('SELECT * FROM agent_classes WHERE name = ?', name)!;
 
-export const promptFor = (row: AgentRow) => row.prompt ?? DEFAULT_PROMPTS[row.name];
+/** Which of an agent's instructions a shape uses: only an agent both shapes run has a second set, for the build shape. */
+const profileShape = (name: AgentName, shape: PipelineShape): PipelineShape => (shape === 'build' && isShared(name) ? 'build' : 'staged');
+
+/** The customised instructions for a shape, and where they're stored. */
+function customOf(row: AgentRow, shape: PipelineShape) {
+  return profileShape(row.name, shape) === 'build'
+    ? { column: 'build_prompt', ref: `${row.name}:build`, prompt: row.build_prompt, base: row.build_prompt_base, alerted: row.build_prompt_alerted }
+    : { column: 'prompt', ref: row.name as string, prompt: row.prompt, base: row.prompt_base, alerted: row.prompt_alerted };
+}
+
+export const promptFor = (row: AgentRow, shape: PipelineShape) => customOf(row, shape).prompt ?? agentDefaults(row.name, shape).prompt;
+
+function profileOf(row: AgentRow, shape: PipelineShape): AgentProfile {
+  const { prompt, base } = customOf(row, shape);
+  const defaults = agentDefaults(row.name, shape);
+  return {
+    description: defaults.description,
+    prompt: prompt ?? defaults.prompt,
+    defaultPrompt: defaults.prompt,
+    customised: prompt !== null,
+    defaultBefore: prompt !== null && base !== null && base !== defaults.prompt ? base : null,
+    defaultUnknown: prompt !== null && base === null,
+  };
+}
 
 /** The newest Claude Code version seen on each agent's runs. */
 function latestVersions() {
@@ -68,15 +95,12 @@ export function agentViews(): AgentClassView[] {
     return {
       name,
       label: AGENT_INFO[name].label,
-      description: AGENT_INFO[name].description,
+      ...profileOf(row, 'staged'),
+      shapes: shapesOf(name),
+      build: isShared(name) ? profileOf(row, 'build') : null,
       model: row.model,
       effort: row.effort,
       billing: row.billing,
-      prompt: promptFor(row),
-      defaultPrompt: DEFAULT_PROMPTS[name],
-      customised: row.prompt !== null,
-      defaultBefore: row.prompt !== null && row.prompt_base !== null && row.prompt_base !== DEFAULT_PROMPTS[name] ? row.prompt_base : null,
-      defaultUnknown: row.prompt !== null && row.prompt_base === null,
       protocol:
         name === 'task'
           ? taskProtocolText({ branch: 'workshop/task-<id>-<title>', base: '<default branch>', publishes: true, budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } })
@@ -91,16 +115,19 @@ export function agentViews(): AgentClassView[] {
   });
 }
 
-export function updateAgent(name: AgentName, patch: Partial<Omit<AgentClassView, 'name'>>) {
+/** `shape` says which instructions `patch.prompt` replaces, for an agent both shapes run. The other settings apply to both. */
+export function updateAgent(name: AgentName, patch: Partial<Omit<AgentClassView, 'name'>>, shape: PipelineShape = 'staged') {
   const row = getAgent(name);
+  const custom = customOf(row, shape);
+  const fallback = agentDefaults(name, shape).prompt;
   // A prompt identical to the default (or empty) means "use the default", so future default improvements apply.
-  const prompt = patch.prompt === undefined ? row.prompt : !patch.prompt.trim() || patch.prompt === DEFAULT_PROMPTS[name] ? null : patch.prompt;
+  const prompt = patch.prompt === undefined ? custom.prompt : !patch.prompt.trim() || patch.prompt === fallback ? null : patch.prompt;
   // Editing the prompt records the default it now starts from. A save that only changes other fields
   // (the form always sends the prompt) keeps the base, so it can't hide an out-of-date flag.
-  const base = prompt === null ? null : prompt !== row.prompt ? DEFAULT_PROMPTS[name] : row.prompt_base;
-  if (base !== row.prompt_base) clearAlert('prompt-default', name);
+  const base = prompt === null ? null : prompt !== custom.prompt ? fallback : custom.base;
+  if (base !== custom.base) clearAlert('prompt-default', custom.ref);
   run(
-    'UPDATE agent_classes SET model = ?, effort = ?, billing = ?, prompt = ?, prompt_base = ?, max_turns = ?, timeout_min = ? WHERE name = ?',
+    `UPDATE agent_classes SET model = ?, effort = ?, billing = ?, ${custom.column} = ?, ${custom.column}_base = ?, max_turns = ?, timeout_min = ? WHERE name = ?`,
     patch.model !== undefined ? patch.model : row.model,
     patch.effort !== undefined ? patch.effort : row.effort,
     patch.billing ?? row.billing,
@@ -114,9 +141,10 @@ export function updateAgent(name: AgentName, patch: Partial<Omit<AgentClassView,
 }
 
 /** Records that a customised prompt was checked against today's default, without changing it. */
-export function acceptDefault(name: AgentName) {
-  run('UPDATE agent_classes SET prompt_base = ? WHERE name = ? AND prompt IS NOT NULL', DEFAULT_PROMPTS[name], name);
-  clearAlert('prompt-default', name);
+export function acceptDefault(name: AgentName, shape: PipelineShape = 'staged') {
+  const { column, ref } = customOf(getAgent(name), shape);
+  run(`UPDATE agent_classes SET ${column}_base = ? WHERE name = ? AND ${column} IS NOT NULL`, agentDefaults(name, shape).prompt, name);
+  clearAlert('prompt-default', ref);
   publish('agents');
 }
 
@@ -151,11 +179,16 @@ export function markReviewed(name: AgentName) {
 
 /** Raises one alert per default change for customised prompts based on an older default. Defaults only change on upgrade, so boot is enough. */
 export function checkPromptDefaults() {
-  for (const row of all<AgentRow>('SELECT * FROM agent_classes WHERE prompt IS NOT NULL AND prompt_base IS NOT NULL')) {
-    const current = DEFAULT_PROMPTS[row.name];
-    if (!current || row.prompt_base === current || row.prompt_alerted === sha256(current)) continue;
-    raiseAlert('warning', 'prompt-default', `Workshop's default instructions for ${AGENT_INFO[row.name].label} have changed since you customised them. Compare them on the Agents page.`, row.name);
-    run('UPDATE agent_classes SET prompt_alerted = ? WHERE name = ?', sha256(current), row.name);
+  for (const row of all<AgentRow>('SELECT * FROM agent_classes')) {
+    if (!AGENT_NAMES.includes(row.name)) continue;
+    for (const shape of isShared(row.name) ? shapesOf(row.name) : (['staged'] as const)) {
+      const { column, ref, prompt, base, alerted } = customOf(row, shape);
+      const current = agentDefaults(row.name, shape).prompt;
+      if (prompt === null || base === null || base === current || alerted === sha256(current)) continue;
+      const where = shape === 'build' ? ' in the Build pipeline shape' : '';
+      raiseAlert('warning', 'prompt-default', `Workshop's default instructions for ${AGENT_INFO[row.name].label}${where} have changed since you customised them. Compare them on the Agents page.`, ref);
+      run(`UPDATE agent_classes SET ${column}_alerted = ? WHERE name = ?`, sha256(current), row.name);
+    }
   }
 }
 

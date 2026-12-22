@@ -32,6 +32,11 @@ describe('repoChanges', () => {
     expect(repoChanges({ ...repo, designAdversary: 'label' }, { ...draft, designAdversary: 'label' })).toEqual({});
   });
 
+  it("doesn't send a design adversary edit the build shape hides (#254)", () => {
+    expect(repoChanges(repo, { ...draft, pipelineShape: 'build', designAdversary: 'off' })).toEqual({ pipelineShape: 'build' });
+    expect(repoChanges({ ...repo, pipelineShape: 'build' }, { ...draft, designAdversary: 'off' })).toEqual({ pipelineShape: 'staged', designAdversary: 'off' });
+  });
+
   it('sends whose tickets only when it changed', () => {
     expect(repoChanges(repo, { ...draft, authors: 'any' })).toEqual({ authors: 'any' });
     expect(repoChanges(repo, { ...draft, authors: 'selected', selectedAuthors: ['a', 'b'] })).toEqual({ authors: 'selected', selectedAuthors: ['a', 'b'] });

@@ -530,6 +530,15 @@ export const MIGRATIONS = [
   UPDATE connections SET five_hour_stop = MAX(five_hour_max, MIN(95, five_hour_max + 10)), five_hour_max = MAX(0, five_hour_max - 5)
     WHERE five_hour_max > 0 AND five_hour_max < 100;
   `,
+  // #254: instructions per pipeline shape for the agents both shapes run. `prompt*` stay the staged ones (or the agent's only ones);
+  // `build_prompt*` are used in the build shape. A customised prompt is copied, so upgrading changes no agent's instructions.
+  `
+  ALTER TABLE agent_classes ADD COLUMN build_prompt TEXT;
+  ALTER TABLE agent_classes ADD COLUMN build_prompt_base TEXT;
+  ALTER TABLE agent_classes ADD COLUMN build_prompt_alerted TEXT;
+  UPDATE agent_classes SET build_prompt = prompt, build_prompt_base = prompt_base, build_prompt_alerted = prompt_alerted
+    WHERE name IN ('classifier', 'code-review', 'merge');
+  `,
 ];
 
 export let db: DatabaseSync;

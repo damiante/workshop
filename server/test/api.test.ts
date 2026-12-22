@@ -228,6 +228,66 @@ describe('authenticated API', () => {
     run("UPDATE agent_classes SET prompt = NULL, prompt_base = NULL, prompt_alerted = NULL WHERE name = 'design'");
   });
 
+  describe('instructions per pipeline shape (#254)', () => {
+    const agent = async (name: string) => (await request(app).get('/api/agents').set('cookie', cookie)).body.find((a: { name: string }) => a.name === name);
+    const put = (name: string, body: object) => request(app).put(`/api/agents/${name}`).set('cookie', cookie).send(body);
+    const accept = (name: string, body?: object) => request(app).post(`/api/agents/${name}/accept-default`).set('cookie', cookie).send(body);
+    const stored = one<Record<string, null>>("SELECT * FROM agent_classes WHERE name = 'classifier'");
+    afterAll(() => {
+      run("UPDATE agent_classes SET prompt = NULL, prompt_base = NULL, prompt_alerted = NULL, build_prompt = NULL, build_prompt_base = NULL, build_prompt_alerted = NULL WHERE name = 'classifier'");
+      run("UPDATE agent_classes SET model = ? WHERE name = 'classifier'", stored?.model ?? null);
+      run("DELETE FROM alerts WHERE kind = 'prompt-default'");
+    });
+
+    it('says which shapes run each agent, with a build profile only for the shared ones', async () => {
+      expect(await agent('classifier')).toMatchObject({ shapes: ['staged', 'build'], build: { customised: false } });
+      const { description, defaultPrompt, build } = await agent('classifier');
+      expect(build.description).not.toBe(description);
+      expect(build.defaultPrompt).not.toBe(defaultPrompt);
+      expect(await agent('design')).toMatchObject({ shapes: ['staged'], build: null });
+      expect(await agent('build')).toMatchObject({ shapes: ['build'], build: null });
+      expect(await agent('task')).toMatchObject({ shapes: [], build: null });
+    });
+
+    it('saves and resets one shape without touching the other, and shares the other settings', async () => {
+      await put('classifier', { prompt: 'Staged one.', shape: 'staged' });
+      const saved = (await put('classifier', { prompt: 'Build one.', model: 'claude-opus-5-5', shape: 'build' })).body;
+      expect(saved).toMatchObject({ prompt: 'Staged one.', customised: true, model: 'claude-opus-5-5', build: { prompt: 'Build one.', customised: true, defaultBefore: null, defaultUnknown: false } });
+      // Without a shape, it's the agent's own prompt.
+      expect((await put('classifier', { prompt: 'Staged two.' })).body).toMatchObject({ prompt: 'Staged two.', build: { prompt: 'Build one.' } });
+      const reset = (await put('classifier', { prompt: saved.build.defaultPrompt, shape: 'build' })).body;
+      expect(reset).toMatchObject({ prompt: 'Staged two.', customised: true, build: { customised: false } });
+      // The staged default is a customisation in the build shape.
+      expect((await put('classifier', { prompt: saved.defaultPrompt, shape: 'build' })).body.build.customised).toBe(true);
+    });
+
+    it('flags, alerts and dismisses a changed default for one shape', async () => {
+      const open = () => all<{ ref: string; message: string }>("SELECT ref, message FROM alerts WHERE kind = 'prompt-default' AND ack_at IS NULL AND ref LIKE 'classifier%'");
+      await put('classifier', { prompt: 'Staged one.' });
+      await put('classifier', { prompt: 'Build one.', shape: 'build' });
+      run("UPDATE agent_classes SET build_prompt_base = 'Old default.' WHERE name = 'classifier'");
+      checkPromptDefaults();
+      checkPromptDefaults();
+      expect(open()).toEqual([{ ref: 'classifier:build', message: expect.stringContaining('Classifier in the Build pipeline shape') }]);
+      expect(await agent('classifier')).toMatchObject({ defaultBefore: null, build: { defaultBefore: 'Old default.' } });
+      await accept('classifier');
+      expect(open()).toHaveLength(1);
+      expect((await accept('classifier', { shape: 'build' })).body.build).toMatchObject({ prompt: 'Build one.', defaultBefore: null });
+      expect(open()).toHaveLength(0);
+    });
+
+    it("refuses a shape the agent isn't part of", async () => {
+      const wrong = await put('design', { prompt: 'x', shape: 'build' });
+      expect(wrong.status).toBe(400);
+      expect(wrong.body.error).toBe('Shape must be staged for this agent.');
+      expect((await put('classifier', { shape: 'tasks' })).body.error).toBe('Shape must be staged or build for this agent.');
+      expect((await accept('task', { shape: 'staged' })).status).toBe(400);
+      expect((await agent('design')).customised).toBe(false);
+      expect((await put('build', { prompt: 'Mine.', shape: 'build' })).body).toMatchObject({ prompt: 'Mine.', customised: true });
+      expect((await put('build', { prompt: '', shape: 'build' })).body.customised).toBe(false);
+    });
+  });
+
   it('refuses to accept the default for an unknown agent', async () => {
     const res = await request(app).post('/api/agents/nobody/accept-default').set('cookie', cookie);
     expect(res.status).toBe(404);

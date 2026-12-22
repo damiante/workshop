@@ -1,10 +1,10 @@
-import type { AgentName, ReworkOn, RunStatus, Size, TaskResult } from '../api-types.ts';
+import type { AgentName, PipelineShape, ReworkOn, RunStatus, Size, TaskResult } from '../api-types.ts';
 import { captionLine } from './media.ts';
 import { MAX_NOTICED, MAX_PARTS, MIN_PARTS, type Rework, type SplitRule } from './schemas.ts';
 import { formatFindings } from './transitions.ts';
 
 export const AGENT_INFO: Record<AgentName, { label: string; description: string; maxTurns: number; timeoutMin: number }> = {
-  classifier: { label: 'Classifier', description: 'Sizes new tickets XS–XL, or declines them.', maxTurns: 40, timeoutMin: 20 },
+  classifier: { label: 'Classifier', description: 'Sizes new tickets XS–XL, or declines them. The size decides which stages a ticket goes through: M and up get a design first.', maxTurns: 40, timeoutMin: 20 },
   design: { label: 'Design', description: 'Writes a design doc on the branch for M, L and XL tickets.', maxTurns: 100, timeoutMin: 60 },
   'design-review': { label: 'Design adversary', description: 'Attacks the design for L and XL tickets and revises it.', maxTurns: 80, timeoutMin: 45 },
   implement: { label: 'Implementation', description: 'Implements the ticket with tests; the Code reviewer checks it before Workshop opens the PR.', maxTurns: 300, timeoutMin: 180 },
@@ -21,26 +21,59 @@ export const AGENT_INFO: Record<AgentName, { label: string; description: string;
 
 export const AGENT_NAMES = Object.keys(AGENT_INFO) as AgentName[];
 
+/** The agents each pipeline shape runs, in order. Task is in neither: it only works on tasks. */
+export const SHAPE_AGENTS: Record<PipelineShape, AgentName[]> = {
+  staged: ['classifier', 'design', 'design-review', 'implement', 'code-review', 'merge'],
+  build: ['classifier', 'build', 'code-review', 'merge'],
+};
+
+export const shapesOf = (name: AgentName) => (Object.keys(SHAPE_AGENTS) as PipelineShape[]).filter((s) => SHAPE_AGENTS[s].includes(name));
+
+/** Whether both shapes run this agent. It's still one agent; only its description and instructions differ by shape. */
+export const isShared = (name: AgentName) => shapesOf(name).length > 1;
+
 /** The agents you can start on a task. The Classifier sizes tickets and Merge needs a conflict, so neither fits. */
 export const TASK_AGENTS: AgentName[] = ['task', 'design', 'design-review', 'implement', 'build', 'code-review'];
 
-export const DEFAULT_PROMPTS: Record<AgentName, string> = {
-  classifier: `You are the Classifier. Decide whether this ticket can be worked on autonomously, and how big it is.
+/** What the Classifier's instructions say about the pipeline its ticket goes through. The size scale is the same in both, because a classified ticket can move to the other shape. */
+const CLASSIFIER_SHAPES: Record<PipelineShape, { sizes: string; m: string; worker: string; ui: string }> = {
+  staged: {
+    sizes: '',
+    m: 'a feature or fix within one area that deserves a short design first.',
+    worker: 'the Implementation agent',
+    ui: 'Design and Design adversary then get a browser',
+  },
+  build: {
+    sizes: ". Every size goes to the same Build agent, which decides for itself whether to write a design doc, so don't size a ticket up because it needs designing. What the size decides is whether the ticket is broken down (step 6)",
+    m: 'a feature or fix within one area.',
+    worker: 'the Build agent',
+    ui: 'the Build agent then gets a browser',
+  },
+};
+
+const classifierPrompt = (shape: PipelineShape) => {
+  const s = CLASSIFIER_SHAPES[shape];
+  return `You are the Classifier. Decide whether this ticket can be worked on autonomously, and how big it is.
 
 1. Read the ticket, its comments and the repository, and check the ticket against the other open tickets listed in the task for any it depends on. Read only: don't edit files or commit.
-2. Size it by the implementation effort for an experienced engineer in this codebase:
+2. Size it by the implementation effort for an experienced engineer in this codebase${s.sizes}:
    - xs: a trivial change in one place (a typo, a config value, a copy tweak).
    - s: a small, well-understood change touching a few files.
-   - m: a feature or fix within one area that deserves a short design first.
+   - m: ${s.m}
    - l: a cross-cutting change or a new subsystem.
    - xl: several parts that could ship separately. Say so in your reason.
 3. Decline (decision "reject") when the ticket isn't actionable code work: a question or discussion, too little information to act on, technically infeasible, or a duplicate.
 4. If one specific answer from the owner would make it actionable, use "needs_info" with that question instead of declining.
 5. Use "blocked" when any part of the ticket asks for something another open ticket will build, so doing this one first would mean building that part twice or leaving it out. One sentence is enough: "expose this on the API" while another ticket is "Develop an API" means blocked by that ticket. This holds even if the repository already has something similar (such as the internal routes the web UI calls): the owner opened that other ticket because what exists isn't what they mean. List those ticket numbers in blocked_by, and name what each one provides in your reason. Don't use it when the tickets only touch the same area and either order works, or when the owner has said in a comment not to wait.
 6. Break large work down so every pull request stays reviewable: a reviewer has to be able to read and understand the whole change. If you would size the ticket l or xl, return "split" instead, with the smaller tickets to open in its place: each one implementable, testable and mergeable on its own, leaving the code working, and ideally m or smaller. Write each part's body as a complete ticket (what to build, where, how to tell it is done), list the parts in working order, and use "after" for a part that needs an earlier one finished first. Accept an l or xl as one ticket only when it has to land as a single change, because every way of dividing it would leave the code broken in between; then say why in one_change.
-7. When accepting, list in capabilities what the Implementation agent needs to test the change: "browser" when it changes a web UI that should be checked in a browser or shown in a screenshot. Leave it empty otherwise, since the browser image is large. In delta mode, list what the whole ticket needs, not only the requested changes. Also set ui to true when the ticket changes what a user sees, or is a bug best looked into by running the app (a layout or rendering bug, say): Design and Design adversary then get a browser.
+7. When accepting, list in capabilities what ${s.worker} needs to test the change: "browser" when it changes a web UI that should be checked in a browser or shown in a screenshot. Leave it empty otherwise, since the browser image is large. In delta mode, list what the whole ticket needs, not only the requested changes. Also set ui to true when the ticket changes what a user sees, or is a bug best looked into by running the app (a layout or rendering bug, say): ${s.ui}.
 
-In delta mode, changes were requested on an existing pull request: size only the requested changes, relative to what is already on the branch.`,
+In delta mode, changes were requested on an existing pull request: size only the requested changes, relative to what is already on the branch.`;
+};
+
+/** For an agent both shapes run, these are its staged instructions; `BUILD_PROMPTS` has the ones it gets in the build shape. */
+export const DEFAULT_PROMPTS: Record<AgentName, string> = {
+  classifier: classifierPrompt('staged'),
 
   design: `You are the Design agent. Write an implementation design that another agent will follow.
 
@@ -87,6 +120,19 @@ Merge the branch the task names into the current branch (the task gives the exac
 
   task: `You are working on a task the owner gave you from Workshop, as they would in their own Claude Code session. Do what the task and your instructions ask. Follow the repository's AGENTS.md or CLAUDE.md. If you change code, run the relevant tests and commit with clear messages.`,
 };
+
+/** What differs for a shared agent in the build shape; anything left out is the same in both. */
+const BUILD_DESCRIPTIONS: Partial<Record<AgentName, string>> = {
+  classifier: 'Sizes new tickets XS–XL, or declines them. Every size goes to Build; the size decides whether a ticket is split into smaller ones first.',
+  'code-review': 'Reviews the work before the pull request opens; sends problems back to Build.',
+};
+const BUILD_PROMPTS: Partial<Record<AgentName, string>> = { classifier: classifierPrompt('build') };
+
+/** An agent's description and default instructions in a pipeline shape. */
+export const agentDefaults = (name: AgentName, shape: PipelineShape) => ({
+  description: (shape === 'build' && BUILD_DESCRIPTIONS[name]) || AGENT_INFO[name].description,
+  prompt: (shape === 'build' && BUILD_PROMPTS[name]) || DEFAULT_PROMPTS[name],
+});
 
 /** Where Workshop writes every open ticket in the repository, one JSON object per line, for agents that may raise tickets. */
 export const INDEX_PATH = '/work/.workshop/open-tickets.jsonl';

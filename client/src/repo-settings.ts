@@ -13,7 +13,8 @@ export function repoChanges(repo: Pick<RepoView, 'selection' | 'priority' | 'ima
   if (draft.pushToDefault !== repo.pushToDefault) body.pushToDefault = draft.pushToDefault;
   if (draft.reworkOn !== repo.reworkOn) body.reworkOn = draft.reworkOn;
   if (draft.pipelineShape !== repo.pipelineShape) body.pipelineShape = draft.pipelineShape;
-  if (draft.designAdversary !== repo.designAdversary) body.designAdversary = draft.designAdversary;
+  // Only Staged has a Design adversary, so the form hides the setting otherwise and an edit made before that isn't saved.
+  if (draft.pipelineShape === 'staged' && draft.designAdversary !== repo.designAdversary) body.designAdversary = draft.designAdversary;
   if (draft.authors !== repo.authors) body.authors = draft.authors;
   if (draft.selectedAuthors.join(',') !== repo.selectedAuthors.join(',')) body.selectedAuthors = draft.selectedAuthors;
   return body;

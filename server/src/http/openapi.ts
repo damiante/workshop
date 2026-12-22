@@ -14,6 +14,15 @@ const nullable = (s: Schema): Schema => ({ oneOf: [s, { type: 'null' }] });
 const object = (properties: Record<string, Schema>, required = Object.keys(properties)): Schema => ({ type: 'object', properties, required });
 const enumOf = (...values: string[]): Schema => ({ type: 'string', enum: values });
 
+const agentProfile: Record<string, Schema> = {
+  description: str,
+  prompt: str,
+  defaultPrompt: str,
+  customised: bool,
+  defaultBefore: { ...nullable(str), description: 'The default the customised instructions were based on, when it differs from defaultPrompt' },
+  defaultUnknown: { ...bool, description: 'Customised before Workshop recorded which default they were based on' },
+};
+
 const schemas: Record<string, Schema> = {
   Error: object({ error: str }),
   Ok: object({ ok: bool }),
@@ -23,6 +32,7 @@ const schemas: Record<string, Schema> = {
   Stage: enumOf('design', 'design-review', 'implement', 'build', 'code-review', 'pr-review', 'merge', 'reclassify', 'reconcile'),
   Size: enumOf('xs', 's', 'm', 'l', 'xl'),
   AgentName: enumOf('classifier', 'design', 'design-review', 'implement', 'build', 'code-review', 'merge', 'task'),
+  PipelineShape: enumOf('staged', 'build'),
   RunStatus: enumOf('queued', 'starting', 'running', 'publishing', 'paused', 'succeeded', 'failed', 'cancelled', 'lost'),
   Settings: object({
     mode: ref('Mode'),
@@ -427,18 +437,16 @@ const schemas: Record<string, Schema> = {
     allowance: array(ref('AllowanceView')),
     openAlerts: int,
   }),
+  AgentProfile: object(agentProfile),
   AgentClassView: object({
     name: ref('AgentName'),
     label: str,
-    description: str,
+    ...agentProfile,
+    shapes: { ...array(ref('PipelineShape')), description: 'The pipeline shapes that run this agent; empty for Task' },
+    build: { ...nullable(ref('AgentProfile')), description: "The agent's description and instructions in the build shape, when both shapes run it; its own are then the staged ones" },
     model: nullable(str),
     effort: nullable(str),
     billing: ref('Billing'),
-    prompt: str,
-    defaultPrompt: str,
-    customised: bool,
-    defaultBefore: { ...nullable(str), description: 'The default the customised instructions were based on, when it differs from defaultPrompt' },
-    defaultUnknown: { ...bool, description: 'Customised before Workshop recorded which default they were based on' },
     protocol: str,
     maxTurns: int,
     timeoutMin: int,
@@ -467,6 +475,8 @@ interface Op {
   ok?: Schema;
   status?: string;
   body?: Schema;
+  /** The body can be left out. */
+  optionalBody?: boolean;
   errors?: number[];
   params?: string[];
   query?: Record<string, string>;
@@ -490,7 +500,7 @@ function operation(method: string, op: Op) {
       ...(op.params ?? []).map((name) => ({ name, in: 'path', required: true, schema: str })),
       ...Object.entries(op.query ?? {}).map(([name, description]) => ({ name, in: 'query', required: false, description, schema: str })),
     ],
-    ...(op.body ? { requestBody: { required: true, content: content(op.body) } } : {}),
+    ...(op.body ? { requestBody: { required: !op.optionalBody, content: content(op.body) } } : {}),
     responses,
   };
 }
@@ -543,10 +553,10 @@ const paths: Record<string, Record<string, Op>> = {
   },
   '/agents': { get: { summary: 'Agent classes and their model settings and prompts.', ok: array(ref('AgentClassView')) } },
   '/agents/{name}': {
-    put: { summary: 'Changes one agent class. Send only the fields to change.', params: ['name'], body: { type: 'object' }, ok: ref('AgentClassView'), errors: [400, 403, 404] },
+    put: { summary: 'Changes one agent class. Send only the fields to change. For an agent both pipeline shapes run, shape says which instructions prompt replaces (staged when left out); the other fields apply to both.', params: ['name'], body: { type: 'object' }, ok: ref('AgentClassView'), errors: [400, 403, 404] },
   },
   '/agents/{name}/accept-default': {
-    post: { summary: "Marks a customised agent's instructions as checked against the current default, which clears the out-of-date flag.", params: ['name'], ok: ref('AgentClassView'), errors: [403, 404] },
+    post: { summary: "Marks a customised agent's instructions as checked against the current default, which clears the out-of-date flag. For an agent both pipeline shapes run, send shape to say which instructions (staged when left out).", params: ['name'], body: object({ shape: ref('PipelineShape') }, []), optionalBody: true, ok: ref('AgentClassView'), errors: [400, 403, 404] },
   },
   '/agents/{name}/mark-reviewed': {
     post: { summary: "Records the agent's configured model and the Claude Code version its latest run used as reviewed, which clears the drift flag and its alert.", params: ['name'], ok: ref('AgentClassView'), errors: [403, 404] },

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { addNeeds, agentSize, applyEdits, branchFor, describeStep, labelDiff, imageFor, label, nextStep, parseLabels, shapeSwitchStage, stageAfterClassify, stateEdits } from '../src/workflow/labels.ts';
 import { parseResult, schemaFor, taskSchemaFor, type ClassifierResult, type Finding, type Rescue } from '../src/workflow/schemas.ts';
 import { effectiveFindings, followUpBody, MAX_FINDINGS_SHOWN, MAX_REWORKS, planTransition, reviewSection, stageForRework, type PlanContext } from '../src/workflow/transitions.ts';
-import { budgetText, capabilitiesOf, continueText, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
+import { AGENT_NAMES, agentDefaults, budgetText, capabilitiesOf, continueText, DEFAULT_PROMPTS, environmentText, INDEX_PATH, MAX_TASK_HISTORY, protocolText, SEARCH_INDEX, taskPrompt, taskProtocolText, taskRunPrompt, type TaskHistoryItem, type TaskRunContext } from '../src/workflow/prompts.ts';
 import { limitWaitMs, nextWriteAt, PER_HOUR, PER_MINUTE, planBatch } from '../src/workflow/batch.ts';
 import type { BatchTicket } from '../src/api-types.ts';
 import { isDuplicate, keywords, similarity } from '../src/workflow/similar.ts';
@@ -1502,6 +1502,37 @@ describe('budget text', () => {
     for (const text of [protocolText({ branch: 'b', base: 'main', budget: { ...budget, usd: 5 } }), taskProtocolText({ branch: 'b', base: 'main', publishes: true, budget: { ...budget, usd: 5 } })]) {
       expect(text).toContain('a cost cap of $5 for this run');
     }
+  });
+});
+
+describe("an agent's instructions in each pipeline shape (#254)", () => {
+  const { prompt: staged } = agentDefaults('classifier', 'staged');
+  const { prompt: build } = agentDefaults('classifier', 'build');
+
+  it('gives the Classifier rules that fit the pipeline', () => {
+    expect(staged).toBe(DEFAULT_PROMPTS.classifier);
+    expect(staged).toContain('for an experienced engineer in this codebase:\n');
+    expect(staged).toContain('- m: a feature or fix within one area that deserves a short design first.');
+    expect(staged).not.toContain('Build agent');
+    expect(build).toContain('Every size goes to the same Build agent');
+    expect(build).toContain('- m: a feature or fix within one area.\n');
+    expect(build).toContain('the Build agent then gets a browser.');
+    expect(build).not.toMatch(/Implementation agent|Design adversary|short design first/);
+  });
+
+  // A classified ticket moves to the other shape without being classified again, so a size has to mean the same in both.
+  it('keeps the same sizes in both', () => {
+    const sizes = (text: string) => text.match(/^   - (xs|s|m|l|xl): .*$/gm)!.map((l) => l.replace(' that deserves a short design first', ''));
+    expect(sizes(build)).toHaveLength(5);
+    expect(sizes(build)).toEqual(sizes(staged));
+  });
+
+  it('differs only for agents both shapes run', () => {
+    for (const name of AGENT_NAMES.filter((n) => !['classifier', 'code-review', 'merge'].includes(n))) {
+      expect(agentDefaults(name, 'build')).toEqual(agentDefaults(name, 'staged'));
+    }
+    expect(agentDefaults('code-review', 'build').description).toContain('back to Build');
+    expect(agentDefaults('code-review', 'build').prompt).toBe(DEFAULT_PROMPTS['code-review']);
   });
 });
 

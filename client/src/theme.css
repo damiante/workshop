@@ -367,6 +367,15 @@ thead th {
 .table-wrap {
   overflow-x: auto;
 }
+/* An agent's panel, linked from the pipeline table above it. */
+.agent {
+  scroll-margin-top: 76px; /* clear of the sticky top bar */
+}
+@media (max-width: 760px) {
+  .agent {
+    scroll-margin-top: 120px;
+  }
+}
 /* The lifetime usage tables share column widths so their columns line up. */
 .spend-table {
   table-layout: fixed;
