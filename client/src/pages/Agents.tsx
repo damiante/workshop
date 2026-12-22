@@ -128,7 +128,7 @@ function AgentForm({ agent, models, tab }: { agent: AgentClassView; models: Mode
           </label>
         </div>
         {agent.build && other && (
-          <span className="help">
+          <span className="small muted">
             {agent.label} also runs in the {SHAPE_LABEL[other]} pipeline. The settings above apply to both; the instructions below are only for {SHAPE_LABEL[tab as PipelineShape]}.
           </span>
         )}
@@ -172,7 +172,7 @@ function Pipeline({ shape, agents, models, repos }: { shape: PipelineShape; agen
           <thead>
             <tr>
               <th>Agent</th>
-              <th>Runs on</th>
+              <th>When it runs</th>
               <th>Model</th>
             </tr>
           </thead>
@@ -222,7 +222,7 @@ export function Agents() {
           </div>
           {tab === 'tasks' ? (
             <p className="muted">
-              Tasks run outside the pipelines. You can start the Task agent on one, or any pipeline agent except Classifier and Merge, which then follows its instructions for the repository's pipeline shape.
+              Tasks run outside the pipelines. You can start the Task agent on one, or any pipeline agent except Classifier and Merge. An agent with instructions for each pipeline shape uses the ones for the repository's.
             </p>
           ) : (
             <Pipeline shape={tab} agents={agents.filter((a) => inTab(a, tab))} models={models ?? []} repos={repos} />
