@@ -1,9 +1,10 @@
-import type { AllowanceView, ApiCapView, Burndown, BurndownWeek, HostSchedule, Limits, UsageWindow } from './api-types.ts';
+import type { AllowanceView, ApiCapView, AutoStart, Burndown, BurndownWeek, HostSchedule, Limits, UsageWindow } from './api-types.ts';
 import { burndownCeiling, heldHours, learnRates, nextMargin, SAME_WINDOW_MS, WEEK_HOURS, type Rates, type Reading } from './burndown.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
 import { getConnection, hasApiKey, hasSubscription, listConnections, setBurndownMargin } from './providers/index.ts';
 import { getSettings } from './settings.ts';
+import { hoursLeft, pointsPerAgentHour, startLimit, type AgentUse } from './start-limit.ts';
 
 /** What a new connection starts with, and what a run judges by when its connection is gone. */
 export const DEFAULT_LIMITS: Limits = { fiveHour: 70, fiveHourStop: 85, weekly: 80 };
@@ -19,7 +20,7 @@ interface SampleRow {
 
 const window = (pct: number | null, resetsAt: number | null): UsageWindow | null => (pct === null ? null : { pct, resetsAt });
 
-export function allowanceOf(connectionId: number, name = '', limits?: Limits): AllowanceView {
+export function allowanceOf(connectionId: number, name = ''): AllowanceView {
   const probe = one<SampleRow>("SELECT * FROM allowance_samples WHERE connection_id = ? AND source = 'probe' ORDER BY ts DESC, rowid DESC LIMIT 1", connectionId);
   const block = one<{ blocked_until: number }>(
     "SELECT blocked_until FROM allowance_samples WHERE connection_id = ? AND source = 'limit' ORDER BY ts DESC LIMIT 1",
@@ -27,18 +28,31 @@ export function allowanceOf(connectionId: number, name = '', limits?: Limits): A
   );
   const tokensSince = (ms: number) =>
     one<{ n: number | null }>('SELECT SUM(input_tokens + output_tokens) AS n FROM spend WHERE connection_id = ? AND ts >= ?', connectionId, Date.now() - ms)?.n ?? 0;
+  const conn = getConnection(connectionId);
+  const set = conn?.limits ?? DEFAULT_LIMITS;
+  const fiveHour = probe ? window(probe.five_hour, probe.five_hour_resets) : null;
+  const autoStart = conn?.fiveHourAuto ? autoStartOf(connectionId, set, fiveHour) : null;
+  const limits = autoStart ? { ...set, fiveHour: Math.max(0, autoStart.limit) } : set;
   return {
     connectionId,
     connectionName: name,
-    fiveHour: probe ? window(probe.five_hour, probe.five_hour_resets) : null,
+    fiveHour,
     sevenDay: probe ? window(probe.seven_day, probe.seven_day_resets) : null,
     sampledAt: probe?.ts ?? null,
     blockedUntil: block && block.blocked_until > Date.now() ? block.blocked_until : null,
     unknown: Boolean(probe) && probe!.five_hour === null && probe!.seven_day === null,
     tokens: { fiveHour: tokensSince(5 * 3600_000), sevenDay: tokensSince(7 * 86400_000) },
-    limits: limits ?? getConnection(connectionId)?.limits ?? DEFAULT_LIMITS,
-    burndown: burndownOf(connectionId, limits),
+    limits,
+    autoStart,
+    burndown: burndownOf(connectionId),
   };
+}
+
+/** The 5-hour start limit for the agents running now. The count is live, so each launch lowers it for the next. */
+function autoStartOf(connectionId: number, set: Limits, fiveHour: UsageWindow | null): AutoStart {
+  const now = Date.now();
+  const running = one<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE model_connection_id = ? AND billing = 'subscription' AND status IN ('starting', 'running')", connectionId)!.n;
+  return { ...startLimit({ stop: set.fiveHourStop, running, use: agentUseOf(connectionId, now), resetsAt: fiveHour?.resetsAt ?? null, now }), fixed: set.fiveHour };
 }
 
 const HOUR = 3600_000;
@@ -50,6 +64,7 @@ const RATES_TTL_MS = 10 * 60_000;
 const BURNDOWN_TTL_MS = 60_000;
 
 const ratesCache = new Map<number, { at: number; rates: Rates }>();
+const useCache = new Map<number, { at: number; use: AgentUse }>();
 const burndownCache = new Map<number, { at: number; fiveHourLimit: number; value: Burndown }>();
 
 /** Clears the cached burndown of one connection, or of all; the rates stay cached. */
@@ -61,6 +76,7 @@ export function forgetBurndown(connectionId?: number) {
 /** Clears the cached rates as well: for tests that rewrite readings. */
 export function forgetRates() {
   ratesCache.clear();
+  useCache.clear();
   burndownCache.clear();
 }
 
@@ -83,6 +99,21 @@ function ratesOf(connectionId: number, now: number): Rates {
   return rates;
 }
 
+/** What this subscription's agents use, from its readings, and how long runs on any subscription last. */
+function agentUseOf(connectionId: number, now: number): AgentUse {
+  const hit = useCache.get(connectionId);
+  if (hit && fresh(hit.at, now, RATES_TTL_MS)) return hit.use;
+  // A run cancelled while paused ended when it paused. One that paused before paused_ms was recorded can't be timed.
+  const lengths = all<{ ms: number }>(
+    `SELECT COALESCE(paused_at, ended_at) - started_at - paused_ms AS ms FROM runs
+     WHERE billing = 'subscription' AND ended_at >= ? AND NOT (resumes > continuations AND paused_ms = 0)`,
+    now - LEARN_MS,
+  );
+  const use = { pointsPerHour: pointsPerAgentHour(readings(connectionId, now - LEARN_MS)), hoursLeft: hoursLeft(lengths.map((r) => Math.max(0, r.ms) / HOUR)) };
+  useCache.set(connectionId, { at: now, use });
+  return use;
+}
+
 /** The latest reading's weekly reset, or null without a weekly reading. */
 const latestWeeklyReset = (connectionId: number) =>
   one<{ r: number | null; w: number | null }>(
@@ -91,10 +122,11 @@ const latestWeeklyReset = (connectionId: number) =>
   );
 
 /** A subscription's weekly burndown now. Cached for a minute: in that time the line moves less than 0.1 points. */
-export function burndownOf(connectionId: number, limits?: Limits): Burndown {
+export function burndownOf(connectionId: number): Burndown {
   const now = Date.now();
   const conn = getConnection(connectionId);
-  const fiveHourLimit = limits?.fiveHour ?? conn?.limits.fiveHour ?? DEFAULT_LIMITS.fiveHour;
+  const set = conn?.limits ?? DEFAULT_LIMITS;
+  const fiveHourLimit = conn?.fiveHourAuto ? set.fiveHourStop : set.fiveHour;
   const enabled = Boolean(conn?.burndown);
   const hit = burndownCache.get(connectionId);
   if (hit && hit.fiveHourLimit === fiveHourLimit && hit.value.enabled === enabled && fresh(hit.at, now, BURNDOWN_TTL_MS)) return hit.value;
@@ -209,7 +241,7 @@ export function burndownWeeks(connectionId: number, n = 8): BurndownWeek[] {
 export function allowanceViews(): AllowanceView[] {
   return listConnections('model')
     .filter(hasSubscription)
-    .map((c) => allowanceOf(c.id, c.name, c.limits));
+    .map((c) => allowanceOf(c.id, c.name));
 }
 
 /**

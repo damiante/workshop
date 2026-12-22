@@ -9,7 +9,7 @@ const ALLOWANCE_MAX_AGE_MS = 10 * 60_000;
 type Time = (ms: number) => string;
 
 /** One sentence about where a subscription window is heading. */
-function windowLine(name: string, a: AllowanceHistory, p: WindowProjection | null, limit: number, now: number, time: Time, what = `your ${limit}% limit`): string {
+function windowLine(name: string, a: AllowanceHistory, p: WindowProjection | null, now: number, time: Time, what: string): string {
   if (!p) return `${name}: ${a.sampledAt === null ? 'No current reading.' : 'No reading from this window since it last reset.'}`;
   const old = a.sampledAt !== null && now - a.sampledAt > ALLOWANCE_MAX_AGE_MS;
   const head = old ? `${name}, as of ${time(a.sampledAt!)}:` : `${name}:`;
@@ -26,12 +26,18 @@ function windowLine(name: string, a: AllowanceHistory, p: WindowProjection | nul
   return line;
 }
 
+/** The 5-hour window, measured against the pause limit when the start limit moves with the agents running, as the server projects it. */
+function fiveHourLine(a: AllowanceHistory, now: number, time: Time): string {
+  const what = a.autoStart ? `your ${a.limits.fiveHourStop}% pause limit` : `your ${a.limits.fiveHour}% start limit`;
+  return windowLine(`${a.connectionName}, 5-hour window`, a, a.fiveHour, now, time, what);
+}
+
 /** The weekly window, measured against the burndown's target when that is lower than your limit, as the server projects it. */
 function weeklyLine(a: AllowanceHistory, now: number, time: Time): string {
   const name = `${a.connectionName}, weekly window`;
   const b = a.burndown;
-  if (b?.enabled && b.target < a.limits.weekly) return windowLine(name, a, a.sevenDay, b.target, now, time, `the ${b.target}% burndown target`);
-  return windowLine(name, a, a.sevenDay, a.limits.weekly, now, time);
+  if (b?.enabled && b.target < a.limits.weekly) return windowLine(name, a, a.sevenDay, now, time, `the ${b.target}% burndown target`);
+  return windowLine(name, a, a.sevenDay, now, time, `your ${a.limits.weekly}% limit`);
 }
 
 function subscriptionLines(a: AllowanceHistory, now: number, time: Time): { key: string; text: string }[] {
@@ -39,7 +45,7 @@ function subscriptionLines(a: AllowanceHistory, now: number, time: Time): { key:
   if (a.blockedUntil) return [{ key: `${id}`, text: `${a.connectionName}: Claude reported a usage limit; resumes at ${time(a.blockedUntil)}.` }];
   if (a.unknown) return [{ key: `${id}`, text: `${a.connectionName}: Claude doesn't report this subscription's usage. See its burn rate above.` }];
   return [
-    { key: `${id}-5h`, text: windowLine(`${a.connectionName}, 5-hour window`, a, a.fiveHour, a.limits.fiveHour, now, time, `your ${a.limits.fiveHour}% start limit`) },
+    { key: `${id}-5h`, text: fiveHourLine(a, now, time) },
     { key: `${id}-7d`, text: weeklyLine(a, now, time) },
   ];
 }
@@ -187,7 +193,7 @@ export function burndownSummary(b: Burndown): string {
   if (b.workshopPerHour === null) text += `; not enough readings of agents running yet (${hours(b.basis.workshopHours)}).`;
   else {
     text += `; agents add about ${b.workshopPerHour.toFixed(1)}% an hour while running`;
-    text += b.duty === null ? '.' : `, ${Math.round(b.duty * 100)}% of the time under your 5-hour start limit.`;
+    text += b.duty === null ? '.' : `, ${Math.round(b.duty * 100)}% of the time under your 5-hour limit.`;
   }
   return text;
 }

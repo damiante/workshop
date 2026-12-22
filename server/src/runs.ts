@@ -46,6 +46,9 @@ export interface RunRow {
   pause_reason: PauseReason | null;
   /** While starting or running: when you asked it to pause at the next turn boundary. */
   pause_requested_at: number | null;
+  /** When it last paused, until it resumes, and how long it was paused before that. */
+  paused_at: number | null;
+  paused_ms: number;
   started_at: number;
   ended_at: number | null;
   image: string | null;

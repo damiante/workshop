@@ -404,7 +404,7 @@ function SubscriptionUsage({ allowance, now }: { allowance: AllowanceHistory[]; 
   return (
     <Panel title="Subscription usage">
       <div className="panel-body stack">
-        <p className="small muted">5-hour and weekly usage over the last 7 days, as Workshop read it. Gaps are times nothing was read. Dashed lines are your limits and, with the weekly burndown on, where it stands now.</p>
+        <p className="small muted">5-hour and weekly usage over the last 7 days, as Workshop read it. Gaps are times nothing was read. Dashed lines are your limits now, including the 5-hour start limit and weekly burndown line when Workshop works them out.</p>
         {allowance.map((a) => {
           const five = a.samples.flatMap((s): [number, number][] => (s.fiveHour === null ? [] : [[s.ts, s.fiveHour]]));
           const week = a.samples.flatMap((s): [number, number][] => (s.sevenDay === null ? [] : [[s.ts, s.sevenDay]]));
@@ -416,7 +416,7 @@ function SubscriptionUsage({ allowance, now }: { allowance: AllowanceHistory[]; 
             ...(b.enabled ? [{ name: 'Burndown (dotted)', color: SERIES_COLORS[3], points: line, dotted: true }] : []),
           ];
           const marks = [
-            { label: `5-hour start limit ${a.limits.fiveHour}%`, value: a.limits.fiveHour },
+            { label: `5-hour start limit ${a.limits.fiveHour}%${a.autoStart ? ' now' : ''}`, value: a.limits.fiveHour },
             { label: `5-hour pause limit ${a.limits.fiveHourStop}%`, value: a.limits.fiveHourStop },
             { label: `Weekly limit ${a.limits.weekly}%`, value: a.limits.weekly },
             ...(b.enabled && b.ceiling !== null ? [{ label: `Burndown ceiling ${Math.round(b.ceiling)}%`, value: b.ceiling }] : []),

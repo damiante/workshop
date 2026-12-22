@@ -128,7 +128,7 @@ export function Layout({ version }: { version: string }) {
                 </span>
               ) : a.sampledAt ? (
                 <>
-                  <Meter label="5-hour" window={a.fiveHour} threshold={a.limits.fiveHour} stop={a.limits.fiveHourStop} />
+                  <Meter label="5-hour" window={a.fiveHour} threshold={a.limits.fiveHour} stop={a.limits.fiveHourStop} auto={a.autoStart} />
                   <Meter label="Weekly" window={a.sevenDay} threshold={a.limits.weekly} burndown={a.burndown.enabled ? a.burndown.ceiling : null} target={a.burndown.target} />
                 </>
               ) : (

@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router';
 import { DAYS, ZONES, draftOf, scheduleBody, scheduleSummary, type ScheduleDraft } from '../host-schedule.ts';
 import type { AllowanceView, ApiCapView, ConnectionKind, ConnectionView, FieldDef, HostView, Installation, Limits, ProviderInfo, RepoAuthors, RepoView, PipelineShape, DesignAdversary, ReworkOn, TestResult, Usage } from '../../../server/src/api-types.ts';
 import { api, useApi } from '../api.ts';
-import { ErrorNote, Modal, Panel, Status } from '../components/ui.tsx';
+import { ErrorNote, Modal, Panel, startLimitReason, Status } from '../components/ui.tsx';
 import { money } from '../format.ts';
 import { repoChanges, type RepoDraft } from '../repo-settings.ts';
 
@@ -244,15 +244,18 @@ function LimitField({ label, help, value, max = 100, step = 1, onChange }: { lab
   );
 }
 
-/** One subscription's usage limits, and whether its weekly limit follows the burndown. */
+type LimitsDraft = Limits & { fiveHourAuto: boolean; burndown: boolean };
+
+/** One subscription's usage limits, whether its 5-hour start limit follows the agents running, and whether its weekly limit follows the burndown. */
 function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
-  const [draft, setDraft] = useState<(Limits & { burndown: boolean }) | null>(null);
+  const [draft, setDraft] = useState<LimitsDraft | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const current = draft ?? { ...a.limits, burndown: a.burndown.enabled };
+  const auto = a.autoStart;
+  const current = draft ?? { ...a.limits, fiveHour: auto ? Math.min(auto.fixed, a.limits.fiveHourStop) : a.limits.fiveHour, fiveHourAuto: auto !== null, burndown: a.burndown.enabled };
   const { ceiling, target } = a.burndown;
-  const edit = (patch: Partial<Limits & { burndown: boolean }>) => {
+  const edit = (patch: Partial<LimitsDraft>) => {
     setDraft({ ...current, ...patch });
     setSaved(false);
   };
@@ -261,7 +264,8 @@ function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
     setSaving(true);
     setError(null);
     try {
-      await api(`/usage/limits/${a.connectionId}`, { method: 'PUT', body: current });
+      const { fiveHour, ...rest } = current;
+      await api(`/usage/limits/${a.connectionId}`, { method: 'PUT', body: current.fiveHourAuto ? rest : { ...rest, fiveHour } });
       setDraft(null);
       setSaved(true);
     } catch (err) {
@@ -274,12 +278,14 @@ function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
     <form className="stack" style={{ gap: 8 }} onSubmit={save}>
       <strong className="small">Subscription limits</strong>
       <div className="fields">
-        <LimitField
-          label="5-hour start limit (%)"
-          help="No new agents start on this subscription above this. Agents already running carry on, so most can finish."
-          value={current.fiveHour}
-          onChange={(n) => edit({ fiveHour: n })}
-        />
+        {!current.fiveHourAuto && (
+          <LimitField
+            label="5-hour start limit (%)"
+            help="No new agents start on this subscription above this. Agents already running carry on, so most can finish."
+            value={current.fiveHour}
+            onChange={(n) => edit({ fiveHour: n })}
+          />
+        )}
         <LimitField
           label="5-hour pause limit (%)"
           help="Running agents pause after their current step above this, and resume once usage is back under the start limit. What's above it is left for your own use."
@@ -292,6 +298,17 @@ function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
           value={current.weekly}
           onChange={(n) => edit({ weekly: n })}
         />
+      </div>
+      <div className="stack" style={{ gap: 4 }}>
+        <label className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+          <input type="checkbox" checked={current.fiveHourAuto} onChange={(e) => edit({ fiveHourAuto: e.target.checked })} />
+          Work out the 5-hour start limit from the agents running
+        </label>
+        <span className="small muted">
+          Workshop stops starting agents early enough for the running ones to finish before the pause limit, going by how much this subscription's agents have been using. The more agents are
+          running, the earlier it stops.
+          {auto && (auto.limit < 0 ? ` Nothing new starts now, ${startLimitReason(auto)}.` : ` Now ${a.limits.fiveHour}%, ${startLimitReason(auto)}.`)}
+        </span>
       </div>
       <div className="stack" style={{ gap: 4 }}>
         <label className="row" style={{ gap: 6 }}>

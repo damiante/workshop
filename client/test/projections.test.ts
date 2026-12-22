@@ -13,6 +13,7 @@ const sub = (a: Partial<AllowanceHistory>): AllowanceHistory => ({
   connectionId: 1,
   connectionName: 'Claude-1',
   limits: { fiveHour: 70, fiveHourStop: 70, weekly: 80 },
+  autoStart: null,
   burndown: { enabled: false, ceiling: null, target: 97, otherPerHour: 0.15, workshopPerHour: null, duty: null, bound: null, basis: { otherHours: 0, workshopHours: 0 } },
   weeks: [],
   samples: [],
@@ -54,6 +55,11 @@ describe('projection windows', () => {
   it('says over only above the limit', () => {
     expect(five({ fiveHour: win({ pct: 75, over: true, limitAt: now }) })).toBe('Claude-1, 5-hour window: 75% used. Over your 70% start limit until it resets at T180.');
     expect(five({ fiveHour: win({ pct: 70, limitAt: now }) })).toBe('Claude-1, 5-hour window: 70% used. At your 70% start limit; resets at T180.');
+  });
+
+  it('measures against the pause limit while the start limit moves with the agents running', () => {
+    const auto = { limits: { fiveHour: 61, fiveHourStop: 85, weekly: 80 }, autoStart: { limit: 61, running: 5, perAgent: 4, fixed: 70 } };
+    expect(five({ ...auto, fiveHour: win({ limitAt: now + 60 * 60_000 }) })).toBe('Claude-1, 5-hour window: 40% used, 10.0% an hour. Reaches your 85% pause limit at T60 and resets at T180.');
   });
 
   it('dates an old reading and never gives a time already past', () => {
@@ -205,7 +211,7 @@ describe('burndownSummary', () => {
       'Burndown 54% now (rising evenly), aiming for 97% at the reset. Your own use about 4.8% a day (30 hours of readings); not enough readings of agents running yet (1 hour).',
     );
     expect(burndownSummary({ ...b, ceiling: 70, bound: 'catchUp', workshopPerHour: 1.25, duty: 0.6 })).toBe(
-      'Burndown 70% now (raised to catch up), aiming for 97% at the reset. Your own use about 3.6% a day (0 hours of readings); agents add about 1.3% an hour while running, 60% of the time under your 5-hour start limit.',
+      'Burndown 70% now (raised to catch up), aiming for 97% at the reset. Your own use about 3.6% a day (0 hours of readings); agents add about 1.3% an hour while running, 60% of the time under your 5-hour limit.',
     );
     expect(burndownSummary(b)).toMatch(/^Burndown: needs a reading from this week, aiming for 97%/);
   });

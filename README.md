@@ -43,7 +43,7 @@ Agents work as Workshop's own GitHub App bot, so you review their pull requests 
 
 Before starting an agent, Workshop checks:
 - the operation mode, and the time zone;
-- your Claude allowance (by default, nothing new starts above 70% of the 5-hour window or 80% of the weekly one);
+- your Claude allowance (by default, nothing new starts when the agents running need the rest of the 5-hour window up to 85%, or above 80% of the weekly one);
 - that an agent host is reachable and has a free slot;
 - that no other agent is working on the same ticket.
 
@@ -141,7 +141,7 @@ Once the App is installed, the **Repositories** list shows every repository it c
 
 - **Ticket authors:** Workshop only works on issues opened by these GitHub users, and leaves other people's comments out of what agents read. Keep this to yourself on public repositories. Each repository can also work on tickets from selected people or anyone ("Whose tickets" under Connections); your ticket authors always count.
 - **Time zone**, used for agent host schedules that don't set their own, the API daily cap and usage charts. Hours themselves are set per agent host.
-- **Allowance limits** (percentages of the 5-hour and weekly windows) and **API caps** (per run and per day in dollars) are set per connection on the Connections page, not here. The 5-hour window has two: no new agents start above the **start limit**, and running agents get to finish unless usage passes the **pause limit**. What's above the pause limit is left for your own use of Claude. Widen the gap if agents often pause; a paused agent has to read its whole conversation again when it resumes.
+- **Allowance limits** (percentages of the 5-hour and weekly windows) and **API caps** (per run and per day in dollars) are set per connection on the Connections page, not here. The 5-hour window has two: running agents pause above the **pause limit**, and no new agents start above the **start limit**, so the running ones get to finish. What's above the pause limit is left for your own use of Claude. Workshop works out the start limit from how many agents are running and how much they've been using, so the pause limit is the only one of the two you need to set. To set a fixed start limit instead, untick **Work out the 5-hour start limit from the agents running**.
 
 Then switch the top bar from **Paused** to **Always on**. To move one ticket along while Workshop is paused, use **Run next stage** or **Run until it needs you** on its card on the Tickets page.
 
