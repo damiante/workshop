@@ -24,6 +24,9 @@ services:
       WORKSHOP_SECRET_KEY: "change-me-to-the-output-of-openssl-rand"
       # Default time zone for operating hours (you can change it later in Settings).
       TZ: "Australia/Melbourne"
+      # Workshop's address as you open it. Used for links in pull requests, and by agents on
+      # tasks to read Workshop's API, so agent containers must be able to reach it.
+      # WORKSHOP_PUBLIC_URL: "https://workshop.example.com"
       # Lost your authenticator? Set this to "1", restart, sign in to enrol a new one,
       # then remove it again.
       # WORKSHOP_RESET_TOTP: "1"

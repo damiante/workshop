@@ -17,7 +17,7 @@ import { getSettings, saveSettings } from '../src/settings.ts';
 import { getTicket, setLinks } from '../src/tickets.ts';
 import { apiRouter, waitingSummary } from '../src/http/api.ts';
 import { OPENAPI } from '../src/http/openapi.ts';
-import { sweepExpiredTokens } from '../src/http/tokens.ts';
+import { issueRunToken, revokeRunToken, sweepExpiredTokens } from '../src/http/tokens.ts';
 
 // The ticket source is faked, so label edits can be recorded or made to fail, and the code host's branch rules.
 const fakeTickets = vi.hoisted(() => ({ setLabels: null as any, createTicket: null as any, ensureLabels: null as any }));
@@ -407,6 +407,20 @@ describe('API tokens', () => {
     expect((await request(app).delete(`/api/tokens/${writeId}`).set('cookie', cookie)).status).toBe(200);
     expect((await request(app).get('/api/overview').set('authorization', `Bearer ${write}`)).status).toBe(401);
     expect((await request(app).delete(`/api/tokens/${writeId}`).set('cookie', cookie)).status).toBe(404);
+  });
+
+  it("lets a task agent's token read until its run's token is revoked", async () => {
+    const token = issueRunToken('run-9', 'Task 9: Task agent');
+    const auth = { authorization: `Bearer ${token}` };
+    expect((await request(app).get('/api/status').set(auth)).status).toBe(200);
+    expect((await request(app).put('/api/settings').set(auth).send({ mode: 'paused' })).status).toBe(403);
+    expect((await request(app).get('/api/connections').set(auth)).status).toBe(403);
+    const list = (await request(app).get('/api/tokens').set('cookie', cookie)).body as { name: string; runId: string | null }[];
+    expect(list.find((t) => t.name === 'Task 9: Task agent')).toMatchObject({ scope: 'read', expiresAt: null, runId: 'run-9' });
+    expect(list.find((t) => t.name === 'Dash')!.runId).toBeNull();
+    revokeRunToken('run-9');
+    expect((await request(app).get('/api/status').set(auth)).status).toBe(401);
+    expect((await request(app).get('/api/overview').set('authorization', `Bearer ${read}`)).status).toBe(200);
   });
 
   it('stores a lifetime, and never expires without one', async () => {

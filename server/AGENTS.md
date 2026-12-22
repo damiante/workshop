@@ -38,7 +38,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 | `src/scheduler/raise.ts` | Opening tickets agents ask for: duplicate checks, `storeCreated`, the raise-rate alert, and the code review's follow-ups after a push to the default branch |
 | `src/providers/` | `types.ts` (interfaces), `index.ts` (connections, encrypted secrets, cached instances), and `github/`, `docker/`, `anthropic/` |
 | `src/http/` | `auth.ts` (password + TOTP, sessions, API-token check, lockout, Origin check), `api.ts`, `connections.ts`, `util.ts` |
-| `src/http/tokens.ts` | Create, list and revoke API tokens (session only; optional expiry; expired rows are swept after 7 days) |
+| `src/http/tokens.ts` | Create, list and revoke API tokens (session only; optional expiry; expired rows are swept after 24 hours), and the token each task run's agent gets (`issueRunToken`, `revokeRunToken`) |
 | `src/http/openapi.ts` | Hand-written OpenAPI document served at `/api/openapi.json` |
 
 ## Run lifecycle
@@ -67,6 +67,7 @@ The Workshop server: TypeScript run directly by Node 24 (`node src/index.ts`), E
 
 - **Every state change a view shows must `publish` its topic.** Clock-driven state goes through `clockTopics` in the scheduler tick. The priority graph (`priorityGraph()`) is cached until the `tickets` or `repos` topic fires, so a write to a ticket's state, `blocked_by` or `prioritised`, or to a repo, that doesn't publish leaves queue order and the Dependencies page stale.
 - **No git credentials in the `run` container.** Tokens go only to `prepare` (read) and `publish` (write), through env vars, never onto the volume. `pipeline.test.ts` checks this.
+- **A task agent's Workshop token is read-only and lives as long as its session.** `runSpec` issues one per container start (task runs only, and only with `WORKSHOP_PUBLIC_URL` set) and passes it in `WORKSHOP_TOKEN`, never in a file on the volume. `setRun` revokes it on any status but `running`, so change a run's status through `setRun`.
 - **Secrets never reach the browser.** `toView()` masks them. Edits with an empty secret field keep the stored value.
 - **Exactly one Claude credential per container** (`launchEnv`): with both set, Claude Code would bill the API key.
 - **Fail closed on allowance.** No fresh reading means no subscription launch. The one exception is a usage check that keeps failing (`failingCheckBlock`): an idle Workshop only learns its usage from the check, so waiting for it would wait forever. Then one agent at a time may start, judged on the last reading (none at all still means no launch), and its own usage reports bring the readings back. The check (`readAllowance`) runs on hosts that are switched on and not failing their own check, healthy ones first, trying each in turn, and its alert says what it saw on each. Failures in a row keep one alert (`updateAlert` rewrites it in place) that counts them and gives the latest reason, and every failure is logged.

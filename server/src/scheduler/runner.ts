@@ -56,6 +56,7 @@ import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
+import { issueRunToken, revokeRunToken } from '../http/tokens.ts';
 import { check } from '../http/util.ts';
 import { ALLOWANCE_MAX_AGE_MS, formatTime, hostNetworkProblem, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, stopLimits, thresholdBlock } from './gates.ts';
 import { networkDown } from './host-network.ts';
@@ -111,6 +112,8 @@ export function onRunSettled(fn: () => void) {
 }
 
 function setRun(id: string, fields: Partial<Record<keyof RunRow, string | number | null>>) {
+  // An agent's Workshop token only works while the agent does. Every way a run stops, pauses or ends comes through here.
+  if (fields.status && fields.status !== 'running') revokeRunToken(id);
   const keys = Object.keys(fields) as (keyof RunRow)[];
   run(`UPDATE runs SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, ...keys.map((k) => fields[k] ?? null), id);
   publish('runs');
@@ -313,6 +316,12 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     MAX_BUDGET_USD: usd === undefined ? '' : String(usd),
     RESUME: r.resumes > 0 ? '1' : '',
   };
+  // Lets the agent look into this Workshop. Each session gets its own token: a pause revoked the last one.
+  // A run stopped before it got here gets none, as nothing would revoke it.
+  if (ctx.task && config.publicUrl && getRun(r.id)?.status === 'running') {
+    env.WORKSHOP_URL = config.publicUrl;
+    env.WORKSHOP_TOKEN = issueRunToken(r.id, `Task ${ctx.task.id}: ${AGENT_INFO[r.agent].label} agent`);
+  }
   if (ctx.continued) {
     // A fresh time limit starts now, so the deadline moves with it.
     const deadline = isoSeconds(Date.now() + (r.timeout_min ?? agent.timeout_min) * 60_000);
@@ -329,7 +338,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const branch = branchFor(ctx);
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL], true);
-    files['.workshop/system.md'] = `${promptFor(agent, shapeOfRun(ctx))}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), budget })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent, shapeOfRun(ctx))}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), api: Boolean(config.publicUrl), budget })}\n\n${environment}`;
     const earlier = all<RunRow>('SELECT * FROM runs WHERE task_id = ? AND id != ? AND ended_at IS NOT NULL ORDER BY started_at, rowid', task.id, r.id);
     files['.workshop/prompt.md'] = taskRunPrompt({
       agent: r.agent,
