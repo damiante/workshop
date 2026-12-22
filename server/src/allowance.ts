@@ -22,7 +22,7 @@ const window = (pct: number | null, resetsAt: number | null): UsageWindow | null
 export function allowanceOf(connectionId: number, name = '', limits?: Limits): AllowanceView {
   const probe = one<SampleRow>("SELECT * FROM allowance_samples WHERE connection_id = ? AND source = 'probe' ORDER BY ts DESC, rowid DESC LIMIT 1", connectionId);
   const block = one<{ blocked_until: number }>(
-    "SELECT blocked_until FROM allowance_samples WHERE connection_id = ? AND source = 'limit' ORDER BY ts DESC LIMIT 1",
+    "SELECT blocked_until FROM allowance_samples WHERE connection_id = ? AND source = 'limit' ORDER BY ts DESC, rowid DESC LIMIT 1",
     connectionId,
   );
   const tokensSince = (ms: number) =>
@@ -239,6 +239,25 @@ export function recordProbe(connectionId: number, fiveHour: UsageWindow | null, 
 export function recordLimit(connectionId: number, resetsAt: number) {
   run("INSERT INTO allowance_samples (connection_id, ts, source, blocked_until) VALUES (?, ?, 'limit', ?)", connectionId, Date.now(), resetsAt);
   publish('allowance');
+}
+
+/**
+ * Ends the limit Claude reported on this connection, and the wait of the runs it paused, because a newer reading has
+ * room. A limit reported after `since` is newer than that reading, so it stays. Returns whether anything was waiting.
+ * The old limit's row is kept: the burndown learns from it.
+ */
+export function releaseLimit(connectionId: number, since: number): boolean {
+  if (one("SELECT 1 FROM allowance_samples WHERE connection_id = ? AND source = 'limit' AND ts > ?", connectionId, since)) return false;
+  const blocked = allowanceOf(connectionId).blockedUntil !== null;
+  if (blocked) recordLimit(connectionId, Date.now());
+  // Runs from before pause_reason existed have none, and were paused by a limit.
+  const { changes } = run(
+    "UPDATE runs SET resets_at = NULL WHERE model_connection_id = ? AND status = 'paused' AND COALESCE(pause_reason, 'limit') = 'limit' AND resets_at > ?",
+    connectionId,
+    Date.now(),
+  );
+  if (changes) publish('runs');
+  return blocked || Number(changes) > 0;
 }
 
 export function apiSpendSince(since: number, connectionId?: number): number {

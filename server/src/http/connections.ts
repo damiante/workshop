@@ -23,7 +23,7 @@ import {
   vcsOf,
   type Connection,
 } from '../providers/index.ts';
-import { forgetProbe, kick, probeAllowance, syncSoon } from '../scheduler/loop.ts';
+import { checkAllowance, forgetProbe, kick, syncSoon } from '../scheduler/loop.ts';
 import { refreshModels } from '../scheduler/models.ts';
 import { mergeWithoutReviewVerdict, UNCHECKED_TAIL } from '../scheduler/merge.ts';
 import { connectionPaused } from '../scheduler/runner.ts';
@@ -32,6 +32,8 @@ import { repoRef, repoView, sourceFor, vcsFor, type RepoRow } from '../tickets.t
 import { label, LABEL_DEFS } from '../workflow/labels.ts';
 import { IMAGE_TICKET } from '../workflow/prompts.ts';
 import { check, HttpError, int } from './util.ts';
+
+const LIMIT_RELEASED = "There's room, so the usage limit reported earlier no longer holds your agents";
 
 const visible = (f: FieldDef, values: Record<string, unknown>, existing?: Connection) =>
   !f.showIf || f.showIf.equals.includes(String(values[f.showIf.key] ?? existing?.config[f.showIf.key] ?? ''));
@@ -106,7 +108,8 @@ async function describe(c: Connection): Promise<string> {
     case 'anthropic': {
       const parts: string[] = [];
       // Side by side: together they'd take longer than some proxies wait for an answer.
-      const [models, usage] = await Promise.all([refreshModels(c.id, true), c.secret.oauthToken ? probeAllowance(c.id, true) : undefined]);
+      const [models, checked] = await Promise.all([refreshModels(c.id, true), c.secret.oauthToken ? checkAllowance(c.id) : undefined]);
+      const usage = checked?.usage;
       if (c.secret.apiKey) {
         if (models.apiError) throw new Error(models.apiError);
         parts.push('API key works');
@@ -115,21 +118,23 @@ async function describe(c: Connection): Promise<string> {
         if (!usage) parts.push('A usage check is already running');
         else if (!usage.fiveHour && !usage.sevenDay) parts.push("Subscription works, but Claude doesn't report its usage, so Workshop counts its tokens instead and can't hold agents at your limits");
         else parts.push(`Subscription works: 5-hour ${pct(usage.fiveHour)}, weekly ${pct(usage.sevenDay)}`);
+        if (checked?.released) parts.push(LIMIT_RELEASED);
       }
       check(parts.length, 'Add a subscription token, an API key, or both.');
       return `${[...parts, ...models.notes].join('. ')}.`;
     }
   }
   if (c.provider === 'openai') {
-    const [models, usage] = await Promise.all([refreshModels(c.id, true), probeAllowance(c.id, true)]);
+    const [models, { usage, released }] = await Promise.all([refreshModels(c.id, true), checkAllowance(c.id)]);
     if (!usage) return 'A usage check is already running.';
     const windows = [usage.fiveHour ? `short window ${pct(usage.fiveHour)}` : '', usage.sevenDay ? `weekly ${pct(usage.sevenDay)}` : ''].filter(Boolean);
-    return `Codex is signed in${windows.length ? `: ${windows.join(', ')}` : ", but the plan doesn't report its usage"}. ${models.notes.join('. ')}.`;
+    return `Codex is signed in${windows.length ? `: ${windows.join(', ')}` : ", but the plan doesn't report its usage"}. ${released ? `${LIMIT_RELEASED}. ` : ''}${models.notes.join('. ')}.`;
   }
   throw new Error(`Unknown provider ${c.provider}`);
 }
 
-async function testConnection(c: Connection): Promise<TestResult> {
+/** What Check connection does. */
+export async function testConnection(c: Connection): Promise<TestResult> {
   try {
     const message = await describe(c);
     setConnectionStatus(c.id, 'ok');
