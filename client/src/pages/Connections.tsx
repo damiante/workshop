@@ -607,16 +607,18 @@ function RepoRow({ repo, onChange }: { repo: RepoView; onChange: (id: number, bo
                 <option value="build">Single Build agent</option>
               </select>
             </label>
-            <label className="row small" title="When the Design adversary reviews a design before implementation. Add the workshop/adversary label to a ticket to ask for it on that ticket, unless this is Never.">
-              <span className="muted" style={{ whiteSpace: 'nowrap' }}>
-                Design adversary
-              </span>
-              <select style={{ width: 'auto' }} value={draft.designAdversary} onChange={(e) => setDraft({ ...draft, designAdversary: e.target.value as DesignAdversary })}>
-                <option value="large">L and XL tickets</option>
-                <option value="label">Tickets labelled workshop/adversary</option>
-                <option value="off">Never</option>
-              </select>
-            </label>
+            {draft.pipelineShape === 'staged' && (
+              <label className="row small" title="When the Design adversary reviews a design before implementation. Add the workshop/adversary label to a ticket to ask for it on that ticket, unless this is Never.">
+                <span className="muted" style={{ whiteSpace: 'nowrap' }}>
+                  Design adversary
+                </span>
+                <select style={{ width: 'auto' }} value={draft.designAdversary} onChange={(e) => setDraft({ ...draft, designAdversary: e.target.value as DesignAdversary })}>
+                  <option value="large">L and XL tickets</option>
+                  <option value="label">Tickets labelled workshop/adversary</option>
+                  <option value="off">Never</option>
+                </select>
+              </label>
+            )}
             <label className="row small">
               <span className="muted">Priority</span>
               <input type="number" step={1} min={-100} max={100} style={{ width: 80 }} value={draft.priority} onChange={(e) => setDraft({ ...draft, priority: e.target.value })} />

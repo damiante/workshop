@@ -116,7 +116,7 @@ Under **AI models**, add Claude with either or both of:
 - **Subscription token:** on any computer with a browser, run `claude setup-token`, sign in, and paste the `sk-ant-oat01-…` token. It lasts about a year; Workshop raises an alert if Claude starts rejecting it.
 - **API key:** from platform.claude.com. Runs billed this way are capped per run and per day (Settings).
 
-The connection check runs a tiny Claude Code session on an agent host (about 700 input tokens on Haiku) and shows your current 5-hour and weekly usage. It also looks up which models the connection offers, by trying each one with the same tiny session, and repeats that once a day. Agents are pre-assigned: Haiku for the Classifier, Opus for Design, the Design adversary and the Code reviewer, Sonnet for Implementation and Merge. Change this on the **Agents** page, along with each agent's billing (subscription or API key), effort, instructions, turn limit and time limit.
+The connection check runs a tiny Claude Code session on an agent host (about 700 input tokens on Haiku) and shows your current 5-hour and weekly usage. It also looks up which models the connection offers, by trying each one with the same tiny session, and repeats that once a day. Agents are pre-assigned: Haiku for the Classifier, Opus for Design, the Design adversary and the Code reviewer, Sonnet for Implementation and Merge. Change this on the **Agents** page, along with each agent's billing (subscription or API key), effort, instructions, turn limit and time limit. The page has a tab for each pipeline shape, listing the agents it runs in order; agents that run in both (such as the Classifier) share their settings but have separate instructions for each.
 
 ### 4. Repositories
 

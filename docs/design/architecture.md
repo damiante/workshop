@@ -144,7 +144,7 @@ SQLite at `DATA_DIR/workshop.db` (WAL mode). Migrations are an append-only list 
 | `settings` | Operating settings (one JSON row), TOTP state, setup state |
 | `sessions` | Hashed session tokens |
 | `connections` | Every enrolled tool: kind, provider, config JSON, encrypted secrets, status |
-| `agent_classes` | Model, billing, effort, prompt override, limits per agent |
+| `agent_classes` | Model, billing, effort, prompt override, limits per agent; `build_prompt*` is the override in the build shape for the agents both shapes run |
 | `repos` | Repositories from the code host; which are enabled; per-repo image |
 | `tickets` | Cached ticket state (labels are the source of truth on GitHub), branch, PR, failure count |
 | `runs` | One row per agent run: status, step, container, volume, result, usage; a run belongs to a ticket or a task, and a task run holds its instructions |

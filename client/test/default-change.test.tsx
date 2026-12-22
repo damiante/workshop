@@ -1,29 +1,17 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import type { AgentClassView } from '../../server/src/api-types.ts';
+import type { AgentProfile } from '../../server/src/api-types.ts';
 import { DefaultChange } from '../src/components/DefaultChange.tsx';
 
-const agent: AgentClassView = {
-  name: 'implement',
-  label: 'Implementation',
+const profile: AgentProfile = {
   description: '',
-  model: null,
-  effort: null,
-  billing: 'subscription',
   prompt: 'Mine.',
   defaultPrompt: 'Keep it focused.\nCommit for the Code reviewer.',
   customised: true,
   defaultBefore: null,
   defaultUnknown: false,
-  protocol: '',
-  maxTurns: 100,
-  timeoutMin: 60,
-  reviewedModel: null,
-  reviewedClaudeCode: null,
-  claudeCode: null,
-  drift: [],
 };
-const render = (a: Partial<AgentClassView>) => renderToStaticMarkup(<DefaultChange agent={{ ...agent, ...a }} onDismiss={() => {}} onReset={() => {}} />);
+const render = (a: Partial<AgentProfile>) => renderToStaticMarkup(<DefaultChange profile={{ ...profile, ...a }} onDismiss={() => {}} onReset={() => {}} />);
 
 describe('DefaultChange', () => {
   it("shows what changed in an out-of-date agent's default", () => {

@@ -1795,6 +1795,60 @@ describe('runner', () => {
       expect(shape()).toBe('staged');
     });
 
+    describe('instructions (#254)', () => {
+      const system = () => fake.env.spec('run')!.files!['.workshop/system.md'] as string;
+      const repoShape = (s: 'staged' | 'build') => run('UPDATE repos SET pipeline_shape = ?', s);
+      beforeEach(() => {
+        for (const name of ['code-review', 'merge'] as const) {
+          updateAgent(name, { prompt: `Staged ${name}.` });
+          updateAgent(name, { prompt: `Build ${name}.` }, 'build');
+        }
+      });
+      afterEach(() => {
+        for (const name of ['code-review', 'merge'] as const) {
+          updateAgent(name, { prompt: '' });
+          updateAgent(name, { prompt: '' }, 'build');
+        }
+        run("UPDATE tickets SET kind = 'issue', labels = '[]' WHERE id = 1");
+      });
+
+      it("sizes a new ticket by the repository's shape", async () => {
+        run("UPDATE tickets SET labels = '[]' WHERE id = 1");
+        await classify({ decision: 'accept', size: 'm', reason: 'One area.' });
+        expect(system()).toContain('deserves a short design first');
+        run("UPDATE tickets SET labels = '[]' WHERE id = 1"); // still staged from the run above
+        repoShape('build');
+        await classify({ decision: 'accept', size: 'm', reason: 'One area.' });
+        expect(system()).toContain('Every size goes to the same Build agent');
+        expect(system()).not.toContain('deserves a short design first');
+      });
+
+      it("follows the ticket's own shape after that, whatever the repository says now", async () => {
+        repoShape('staged');
+        run("UPDATE tickets SET pipeline_shape = 'build', labels = ? WHERE id = 1", JSON.stringify([label.size('m'), label.stage('code-review')]));
+        await review([]);
+        expect(system()).toMatch(/^Build code-review\./);
+        run('UPDATE tickets SET pr_number = 7, labels = ? WHERE id = 1', JSON.stringify([label.size('s'), label.stage('reclassify')]));
+        await classify({ decision: 'accept', size: 's', reason: 'Small.' }, 'delta');
+        expect(system()).toContain('Every size goes to the same Build agent');
+
+        repoShape('build');
+        run("UPDATE tickets SET pipeline_shape = 'staged', pr_number = NULL, labels = ? WHERE id = 1", JSON.stringify([label.size('m'), label.stage('code-review')]));
+        await review([]);
+        expect(system()).toMatch(/^Staged code-review\./);
+      });
+
+      it("follows the repository's shape on an outside pull request, which has none", async () => {
+        run("UPDATE tickets SET kind = 'pr', pr_number = 7, labels = ? WHERE id = 1", JSON.stringify([label.stage('merge')]));
+        for (const s of ['build', 'staged'] as const) {
+          repoShape(s);
+          fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'failed', summary: 'Stopped.' })] });
+          await settle(go('merge'));
+          expect(system()).toMatch(s === 'build' ? /^Build merge\./ : /^Staged merge\./);
+        }
+      });
+    });
+
     // Regression: switching a repository to the build shape left every classified ticket on staged, even those no
     // agent had touched since the Classifier, so the old pipeline kept running. Classification is common to both
     // shapes: only a ticket with work in a shape's own stages should keep its shape.
@@ -6821,6 +6875,23 @@ describe('tasks', () => {
     expect(taskViews().find((t) => t.id === taskId)).toMatchObject({ runs: 2, latest: { id: second, agent: 'implement' } });
   });
 
+  it("gives an agent on a task its instructions for the repository's pipeline shape (#254)", async () => {
+    const before = one<{ pipeline_shape: string }>('SELECT pipeline_shape FROM repos WHERE id = 1')!.pipeline_shape;
+    updateAgent('code-review', { prompt: 'Build reviewer.' }, 'build');
+    run("UPDATE repos SET pipeline_shape = 'build' WHERE id = 1");
+    try {
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      const taskId = await create();
+      await settle(runsOf(taskId)[0]);
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [RATE, result({ outcome: 'done', summary: 'Fine.', findings: [] })] });
+      expect((await settle(await follow(taskId, 'code-review'))).status).toBe('succeeded');
+      expect(fake.env.spec('run')!.files!['.workshop/system.md']).toMatch(/^Build reviewer\./);
+    } finally {
+      updateAgent('code-review', { prompt: '' }, 'build');
+      run('UPDATE repos SET pipeline_shape = ? WHERE id = 1', before);
+    }
+  });
+
   it("runs the Code reviewer with no publish container and keeps its findings", async () => {
     fake.env = new FakeEnv(pushed({ ahead: 0 }));
     const taskId = await create();
@@ -6833,6 +6904,7 @@ describe('tasks', () => {
     expect(JSON.parse(agent.files!['.workshop/schema.json'] as string).required).toContain('findings');
     expect(agent.files!['.workshop/system.md']).toContain('Nothing you change or commit here is pushed');
     expect(agent.files!['.workshop/prompt.md']).toContain(`## Your task\nReview the work on \`${getTask(taskId)!.branch}\``);
+    expect(agent.files!['.workshop/system.md']).toContain('You are the Code reviewer');
     expect(runView(id)!.result!.findings).toEqual([expect.objectContaining({ severity: 'severe', title: 'Toggle crashes', fix: 'Guard the null.', file: 'src/a.ts', line: 3 })]);
     expect(fake.tickets.setLabels).not.toHaveBeenCalled();
   });

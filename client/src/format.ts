@@ -1,4 +1,4 @@
-import type { AgentName, RunStatus, RunView, Stage, TaskSummary, TicketView } from '../../server/src/api-types.ts';
+import type { AgentName, PipelineShape, RunStatus, RunView, Stage, TaskSummary, TicketView } from '../../server/src/api-types.ts';
 
 export const AGENT_LABEL: Record<AgentName, string> = {
   classifier: 'Classifier',
@@ -10,6 +10,8 @@ export const AGENT_LABEL: Record<AgentName, string> = {
   merge: 'Merge',
   task: 'Task',
 };
+
+export const SHAPE_LABEL: Record<PipelineShape, string> = { staged: 'Staged', build: 'Build' };
 
 /** What a run works on: its ticket, linking to the ticket's lifecycle, or "Task 3 in owner/repo", linking to the task. */
 export function runSubject(run: Pick<RunView, 'ticketId' | 'ticket' | 'repo' | 'task'>): { text: string; to: string } {

@@ -126,13 +126,9 @@ export type Billing = 'subscription' | 'api';
 export type AgentSize = 'small' | 'standard' | 'large';
 export const AGENT_SIZES: AgentSize[] = ['small', 'standard', 'large'];
 
-export interface AgentClassView {
-  name: AgentName;
-  label: string;
+/** What an agent does and the instructions it gets. An agent that both pipeline shapes run has one for each. */
+export interface AgentProfile {
   description: string;
-  model: string | null;
-  effort: string | null;
-  billing: Billing;
   prompt: string;
   defaultPrompt: string;
   customised: boolean;
@@ -140,6 +136,19 @@ export interface AgentClassView {
   defaultBefore: string | null;
   /** Customised before Workshop recorded which default it was based on, so it can't tell whether that changed. */
   defaultUnknown: boolean;
+}
+
+/** The agent's own profile fields are its staged ones when both shapes run it, and its only ones otherwise. */
+export interface AgentClassView extends AgentProfile {
+  name: AgentName;
+  label: string;
+  /** The pipeline shapes that run this agent; empty for Task. */
+  shapes: PipelineShape[];
+  /** Its profile in the build shape, when both shapes run it. Everything else here applies to both. */
+  build: AgentProfile | null;
+  model: string | null;
+  effort: string | null;
+  billing: Billing;
   /** Fixed instructions Workshop appends; shown read-only. */
   protocol: string;
   maxTurns: number;
