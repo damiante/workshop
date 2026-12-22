@@ -530,6 +530,7 @@ export const MIGRATIONS = [
   UPDATE connections SET five_hour_stop = MAX(five_hour_max, MIN(95, five_hour_max + 10)), five_hour_max = MAX(0, five_hour_max - 5)
     WHERE five_hour_max > 0 AND five_hour_max < 100;
   `,
+  `ALTER TABLE api_tokens ADD COLUMN run_id TEXT; -- the task run Workshop made the token for (#253); it's deleted when that run's agent stops`,
 ];
 
 export let db: DatabaseSync;

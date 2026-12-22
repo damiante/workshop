@@ -1,5 +1,6 @@
 import type { AgentClassView, AgentName, Billing } from './api-types.ts';
 import { clearAlert, raiseAlert } from './alerts.ts';
+import { config } from './config.ts';
 import { sha256 } from './crypto.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
@@ -79,7 +80,7 @@ export function agentViews(): AgentClassView[] {
       defaultUnknown: row.prompt !== null && row.prompt_base === null,
       protocol:
         name === 'task'
-          ? taskProtocolText({ branch: 'workshop/task-<id>-<title>', base: '<default branch>', publishes: true, budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } })
+          ? taskProtocolText({ branch: 'workshop/task-<id>-<title>', base: '<default branch>', publishes: true, api: Boolean(config.publicUrl), budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } })
           : protocolText({ branch: 'workshop/<number>-<title>', base: '<default branch>', publishes: publishes(name), review: name === 'code-review' ? 'severe' : undefined, budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } }),
       maxTurns: row.max_turns,
       timeoutMin: row.timeout_min,

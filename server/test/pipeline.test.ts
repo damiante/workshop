@@ -24,7 +24,7 @@ const { clearAlert } = await import('../src/alerts.ts');
 const { allowanceOf, closeWeeks, DEFAULT_LIMITS, forgetRates, recordLimit, recordProbe } = await import('../src/allowance.ts');
 const { allowanceBlock, ONE_AT_A_TIME } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
-const { initCrypto } = await import('../src/crypto.ts');
+const { initCrypto, sha256 } = await import('../src/crypto.ts');
 const { all, initDb, one, run } = await import('../src/db.ts');
 const { createConnection, getConnection, listConnections, reorderConnections, setBurndown, setConnectionPaused, setApiCaps, setConnectionStatus, setLimits } = await import('../src/providers/index.ts');
 const { bus, publish } = await import('../src/events.ts');
@@ -6274,6 +6274,155 @@ describe('tasks', () => {
       const taskId = await create({ skills: ['example'] });
       await settle(runsOf(taskId)[0]);
       expect(logOf(runsOf(taskId)[0])).toContain('Claude Code didn\'t load the skill "example".');
+    });
+  });
+
+  describe("the agent's Workshop token", () => {
+    const URL = 'https://workshop.example.com';
+    const tokens = () => all<{ name: string; scope: string; token_hash: string; run_id: string | null }>('SELECT name, scope, token_hash, run_id FROM api_tokens');
+    /** A host whose agent works until the test calls `finish`, which prints the lines and lets it exit (a kill prints none). */
+    const working = () => {
+      const env = new FakeEnv({});
+      let emit: ((text: string) => void) | null = null;
+      let end = () => {};
+      let killed = false;
+      env.follow = async (id, _skip, onLine) => {
+        if (!id.startsWith('run')) return onLine({ stream: 'stdout', text: id.startsWith('publish') ? line({ ahead: 0 }) : 'ok' });
+        emit = (text) => onLine({ stream: 'stdout', text });
+        await new Promise<void>((resolve) => (end = resolve));
+      };
+      env.kill = async () => {
+        killed = true;
+        end();
+      };
+      env.wait = async (id) => ({ running: false, exitCode: id.startsWith('run') && killed ? 137 : 0, oomKilled: false });
+      fake.env = env;
+      const say = async (...texts: string[]) => {
+        await vi.waitFor(() => expect(emit).not.toBeNull());
+        for (const t of texts) emit!(t);
+      };
+      const finish = async (...texts: string[]) => {
+        await say(...texts);
+        end();
+      };
+      return { env, say, finish };
+    };
+    const tokenOf = (env: FakeEnv) => env.spec('run')!.env.WORKSHOP_TOKEN;
+
+    beforeEach(() => {
+      run('DELETE FROM api_tokens');
+      config.publicUrl = URL;
+    });
+    afterEach(() => {
+      config.publicUrl = null;
+    });
+
+    it('is read-only, given to the agent alone, and revoked once it finishes', async () => {
+      const { env, say, finish } = working();
+      const taskId = await create();
+      const [id] = runsOf(taskId);
+      await say(RATE);
+      const token = tokenOf(env);
+      expect(token).toMatch(/^wks_/);
+      expect(env.spec('run')!.env.WORKSHOP_URL).toBe(URL);
+      expect(tokens()).toEqual([{ name: `Task ${taskId}: Task agent`, scope: 'read', token_hash: sha256(token), run_id: id }]);
+      expect(env.spec('run')!.files!['.workshop/system.md']).toContain('$WORKSHOP_URL/api/status');
+      expect(JSON.stringify(env.spec('run')!.files)).not.toContain(token);
+      await finish(done());
+      expect((await settle(id)).status).toBe('succeeded');
+      expect(tokens()).toEqual([]);
+      for (const step of ['prepare', 'publish']) expect(env.spec(step)!.env).not.toHaveProperty('WORKSHOP_TOKEN');
+    });
+
+    it('is revoked before the publish step starts', async () => {
+      const { env, finish } = working();
+      const start = env.start;
+      let atPublish: number | null = null;
+      env.start = async (spec) => {
+        if (spec.cmd[0] === 'publish') atPublish = tokens().length;
+        return start(spec);
+      };
+      const [id] = runsOf(await create());
+      await finish(done());
+      await settle(id);
+      expect(atPublish).toBe(0);
+    });
+
+    it('is revoked when the agent fails or is stopped, leaving your own tokens alone', async () => {
+      run("INSERT INTO api_tokens (name, token_hash, scope, created_at) VALUES ('Mine', 'h', 'read', 0)");
+      const failing = working();
+      const [failed] = runsOf(await create());
+      await failing.say(RATE);
+      expect(tokens()).toHaveLength(2);
+      await failing.finish();
+      expect((await settle(failed)).status).toBe('failed');
+      expect(tokens().map((t) => t.name)).toEqual(['Mine']);
+
+      const stopping = working();
+      const [stopped] = runsOf(await create());
+      await stopping.say(RATE);
+      expect(tokens()).toHaveLength(2);
+      await stopRun(stopped, 'Stopped from Workshop.', false);
+      expect(tokens().map((t) => t.name)).toEqual(['Mine']);
+      await settle(stopped);
+    });
+
+    it('is revoked by a pause, and a resumed agent gets a new one', async () => {
+      const first = working();
+      const [id] = runsOf(await create());
+      await first.say(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a', name: 'Bash', input: {} }] } }));
+      requestPause(id);
+      await first.say(line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: 'ok' }] } }));
+      expect((await settle(id)).status).toBe('paused');
+      expect(tokens()).toEqual([]);
+
+      const second = working();
+      resumeNow(id);
+      await second.say(RATE);
+      expect(tokenOf(second.env)).not.toBe(tokenOf(first.env));
+      expect(tokens()).toMatchObject([{ run_id: id, token_hash: sha256(tokenOf(second.env)) }]);
+      await second.finish(done());
+      expect((await settle(id)).status).toBe('succeeded');
+      expect(tokens()).toEqual([]);
+    });
+
+    it('keeps working while its host is out of reach, as the agent may be', async () => {
+      const { env, say } = working();
+      const [id] = runsOf(await create());
+      await say(RATE);
+      const unreachable = async () => {
+        throw new Error('connection refused');
+      };
+      Object.assign(env, { ping: unreachable, wait: unreachable });
+      await env.kill('');
+      await vi.waitFor(() => expect(isDriving(id)).toBe(false));
+      expect(getRun(id)!.status).toBe('running');
+      expect(tokens()).toMatchObject([{ token_hash: sha256(tokenOf(env)) }]);
+      await stopRun(id, 'Stopped from Workshop.', false);
+      expect(tokens()).toEqual([]);
+    });
+
+    it("isn't issued without a public address, and the agent is told", async () => {
+      config.publicUrl = null;
+      const { env, say, finish } = working();
+      const [id] = runsOf(await create());
+      await say(RATE);
+      expect(tokens()).toEqual([]);
+      expect(env.spec('run')!.env).not.toHaveProperty('WORKSHOP_TOKEN');
+      expect(env.spec('run')!.env).not.toHaveProperty('WORKSHOP_URL');
+      expect(env.spec('run')!.files!['.workshop/system.md']).toContain("`WORKSHOP_PUBLIC_URL` isn't set");
+      await finish(done());
+      await settle(id);
+    });
+
+    it("isn't given to agents on tickets", async () => {
+      const { env, say } = working();
+      const id = go();
+      await say(RATE);
+      expect(tokens()).toEqual([]);
+      expect(env.spec('run')!.env).not.toHaveProperty('WORKSHOP_TOKEN');
+      await stopRun(id, 'Stopped from Workshop.', false);
+      await settle(id);
     });
   });
 

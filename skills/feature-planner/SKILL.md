@@ -33,9 +33,11 @@ You are running inside Workshop if your prompt has a "Workshop protocol (fixed)"
 `workshop/task-…` branch. Then this section overrides the rest of the skill wherever they disagree. Plan quality, ticket
 sizing, the body template and `check` still apply.
 
-- **No token, no GitHub.** You have no Workshop API token and no GitHub access. Skip "Workshop settings to check", and never
-  run `publish.mjs publish` or `gates`. Use `git log`, `git grep` and the repository instead of `gh`. You can't list open
-  issues, so ask the owner which existing issues the plan builds on, and only use `"#123"` deps they give you.
+- **Read-only token, no GitHub.** You have no GitHub access, and never run `publish.mjs publish` or `gates`. Use `git log`,
+  `git grep` and the repository instead of `gh`. If `$WORKSHOP_TOKEN` is set, you can read Workshop but not change it:
+  `curl -H "Authorization: Bearer $WORKSHOP_TOKEN" "$WORKSHOP_URL/api/tickets"` lists the open tickets for `"#123"` deps, and
+  `/api/settings` has the settings to check; ask the owner to make any changes. If it isn't set or Workshop doesn't answer,
+  skip "Workshop settings to check", ask the owner which existing issues the plan builds on, and only use deps they give you.
 - **Questions and approvals go through `needs_info`.** Nobody answers mid-run. Where the skill says to ask or to get the
   go-ahead (pinning the description, settling `PLAN.md`, approving the tickets), stop and return `needs_info` with the
   questions, and put what the owner should review in the summary. Their reply arrives as the next run's instructions.
