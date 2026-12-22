@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
-import type { ConnectionView, Overview, RepoView, RunView, Settings, TicketView } from '../../../server/src/api-types.ts';
+import type { ConnectionView, Overview, RepoView, RunView, Settings, TaskSummary, TicketView } from '../../../server/src/api-types.ts';
 import { api, useApi, useNow } from '../api.ts';
 import { SyncButton } from '../components/SyncButton.tsx';
 import { ErrorNote, Panel, Status } from '../components/ui.tsx';
-import { AGENT_LABEL, clock, duration, runStatus, runSubject, runTitle } from '../format.ts';
+import { AGENT_LABEL, clock, duration, runStatus, runSubject, runTitle, taskNeeds } from '../format.ts';
 
 function RunLine({ run, now }: { run: RunView; now: number }) {
   const status = runStatus(run);
@@ -82,6 +82,25 @@ function NeedsYou({ ticket, dismissed }: { ticket: TicketView; dismissed?: boole
   );
 }
 
+function NeedsYouTask({ task }: { task: TaskSummary }) {
+  const needs = taskNeeds(task);
+  const to = `/tasks/${task.id}`;
+  return (
+    <div className="stack" style={{ gap: 4 }}>
+      <div className="spread">
+        <span>
+          <Link to={to}>Task {task.id}</Link> in {task.repo}
+        </span>
+        <Status tone={needs.tone}>{needs.label}</Status>
+      </div>
+      <span>{task.title}</span>
+      <Link className="small" to={to}>
+        {needs.text}
+      </Link>
+    </div>
+  );
+}
+
 function setupSteps(connections: ConnectionView[], repos: RepoView[], settings: Settings | undefined, overview: Overview) {
   const has = (kind: ConnectionView['kind']) => connections.some((c) => c.kind === kind);
   const steps: { text: string; to: string }[] = [];
@@ -95,7 +114,7 @@ function setupSteps(connections: ConnectionView[], repos: RepoView[], settings: 
 }
 
 export function Dashboard() {
-  const { data, error } = useApi<Overview>('/overview', ['runs', 'activity', 'tickets', 'alerts', 'connections', 'settings', 'allowance', 'agents', 'repos']);
+  const { data, error } = useApi<Overview>('/overview', ['runs', 'activity', 'tickets', 'tasks', 'alerts', 'connections', 'settings', 'allowance', 'agents', 'repos']);
   const { data: connections } = useApi<ConnectionView[]>('/connections', ['connections']);
   const { data: repos } = useApi<RepoView[]>('/repos', ['repos']);
   const { data: settings } = useApi<Settings>('/settings', ['settings']);
@@ -137,8 +156,13 @@ export function Dashboard() {
           )}
         </Panel>
         <Panel title="Needs you">
-          {data.needsYou.length ? (
+          {data.needsYou.length || data.needsYouTasks.length ? (
             <ul className="list">
+              {data.needsYouTasks.map((t) => (
+                <li key={`task-${t.id}`}>
+                  <NeedsYouTask task={t} />
+                </li>
+              ))}
               {data.needsYou.map((t) => (
                 <li key={t.id}>
                   <NeedsYou ticket={t} />

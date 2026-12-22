@@ -46,9 +46,11 @@ export const taskBranch = (id: number, title: string) => `workshop/task-${id}-${
 /** Where a design for the task lives: beside the branch name, as for tickets. */
 export const taskDocPath = (task: Pick<TaskRow, 'branch'>) => `docs/workshop/${task.branch.replace(/^workshop\//, '')}.md`;
 
+const ACTIVE = "'queued', 'starting', 'running', 'publishing', 'paused'";
+
 /** The task's active run, if an agent is working on it. */
 export const activeTaskRunId = (taskId: number) =>
-  one<{ id: string }>("SELECT id FROM runs WHERE task_id = ? AND status IN ('queued', 'starting', 'running', 'publishing', 'paused')", taskId)?.id ?? null;
+  one<{ id: string }>(`SELECT id FROM runs WHERE task_id = ? AND status IN (${ACTIVE})`, taskId)?.id ?? null;
 
 /** Marks the task changed, for the Tasks page's order, and tells browsers. */
 export function touchTask(id: number | null) {
@@ -132,14 +134,20 @@ function summary(t: TaskListRow, latest: ViewRow | undefined): Omit<TaskSummary,
   };
 }
 
-/** Every task: open ones first, then the most recently changed. */
-export function taskViews(): TaskSummary[] {
-  return all<TaskListRow>(`${TASK_SQL} ORDER BY tasks.closed_at IS NOT NULL, tasks.updated_at DESC, tasks.id DESC`).map((t) => {
+/** Every task: open ones first, then the most recently changed. `where` narrows it down. */
+export function taskViews(where = '1'): TaskSummary[] {
+  return all<TaskListRow>(`${TASK_SQL} WHERE ${where} ORDER BY tasks.closed_at IS NOT NULL, tasks.updated_at DESC, tasks.id DESC`).map((t) => {
     const latest = one<ViewRow>(`${VIEW_SQL} WHERE runs.task_id = ? ORDER BY runs.started_at DESC, runs.rowid DESC LIMIT 1`, t.id);
     const runs = one<{ n: number }>('SELECT COUNT(*) AS n FROM runs WHERE task_id = ?', t.id)?.n ?? 0;
     return { ...summary(t, latest), runs };
   });
 }
+
+/** Open tasks waiting on you: an agent has run on them and none is active or queued now. */
+export const needsYouTaskViews = () =>
+  taskViews(`tasks.closed_at IS NULL
+    AND EXISTS (SELECT 1 FROM runs WHERE runs.task_id = tasks.id)
+    AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.task_id = tasks.id AND runs.status IN (${ACTIVE}))`);
 
 /** One task with every run on it, oldest first (not runViews: that's newest first and capped). */
 export function taskView(id: number): TaskView | undefined {

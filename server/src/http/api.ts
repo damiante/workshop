@@ -19,7 +19,7 @@ import { requestPause, stopRun } from '../scheduler/runner.ts';
 import { getSettings, saveSettings, TICKET_ORDERS } from '../settings.ts';
 import { lifetimeSpend, USAGE_RANGES, usageHistory } from '../spend.ts';
 import { listSkills } from '../skills.ts';
-import { getTask, setTaskBypassLimits, setTaskClosed, setTaskOpenPr, taskTitle, taskView, taskViews } from '../tasks.ts';
+import { getTask, needsYouTaskViews, setTaskBypassLimits, setTaskClosed, setTaskOpenPr, taskTitle, taskView, taskViews } from '../tasks.ts';
 import { activeRunId, dependencyGraphs, dropOutsidePull, editLabels, getRepo, getTicket, isAllowedTicket, isOutsidePull, labelsOf, listTicketViews, needsYouViews, outsidePullView, repoRef, setBypassLimits, setDismissed, setPrioritised, setPush, storeOutsidePull, ticketInScope, ticketView, vcsFor, type TicketRow } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
 import { CONTENT_TYPES, extType, validName } from '../workflow/media.ts';
@@ -78,6 +78,7 @@ apiRouter.get('/overview', (_req, res) => {
     queuedRuns: runViews("runs.status = 'queued'").reverse(),
     publishWaiting: runViews("runs.status = 'publishing' AND runs.publish_retry_at IS NOT NULL"),
     needsYou: waiting.filter((t) => !t.dismissed),
+    needsYouTasks: needsYouTaskViews(),
     dismissed: waiting.filter((t) => t.dismissed),
     queue: queue.slice(0, OVERVIEW_QUEUE_LIMIT),
     queueTotal: queue.length,

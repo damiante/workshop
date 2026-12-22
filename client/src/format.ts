@@ -35,6 +35,16 @@ export function taskState(t: Pick<TaskSummary, 'closed' | 'latest'>): { label: s
   return { label: 'Done', tone: 'ok' };
 }
 
+/** What a task on the Needs you list wants from you, by how its latest agent ended. */
+export function taskNeeds(t: Pick<TaskSummary, 'closed' | 'latest'>): { label: string; tone: Tone; text: string } {
+  const state = taskState(t);
+  if (t.latest?.status === 'succeeded') {
+    if (t.latest.result?.outcome === 'needs_info') return { label: 'Question', tone: 'attention', text: "Answer the agent's questions, or close the task" };
+    if (t.latest.result?.outcome !== 'failed') return { label: 'Review', tone: 'attention', text: 'Review the outcome, then start another agent or close the task' };
+  }
+  return { ...state, text: 'See what happened, then start another agent or close the task' };
+}
+
 export const STAGE_TEXT: Record<Stage, string> = {
   design: 'Design',
   'design-review': 'Design review',

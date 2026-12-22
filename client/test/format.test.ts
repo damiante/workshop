@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RunView } from '../../server/src/api-types.ts';
-import { clock, runStatus, taskState, tokens, when } from '../src/format.ts';
+import { clock, runStatus, taskNeeds, taskState, tokens, when } from '../src/format.ts';
 
 describe('runStatus', () => {
   it('tells the reasons a run is paused apart', () => {
@@ -23,6 +23,16 @@ describe('taskState', () => {
   it("shows a run that failed or was stopped after the agent reported by how it ended", () => {
     expect(taskState({ closed: false, latest: run({ status: 'failed' }) })).toEqual({ label: 'Failed', tone: 'error' });
     expect(taskState({ closed: false, latest: run({ status: 'cancelled' }) }).label).toBe('Stopped');
+  });
+  it('says what a finished task needs from you, by how its agent ended', () => {
+    const needs = (over: object) => taskNeeds({ closed: false, latest: run(over) });
+    const result = (outcome: string) => ({ outcome, summary: 's', questions: [], tests: null, findings: [] });
+    expect(needs({})).toMatchObject({ label: 'Review', tone: 'attention' });
+    expect(needs({ result: null }).label).toBe('Review');
+    expect(needs({ result: result('needs_info') })).toMatchObject({ label: 'Question', tone: 'attention' });
+    expect(needs({ result: result('failed') })).toMatchObject({ label: 'Failed', tone: 'error' });
+    expect(needs({ status: 'failed' })).toMatchObject({ label: 'Failed', tone: 'error' });
+    expect(needs({ status: 'cancelled' }).label).toBe('Stopped');
   });
 });
 
