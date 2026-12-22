@@ -10,7 +10,7 @@ Workshop stores a ticket's state in labels on the issue, all prefixed `workshop/
 |---|---|
 | *(no workshop labels)* | New: classify next |
 | `workshop/size:xs` … `workshop/size:xl` | Set by the Classifier (the latest classification wins) |
-| `workshop/needs:browser` | Set by the Classifier (or you): Implementation and the Code reviewer run in the browser image |
+| `workshop/needs:browser` | Set by the Classifier (or you), for a web UI change or when the repository's own rules call for a browser test: Implementation, Build and the Code reviewer run in the browser image |
 | `workshop/stage:design` | Design next |
 | `workshop/stage:design-review` | Design adversary next |
 | `workshop/stage:implement` | Implementation next |

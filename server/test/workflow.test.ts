@@ -611,6 +611,15 @@ describe('capabilities', () => {
     expect(capabilitiesOf({ other: 'browser' })).toEqual([]);
   });
 
+  it('asks the Classifier for a browser when the repository requires browser tests, even for server code', () => {
+    // The schema carries the rule too, since it reaches a Classifier whose instructions the owner has customised.
+    const { capabilities } = (schemaFor('classifier') as { properties: { capabilities: { description: string } } }).properties;
+    for (const text of [DEFAULT_PROMPTS.classifier, capabilities.description]) {
+      expect(text).toMatch(/server code/);
+      expect(text).toMatch(/the repository's own rules \(AGENTS\.md, CLAUDE\.md/);
+    }
+  });
+
   it('describes the environment to the agent', () => {
     expect(environmentText(['browser'])).toContain('playwright screenshot');
     expect(environmentText([])).toContain('No browser is installed');
