@@ -410,6 +410,7 @@ const schemas: Record<string, Schema> = {
     queuedRuns: array(ref('RunView')),
     publishWaiting: array(ref('RunView')),
     needsYou: array(ref('TicketView')),
+    needsYouTasks: { ...array(ref('TaskSummary')), description: 'Open tasks whose latest agent has finished, however it ended. A task leaves the list when you start another agent on it or close it.' },
     dismissed: array(ref('TicketView')),
     queue: array(ref('QueueItem')),
     queueTotal: int,

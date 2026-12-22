@@ -619,6 +619,8 @@ export interface Overview {
   /** Finished agents whose work Workshop publishes once GitHub answers again. */
   publishWaiting: RunView[];
   needsYou: TicketView[];
+  /** Open tasks whose latest agent has finished, however it ended: review them, then start another agent or close the task. */
+  needsYouTasks: TaskSummary[];
   /** Needs-you items you dismissed. */
   dismissed: TicketView[];
   queue: QueueItem[];

@@ -1466,6 +1466,39 @@ describe('tasks', () => {
     expect(again.body.closed).toBe(true);
   });
 
+  it('lists a task under Needs you once its agent finishes, until another starts or you close it (#249)', async () => {
+    const needsYou = async () => (await request(app).get('/api/overview').set('cookie', cookie)).body.needsYouTasks as { id: number; latest: { id: string } }[];
+    const ids = async () => (await needsYou()).map((t) => t.id);
+    const fresh = Number(run("INSERT INTO tasks (repo_id, title, body, branch, created_at, updated_at) VALUES (?, 'Review me', 'Now.', 'workshop/task-z-review', 1, 1)", repo).lastInsertRowid);
+    const ins = "INSERT INTO runs (id, task_id, repo_id, agent, attempt, model, billing, status, started_at) VALUES (?, ?, ?, 'task', 1, 'm', 'subscription', ?, ?)";
+    const set = (id: string, status: string) => run('UPDATE runs SET status = ? WHERE id = ?', status, id);
+    try {
+      expect(await ids()).toEqual([]); // no agent has run on it, and an agent is working on the other task
+      run(ins, 'review-1', fresh, repo, 'running', 1);
+      for (const status of ['queued', 'starting', 'running', 'publishing', 'paused']) {
+        set('review-1', status);
+        expect(await ids(), status).toEqual([]);
+      }
+      for (const status of ['failed', 'cancelled', 'lost', 'succeeded']) {
+        set('review-1', status);
+        expect(await ids(), status).toEqual([fresh]);
+      }
+      expect(Object.keys((await needsYou())[0]).sort()).toEqual(Object.keys((OPENAPI.components.schemas.TaskSummary as { properties: object }).properties).sort());
+
+      // Relaunched: it leaves while the new agent is queued or working, and comes back with that agent's outcome.
+      run(ins, 'review-2', fresh, repo, 'queued', 2);
+      expect(await ids()).toEqual([]);
+      set('review-2', 'succeeded');
+      expect(await needsYou()).toMatchObject([{ id: fresh, latest: { id: 'review-2' } }]);
+
+      expect((await close(fresh, { closed: true })).status).toBe(200);
+      expect(await ids()).toEqual([]);
+    } finally {
+      run('DELETE FROM runs WHERE task_id = ?', fresh);
+      run('DELETE FROM tasks WHERE id = ?', fresh);
+    }
+  });
+
   it('queues a run when no host is free and answers 202 with it', async () => {
     const key = createConnection('model', 'anthropic', 'Tasks key', {}, { apiKey: 'sk-ant-api-tasks' });
     const savedAgent = one<{ model: string | null; billing: string }>("SELECT model, billing FROM agent_classes WHERE name = 'task'")!;
