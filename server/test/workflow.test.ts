@@ -1239,6 +1239,17 @@ describe('tasks', () => {
     expect(review).toContain('/work/repo/.workshop-tickets/');
   });
 
+  it("says how to read Workshop with the run's token, or that it can't", () => {
+    const p = { branch: 'workshop/task-3-x', base: 'main', publishes: true };
+    const text = taskProtocolText({ ...p, api: true });
+    expect(text).toContain('curl -H "Authorization: Bearer $WORKSHOP_TOKEN" "$WORKSHOP_URL/api/status"');
+    expect(text).toContain('The token is read-only and stops working when you finish.');
+    expect(text).not.toContain('WORKSHOP_PUBLIC_URL');
+    const without = taskProtocolText({ ...p, api: false });
+    expect(without).toContain("its `WORKSHOP_PUBLIC_URL` isn't set");
+    expect(without).not.toContain('WORKSHOP_TOKEN');
+  });
+
   it("carries the same rules about tests and background commands as a ticket's protocol", () => {
     const text = taskProtocolText({ branch: 'workshop/task-3-x', base: 'main', publishes: true });
     expect(text).toContain('`kill <pid>`');

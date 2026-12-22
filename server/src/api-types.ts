@@ -847,8 +847,10 @@ export interface ApiTokenView {
   scope: TokenScope;
   createdAt: number;
   lastUsedAt: number | null;
-  /** When the token stops working; null if it never expires. */
+  /** When the token stops working; null if it never expires, or if it belongs to a run. */
   expiresAt: number | null;
+  /** The task run Workshop made it for: it stops working when that agent stops. Null for tokens you created. */
+  runId: string | null;
 }
 
 /** Returned once, when a token is created. */

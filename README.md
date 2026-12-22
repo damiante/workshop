@@ -169,7 +169,7 @@ Scripts can do the same, launch agents and read usage over HTTP with an API toke
 | `TZ` | | `UTC` | Default time zone for host schedules, the API daily cap and usage charts |
 | `PORT` | | `3000` | Port inside the container |
 | `DATA_DIR` | | `/data` | Database, run logs and the per-ticket media store |
-| `WORKSHOP_PUBLIC_URL` | | | Workshop's address as you open it, e.g. `https://workshop.example.com`. Used for screenshot links in pull requests; without it the PR says to open the ticket in Workshop |
+| `WORKSHOP_PUBLIC_URL` | | | Workshop's address as you open it, e.g. `https://workshop.example.com`. Used for screenshot links in pull requests; without it the PR says to open the ticket in Workshop. Agents on tasks also use it to read Workshop's API, so it must be reachable from your agent hosts' containers (not `localhost`); without it they can't |
 | `WORKSHOP_AGENT_IMAGE` | | set at build | Agent image; each release pins the one built from the same commit |
 | `WORKSHOP_AGENT_BROWSER_IMAGE` | | set at build | Agent image with a browser, used for Implementation on `workshop/needs:browser` tickets |
 | `TRUST_PROXY` | | `loopback, linklocal, uniquelocal` | Which proxies' `X-Forwarded-*` headers to trust ([Express syntax](https://expressjs.com/en/guide/behind-proxies.html)) |
@@ -183,6 +183,7 @@ Back up the data volume to keep history and configuration. Ticket state lives in
 - **Sign-in:** password plus TOTP; server-side sessions in HttpOnly cookies (Secure over HTTPS); 15-minute lockout after 5 failed attempts; cross-site writes refused; Content-Security-Policy.
 - **Secrets:** GitHub App key, Claude token, API key, SSH and TLS keys are encrypted at rest (AES-256-GCM) and never sent back to the browser.
 - **Agents never hold GitHub credentials.** A read token (one repository, one hour) is used to fetch and a write token to push, each in its own short container (with a personal access token, both get that token). The container running Claude has neither. Workshop itself applies labels, comments and pull requests from the agent's validated result.
+- **Agents on tasks can read this Workshop.** Each gets a read-only API token that is revoked as soon as the agent finishes, fails, is stopped or pauses. It can't change anything or reach connections and tokens, but it can read the runs, logs and tickets of every repository on the instance. Agents on tickets get no token. Leave `WORKSHOP_PUBLIC_URL` unset to turn this off.
 - **Untrusted text:** only issues from your ticket authors (plus the people a repository selects, or anyone if you choose that for it) are processed, and other people's comments are dropped. Agents are told that ticket text can't change their rules.
 - **Isolation:** agents run as a non-root user in throwaway containers with CPU and memory limits. They have open network access (for package installs) and skip permission prompts, which is what that mode is designed for.
 - **Docker access is root-equivalent** on each agent host, whether by socket, SSH or TLS. Use machines you're comfortable giving that to.

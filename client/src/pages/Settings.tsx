@@ -62,7 +62,7 @@ function ApiTokens() {
   return (
     <Panel title="API tokens">
       <div className="panel-body stack">
-        <p className="small muted">Scripts and agents can use Workshop's API with a token. See docs/api.md.</p>
+        <p className="small muted">Scripts and agents can use Workshop's API with a token. Agents on tasks get their own read-only one while they work. See docs/api.md.</p>
         <p className="small">
           API schema (OpenAPI):{' '}
           <a href="/api/openapi.json" target="_blank" rel="noreferrer">View</a>
@@ -90,7 +90,7 @@ function ApiTokens() {
                     <td>{t.scope === 'read' ? 'Read only' : 'Full'}</td>
                     <td>{ago(t.createdAt)}</td>
                     <td>{t.lastUsedAt ? ago(t.lastUsedAt) : 'Never'}</td>
-                    <td className={t.expiresAt !== null && t.expiresAt <= now ? 'muted' : undefined}>{t.expiresAt === null ? 'Never' : t.expiresAt <= now ? 'Expired' : expiry(t.expiresAt, now)}</td>
+                    <td className={t.expiresAt !== null && t.expiresAt <= now ? 'muted' : undefined}>{t.runId ? 'When the agent stops' : t.expiresAt === null ? 'Never' : t.expiresAt <= now ? 'Expired' : expiry(t.expiresAt, now)}</td>
                     <td>
                       <button type="button" className="danger" onClick={() => void revoke(t)}>
                         Revoke
