@@ -82,12 +82,18 @@ export function allowanceBlock(a: AllowanceView | undefined, s: Settings, now: n
 }
 
 /**
- * Which usage window is over this subscription's limits, or null. Launches and running agents both stop on it.
+ * The limits work under way stops at. Between the 5-hour start and pause limits, new agents wait while running
+ * ones get the chance to finish: a pause outlasts the prompt cache, so the agent then pays to read its whole conversation again.
+ */
+export const stopLimits = (limits: Limits): Limits => ({ ...limits, fiveHour: limits.fiveHourStop });
+
+/**
+ * Which usage window is over these limits, or null: a subscription's own for a launch, its `stopLimits` for a running agent.
  * With a `burndown` line, the weekly window stops at the lower of it and the set limit.
  */
 export function thresholdBlock(
   w: { fiveHour: UsageWindow | null; sevenDay: UsageWindow | null },
-  limits: Limits,
+  limits: Pick<Limits, 'fiveHour' | 'weekly'>,
   s: Pick<Settings, 'timezone'>,
   now: number,
   burndown: number | null = null,

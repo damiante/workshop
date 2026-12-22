@@ -41,7 +41,11 @@ const schemas: Record<string, Schema> = {
     end: str,
     timezone: { ...nullable(str), description: "A time zone name like Australia/Melbourne. null means the instance's time zone." },
   }),
-  Limits: object({ fiveHour: num, weekly: num }),
+  Limits: object({
+    fiveHour: { ...num, description: 'No new agents start above this; those already running carry on.' },
+    fiveHourStop: { ...num, description: 'Running agents pause above this. Never below fiveHour.' },
+    weekly: { ...num, description: 'No new agents start above this, and running agents pause.' },
+  }),
   UsageWindow: object({ pct: num, resetsAt: nullable(int) }),
   Burndown: object({
     enabled: bool,
@@ -497,7 +501,7 @@ const paths: Record<string, Record<string, Op>> = {
   '/usage': { get: { summary: 'Claude allowance and limits per subscription, and today\'s API spend against each API key\'s limits.', ok: ref('Usage') } },
   '/usage/limits/{connectionId}': {
     put: {
-      summary: "Changes a Claude subscription's 5-hour and weekly limits (percentages, 0 to 100) and whether its weekly limit follows the burndown. Send only the ones to change.",
+      summary: "Changes a Claude subscription's 5-hour and weekly limits (percentages, 0 to 100) and whether its weekly limit follows the burndown. Send only the ones to change; fiveHourStop can't end up below fiveHour.",
       params: ['connectionId'],
       body: { type: 'object', properties: { ...(schemas.Limits as { properties: Record<string, Schema> }).properties, burndown: bool } },
       ok: ref('AllowanceView'),

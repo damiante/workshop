@@ -24,6 +24,7 @@ interface Row {
   error: string | null;
   updated_at: number;
   five_hour_max: number;
+  five_hour_stop: number;
   weekly_max: number;
   api_run_cap_usd: number;
   api_daily_cap_usd: number;
@@ -70,7 +71,7 @@ function fromRow(row: Row): Connection {
     checkedAt: row.checked_at,
     error: row.error,
     updatedAt: row.updated_at,
-    limits: { fiveHour: row.five_hour_max, weekly: row.weekly_max },
+    limits: { fiveHour: row.five_hour_max, fiveHourStop: row.five_hour_stop, weekly: row.weekly_max },
     apiCaps: { perRunUsd: row.api_run_cap_usd, dailyUsd: row.api_daily_cap_usd },
     paused: Boolean(row.paused),
     burndown: Boolean(row.burndown),
@@ -152,7 +153,7 @@ export function setModels(id: number, models: FoundModels, complete = true) {
 }
 
 export function setLimits(id: number, limits: Limits) {
-  run('UPDATE connections SET five_hour_max = ?, weekly_max = ? WHERE id = ?', limits.fiveHour, limits.weekly, id);
+  run('UPDATE connections SET five_hour_max = ?, five_hour_stop = ?, weekly_max = ? WHERE id = ?', limits.fiveHour, limits.fiveHourStop, limits.weekly, id);
   publish('allowance');
 }
 

@@ -521,6 +521,15 @@ export const MIGRATIONS = [
   ALTER TABLE connections ADD COLUMN models TEXT;
   ALTER TABLE connections ADD COLUMN models_checked_at INTEGER;
   `,
+  `
+  -- The 5-hour limit becomes two: new agents wait above five_hour_max, running ones pause above five_hour_stop (#250).
+  -- An existing limit becomes the range around it: 5 points under to 10 over, leaving you at least 5 unless it left less.
+  -- 0 and 100 meant nothing or everything, and still do.
+  ALTER TABLE connections ADD COLUMN five_hour_stop REAL NOT NULL DEFAULT 85;
+  UPDATE connections SET five_hour_stop = five_hour_max WHERE five_hour_max <= 0 OR five_hour_max >= 100;
+  UPDATE connections SET five_hour_stop = MAX(five_hour_max, MIN(95, five_hour_max + 10)), five_hour_max = MAX(0, five_hour_max - 5)
+    WHERE five_hour_max > 0 AND five_hour_max < 100;
+  `,
 ];
 
 export let db: DatabaseSync;

@@ -6,7 +6,7 @@ import { getConnection, hasApiKey, hasSubscription, listConnections, setBurndown
 import { getSettings } from './settings.ts';
 
 /** What a new connection starts with, and what a run judges by when its connection is gone. */
-export const DEFAULT_LIMITS: Limits = { fiveHour: 70, weekly: 80 };
+export const DEFAULT_LIMITS: Limits = { fiveHour: 70, fiveHourStop: 85, weekly: 80 };
 
 interface SampleRow {
   ts: number;

@@ -57,7 +57,7 @@ import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
 import { bestMatch } from '../workflow/similar.ts';
 import { planTransition, type Plan } from '../workflow/transitions.ts';
 import { check } from '../http/util.ts';
-import { ALLOWANCE_MAX_AGE_MS, formatTime, hostNetworkProblem, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, thresholdBlock } from './gates.ts';
+import { ALLOWANCE_MAX_AGE_MS, formatTime, hostNetworkProblem, isRateLimited, isTransient, joinRefs, PUBLISH_GIVE_UP_MS, publishRetryMinutes, stopLimits, thresholdBlock } from './gates.ts';
 import { networkDown } from './host-network.ts';
 import { advanceMerge, carryBranch } from './merge.ts';
 import { checkRaiseRate, MAX_RAISED_BODY, MAX_RAISED_TITLE, sameTitle, score, storeCreated } from './raise.ts';
@@ -517,9 +517,9 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     const s = getSettings();
     const now = Date.now();
     const stored = r.model_connection_id ? allowanceOf(r.model_connection_id) : null;
-    const limits = stored?.limits ?? DEFAULT_LIMITS;
+    const limits = stopLimits(stored?.limits ?? DEFAULT_LIMITS);
     // The weekly burndown line only holds launches: pausing a running agent for it would rebuild its prompt cache
-    // each time the line catches up. The 5-hour and weekly limits you set still pause it.
+    // each time the line catches up. The 5-hour pause limit and the weekly limit you set still pause it.
     const own = claude.usage ? thresholdBlock(claude.usage, limits, s, now) : null;
     if (own || !stored) return own;
     return stored.sampledAt && now - stored.sampledAt <= ALLOWANCE_MAX_AGE_MS ? thresholdBlock(stored, limits, s, now) : null;
