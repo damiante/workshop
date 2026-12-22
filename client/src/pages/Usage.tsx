@@ -416,7 +416,8 @@ function SubscriptionUsage({ allowance, now }: { allowance: AllowanceHistory[]; 
             ...(b.enabled ? [{ name: 'Burndown (dotted)', color: SERIES_COLORS[3], points: line, dotted: true }] : []),
           ];
           const marks = [
-            { label: `5-hour limit ${a.limits.fiveHour}%`, value: a.limits.fiveHour },
+            { label: `5-hour start limit ${a.limits.fiveHour}%`, value: a.limits.fiveHour },
+            { label: `5-hour pause limit ${a.limits.fiveHourStop}%`, value: a.limits.fiveHourStop },
             { label: `Weekly limit ${a.limits.weekly}%`, value: a.limits.weekly },
             ...(b.enabled && b.ceiling !== null ? [{ label: `Burndown ceiling ${Math.round(b.ceiling)}%`, value: b.ceiling }] : []),
           ];
@@ -433,7 +434,7 @@ function SubscriptionUsage({ allowance, now }: { allowance: AllowanceHistory[]; 
                     end={now}
                     series={series}
                     marks={marks}
-                    label={`${a.connectionName}: 5-hour and weekly usage over the last 7 days, with limits at ${a.limits.fiveHour}% and ${a.limits.weekly}%${b.enabled ? ', and the weekly burndown' : ''}.`}
+                    label={`${a.connectionName}: 5-hour and weekly usage over the last 7 days, with 5-hour limits at ${a.limits.fiveHour}% and ${a.limits.fiveHourStop}%, and a weekly limit at ${a.limits.weekly}%${b.enabled ? ', and the weekly burndown' : ''}.`}
                   />
                 </>
               )}

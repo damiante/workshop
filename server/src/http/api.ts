@@ -130,9 +130,11 @@ apiRouter.put('/usage/limits/:connectionId', (req, res) => {
   check(hasSubscription(c), "That isn't a Claude subscription connection.", 404);
   const b = req.body ?? {};
   const limits = { ...c.limits };
-  if (b.fiveHour !== undefined) limits.fiveHour = num(b.fiveHour, '5-hour limit', 0, 100);
+  if (b.fiveHour !== undefined) limits.fiveHour = num(b.fiveHour, '5-hour start limit', 0, 100);
+  if (b.fiveHourStop !== undefined) limits.fiveHourStop = num(b.fiveHourStop, '5-hour pause limit', 0, 100);
   if (b.weekly !== undefined) limits.weekly = num(b.weekly, 'Weekly limit', 0, 100);
   check(b.burndown === undefined || typeof b.burndown === 'boolean', 'Say whether this subscription should follow the weekly burndown.');
+  check(limits.fiveHourStop >= limits.fiveHour, `Running agents can't pause below where new ones stop starting. Set the 5-hour pause limit to ${limits.fiveHour}% or more, or lower the start limit.`);
   setLimits(c.id, limits);
   if (b.burndown !== undefined) setBurndown(c.id, b.burndown);
   forgetBurndown(c.id);

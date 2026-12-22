@@ -224,7 +224,7 @@ Priority only changes the order. It doesn't lift the operation mode or host sche
 
 ## Ignoring usage limits for a ticket
 
-**Ignore usage limits** on a ticket's card lets that ticket's agents start, keep running and resume while a Claude subscription is over your 5-hour or weekly limit. Every other ticket still waits for usage to drop under your limits. Use it for the one ticket you want now when the rest of the backlog can wait.
+**Ignore usage limits** on a ticket's card lets that ticket's agents start, keep running and resume while a Claude subscription is over your 5-hour (start and pause) or weekly limits. Every other ticket still waits for usage to drop under your limits. Use it for the one ticket you want now when the rest of the backlog can wait.
 
 Only your own limits are lifted. A usage limit Claude reports still stops the ticket's agents until it resets, and so does the rule that a subscription launch needs a fresh usage reading. The API daily cap, the operation mode, host schedules, the queue order and every other gate still apply. Combine it with **Prioritise** or a push if the ticket should also go first.
 

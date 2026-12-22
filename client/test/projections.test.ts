@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AllowanceHistory, BacklogPool, BacklogProjection, BurnRate, UsageHistory, WindowProjection } from '../../server/src/api-types.ts';
+import type { AllowanceHistory, BacklogPool, BacklogProjection, BurnRate, Limits, UsageHistory, WindowProjection } from '../../server/src/api-types.ts';
 import { burndownSummary, projectionSections } from '../src/projections.ts';
 
 const H = 3600_000;
@@ -12,7 +12,7 @@ const win = (p: Partial<WindowProjection>): WindowProjection => ({ pct: 40, rese
 const sub = (a: Partial<AllowanceHistory>): AllowanceHistory => ({
   connectionId: 1,
   connectionName: 'Claude-1',
-  limits: { fiveHour: 70, weekly: 80 },
+  limits: { fiveHour: 70, fiveHourStop: 70, weekly: 80 },
   burndown: { enabled: false, ceiling: null, target: 97, otherPerHour: 0.15, workshopPerHour: null, duty: null, bound: null, basis: { otherHours: 0, workshopHours: 0 } },
   weeks: [],
   samples: [],
@@ -43,22 +43,22 @@ const five = (a: Partial<AllowanceHistory>) => lines([sub(a)])[0];
 describe('projection windows', () => {
   it('says when the limit is reached, and 100%', () => {
     expect(five({ fiveHour: win({ limitAt: now + 3 * 60_000, fullAt: now + 6 * 60_000, resetsAt: now + 9 * 60_000 }) })).toBe(
-      'Claude-1, 5-hour window: 40% used, 10.0% an hour. Reaches your 70% limit at T3 and resets at T9. Reaches 100% at T6.',
+      'Claude-1, 5-hour window: 40% used, 10.0% an hour. Reaches your 70% start limit at T3 and resets at T9. Reaches 100% at T6.',
     );
   });
 
   it('says when the window resets first', () => {
-    expect(five({ fiveHour: win({ resetsAt: now + 60 * 60_000 }) })).toBe('Claude-1, 5-hour window: 40% used, 10.0% an hour. Resets at T60 before reaching your 70% limit.');
+    expect(five({ fiveHour: win({ resetsAt: now + 60 * 60_000 }) })).toBe('Claude-1, 5-hour window: 40% used, 10.0% an hour. Resets at T60 before reaching your 70% start limit.');
   });
 
   it('says over only above the limit', () => {
-    expect(five({ fiveHour: win({ pct: 75, over: true, limitAt: now }) })).toBe('Claude-1, 5-hour window: 75% used. Over your 70% limit until it resets at T180.');
-    expect(five({ fiveHour: win({ pct: 70, limitAt: now }) })).toBe('Claude-1, 5-hour window: 70% used. At your 70% limit; resets at T180.');
+    expect(five({ fiveHour: win({ pct: 75, over: true, limitAt: now }) })).toBe('Claude-1, 5-hour window: 75% used. Over your 70% start limit until it resets at T180.');
+    expect(five({ fiveHour: win({ pct: 70, limitAt: now }) })).toBe('Claude-1, 5-hour window: 70% used. At your 70% start limit; resets at T180.');
   });
 
   it('dates an old reading and never gives a time already past', () => {
     expect(five({ sampledAt: now - 60 * 60_000, fiveHour: win({ limitAt: now - 10 * 60_000 }) })).toBe(
-      'Claude-1, 5-hour window, as of T-60: 40% used, 10.0% an hour. At that pace it may already be at your 70% limit.',
+      'Claude-1, 5-hour window, as of T-60: 40% used, 10.0% an hour. At that pace it may already be at your 70% start limit.',
     );
   });
 
@@ -67,11 +67,11 @@ describe('projection windows', () => {
   });
 
   it('names the burndown target for the weekly window when it is lower than your limit', () => {
-    const week = (limits: { fiveHour: number; weekly: number }, enabled: boolean) =>
+    const week = (limits: Limits, enabled: boolean) =>
       lines([sub({ limits, burndown: { ...sub({}).burndown, enabled, ceiling: 50 }, sevenDay: win({ limitAt: now + 3 * 60_000 }) })])[1];
-    expect(week({ fiveHour: 70, weekly: 100 }, true)).toBe('Claude-1, weekly window: 40% used, 10.0% an hour. Reaches the 97% burndown target at T3 and resets at T180.');
-    expect(week({ fiveHour: 70, weekly: 80 }, true)).toBe('Claude-1, weekly window: 40% used, 10.0% an hour. Reaches your 80% limit at T3 and resets at T180.');
-    expect(week({ fiveHour: 70, weekly: 100 }, false)).toBe('Claude-1, weekly window: 40% used, 10.0% an hour. Reaches your 100% limit at T3 and resets at T180.');
+    expect(week({ fiveHour: 70, fiveHourStop: 70, weekly: 100 }, true)).toBe('Claude-1, weekly window: 40% used, 10.0% an hour. Reaches the 97% burndown target at T3 and resets at T180.');
+    expect(week({ fiveHour: 70, fiveHourStop: 70, weekly: 80 }, true)).toBe('Claude-1, weekly window: 40% used, 10.0% an hour. Reaches your 80% limit at T3 and resets at T180.');
+    expect(week({ fiveHour: 70, fiveHourStop: 70, weekly: 100 }, false)).toBe('Claude-1, weekly window: 40% used, 10.0% an hour. Reaches your 100% limit at T3 and resets at T180.');
   });
 
   it('says why there is no projection', () => {
@@ -205,7 +205,7 @@ describe('burndownSummary', () => {
       'Burndown 54% now (rising evenly), aiming for 97% at the reset. Your own use about 4.8% a day (30 hours of readings); not enough readings of agents running yet (1 hour).',
     );
     expect(burndownSummary({ ...b, ceiling: 70, bound: 'catchUp', workshopPerHour: 1.25, duty: 0.6 })).toBe(
-      'Burndown 70% now (raised to catch up), aiming for 97% at the reset. Your own use about 3.6% a day (0 hours of readings); agents add about 1.3% an hour while running, 60% of the time under your 5-hour limit.',
+      'Burndown 70% now (raised to catch up), aiming for 97% at the reset. Your own use about 3.6% a day (0 hours of readings); agents add about 1.3% an hour while running, 60% of the time under your 5-hour start limit.',
     );
     expect(burndownSummary(b)).toMatch(/^Burndown: needs a reading from this week, aiming for 97%/);
   });

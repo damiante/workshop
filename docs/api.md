@@ -39,7 +39,7 @@ curl $WORKSHOP/api/usage -H "Authorization: Bearer $TOKEN"
 
 # Change one subscription's usage limits (connection id from GET /api/usage; send any of them)
 curl -X PUT $WORKSHOP/api/usage/limits/3 -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' -d '{"fiveHour":50}'
+  -H 'Content-Type: application/json' -d '{"fiveHour":50,"fiveHourStop":65}'
 
 # Let the weekly burndown decide this subscription's weekly limit
 curl -X PUT $WORKSHOP/api/usage/limits/3 -H "Authorization: Bearer $TOKEN" \
@@ -104,11 +104,11 @@ curl -X POST $WORKSHOP/api/runs/<run id>/stop -H "Authorization: Bearer $TOKEN"
 
 `/api/overview`'s `queue` holds the first 8 tickets in queue order, and `queueTotal` counts all of them. `queueWaiting` says why the whole queue waits: each reason (`blockedBy`, with every `Depends on …` counted together as `Depends on other tickets`) and how many queued tickets it holds back, most first, with `reason: null` counting the tickets that could start. Tickets waiting on other tickets come last in the queue, after everything that could start.
 
-Usage limits are set per subscription. `PUT /api/settings` with the old global `fiveHourMax` or `weeklyMax` returns 400, and `/api/overview` and `/api/usage` no longer have a `thresholds` field: each `allowance` entry carries its own `limits`.
+Usage limits are set per subscription. `PUT /api/settings` with the old global `fiveHourMax` or `weeklyMax` returns 400, and `/api/overview` and `/api/usage` no longer have a `thresholds` field: each `allowance` entry carries its own `limits`: no new agents start above `fiveHour` or `weekly`, and running agents pause above `fiveHourStop` or `weekly`. Before `fiveHourStop` existed, `fiveHour` did both, so a script that lowers `fiveHour` to stop running agents too must now send both. A change that would leave `fiveHourStop` below `fiveHour` returns 400.
 
 API billing limits are set per connection too. `PUT /api/settings` with the old global `apiRunCapUsd` or `apiDailyCapUsd` returns 400, and `/api/usage` has an `apiCaps` entry for each connection with an API key (its `caps`, and `spentTodayUsd`) instead of those two fields. An API-billed agent uses the first key in your order that offers its model and is under its daily limit, so two keys with a $20 daily limit can spend up to $40 a day between them. Each run's budget is its key's per-run limit.
 
-Each `allowance` entry also has a `burndown`. With `burndown.enabled`, the weekly limit Workshop starts agents under is the lower of `limits.weekly` and `burndown.ceiling`, a line that rises through the week to `burndown.target` (100% minus a margin Workshop adjusts each week) at the reset. Agents already under way ignore it: they pause only on the set limits and Claude's own. `ceiling` is computed when it's off too, and is null without a weekly reading. `otherPerHour`, `workshopPerHour` and `duty` are the rates the line is shaped from, and `bound` says which part of the formula set it. `PUT /api/usage/limits/:id` takes `"burndown": true` or `false`; leaving it out keeps the current setting, and anything else returns 400. `/api/usage/history` adds `weeks`, how each closed week ended, and each sample's `ceiling`.
+Each `allowance` entry also has a `burndown`. With `burndown.enabled`, the weekly limit Workshop starts agents under is the lower of `limits.weekly` and `burndown.ceiling`, a line that rises through the week to `burndown.target` (100% minus a margin Workshop adjusts each week) at the reset. Agents already under way ignore it: they pause only on the set limits (`fiveHourStop` and `weekly`) and Claude's own. `ceiling` is computed when it's off too, and is null without a weekly reading. `otherPerHour`, `workshopPerHour` and `duty` are the rates the line is shaped from, and `bound` says which part of the formula set it. `PUT /api/usage/limits/:id` takes `"burndown": true` or `false`; leaving it out keeps the current setting, and anything else returns 400. `/api/usage/history` adds `weeks`, how each closed week ended, and each sample's `ceiling`.
 
 ## Launching
 

@@ -141,7 +141,7 @@ Once the App is installed, the **Repositories** list shows every repository it c
 
 - **Ticket authors:** Workshop only works on issues opened by these GitHub users, and leaves other people's comments out of what agents read. Keep this to yourself on public repositories. Each repository can also work on tickets from selected people or anyone ("Whose tickets" under Connections); your ticket authors always count.
 - **Time zone**, used for agent host schedules that don't set their own, the API daily cap and usage charts. Hours themselves are set per agent host.
-- **Allowance limits** (5-hour and weekly percentages) and **API caps** (per run and per day in dollars) are set per connection on the Connections page, not here. Claude warns at 90% of a window, and Workshop also holds new agents then, so limits above 90% have no effect.
+- **Allowance limits** (percentages of the 5-hour and weekly windows) and **API caps** (per run and per day in dollars) are set per connection on the Connections page, not here. The 5-hour window has two: no new agents start above the **start limit**, and running agents get to finish unless usage passes the **pause limit**. What's above the pause limit is left for your own use of Claude. Widen the gap if agents often pause; a paused agent has to read its whole conversation again when it resumes.
 
 Then switch the top bar from **Paused** to **Always on**. To move one ticket along while Workshop is paused, use **Run next stage** or **Run until it needs you** on its card on the Tickets page.
 

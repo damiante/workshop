@@ -18,7 +18,7 @@ import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '
 import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, lazy, openTicketsSql, pendingShapeSwitch, priorityGraph, workedTickets, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
-import { allowanceBlock, apiCapBlock, failingCheckBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, type ClockState, type HostLoad } from './gates.ts';
+import { allowanceBlock, apiCapBlock, failingCheckBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, stopLimits, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, queueRun, resume, startQueued, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
@@ -510,10 +510,15 @@ function moveTarget(r: RunRow, s: Settings, now: number) {
 /** You let this run's ticket or task past your subscription limits. */
 const bypassesLimits = (r: RunRow) => Boolean(r.ticket_id !== null ? getTicket(r.ticket_id)?.bypass_limits : getTask(r.task_id!)?.bypass_limits);
 
-/** Why a paused run can't carry on. Work under way isn't held by the weekly burndown line, only by the limits you set and Claude's own. */
+/**
+ * Why a paused run can't carry on. Work under way isn't held by the weekly burndown line, only by the limits you set
+ * and Claude's own. A run paused for its usage waits for the limit new agents start under: resumed any closer to
+ * the pause limit, it would soon pause again and rebuild its prompt cache twice.
+ */
 function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number) {
   const a = allowanceOf(connectionId);
-  return allowanceBlock({ ...a, burndown: { ...a.burndown, enabled: false } }, s, now, bypassesLimits(r));
+  const limits = r.pause_reason === 'threshold' ? a.limits : stopLimits(a.limits);
+  return allowanceBlock({ ...a, limits, burndown: { ...a.burndown, enabled: false } }, s, now, bypassesLimits(r));
 }
 
 /** Subscription runs only: the connection the run is on is paused. */

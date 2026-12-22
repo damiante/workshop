@@ -275,10 +275,16 @@ function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
       <strong className="small">Subscription limits</strong>
       <div className="fields">
         <LimitField
-          label="5-hour limit (%)"
-          help="No new agents start on this subscription above this, and its running agents pause after their current step until usage drops back under it. Claude's own warning at 90% also holds them, so higher values have no effect."
+          label="5-hour start limit (%)"
+          help="No new agents start on this subscription above this. Agents already running carry on, so most can finish."
           value={current.fiveHour}
           onChange={(n) => edit({ fiveHour: n })}
+        />
+        <LimitField
+          label="5-hour pause limit (%)"
+          help="Running agents pause after their current step above this, and resume once usage is back under the start limit. What's above it is left for your own use."
+          value={current.fiveHourStop}
+          onChange={(n) => edit({ fiveHourStop: n })}
         />
         <LimitField
           label="Weekly limit (%)"

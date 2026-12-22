@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { AllowanceView, HostSchedule, Limits, Settings } from '../src/api-types.ts';
 import { byQuality } from '../src/providers/anthropic/index.ts';
 import { DEFAULT_SETTINGS } from '../src/settings.ts';
-import { allowanceBlock, apiCapBlock, failingCheckBlock, hostNetworkProblem, ONE_AT_A_TIME, clockTopics, hostInSchedule, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
+import { allowanceBlock, apiCapBlock, failingCheckBlock, hostNetworkProblem, ONE_AT_A_TIME, clockTopics, hostInSchedule, stopLimits, thresholdBlock, dependencyBlock, inScope, isTransient, modeBlock, priorityAhead, place, poolFor, slotsFor, freeSlot, implicitPriority, waitingCounts, pickSubscription, publishRetryMinutes, pushEnded, pushRefusal, stepPriority, withinHours, type HostLoad } from '../src/scheduler/gates.ts';
 
 const s = (over: Partial<Settings> = {}): Settings => ({ ...DEFAULT_SETTINGS, timezone: 'Australia/Melbourne', ...over });
 const h = (over: Partial<HostSchedule> = {}) => ({ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '00:00', ...over, timezone: over.timezone ?? 'Australia/Melbourne' });
@@ -54,7 +54,7 @@ describe('allowance gate', () => {
     blockedUntil: null,
     unknown: false,
     tokens: { fiveHour: 0, sevenDay: 0 },
-    limits: { fiveHour: 70, weekly: 80 },
+    limits: { fiveHour: 70, fiveHourStop: 70, weekly: 80 },
     burndown: { enabled: false, ceiling: null, target: 97, otherPerHour: 0.15, workshopPerHour: null, duty: null, bound: null, basis: { otherHours: 0, workshopHours: 0 } },
     ...over,
   });
@@ -71,9 +71,9 @@ describe('allowance gate', () => {
 
   it("uses the subscription's own limits", () => {
     const high = { pct: 74, resetsAt: null };
-    expect(allowanceBlock(a({ fiveHour: high, limits: { fiveHour: 80, weekly: 80 } }), s(), now)).toBeNull();
-    expect(allowanceBlock(a({ fiveHour: high, limits: { fiveHour: 70, weekly: 80 } }), s(), now)).toMatch(/5-hour allowance at 74%/);
-    expect(allowanceBlock(a({ limits: { fiveHour: 70, weekly: 40 } }), s(), now)).toMatch(/Weekly allowance at 50%/);
+    expect(allowanceBlock(a({ fiveHour: high, limits: { fiveHour: 80, fiveHourStop: 80, weekly: 80 } }), s(), now)).toBeNull();
+    expect(allowanceBlock(a({ fiveHour: high, limits: { fiveHour: 70, fiveHourStop: 70, weekly: 80 } }), s(), now)).toMatch(/5-hour allowance at 74%/);
+    expect(allowanceBlock(a({ limits: { fiveHour: 70, fiveHourStop: 70, weekly: 40 } }), s(), now)).toMatch(/Weekly allowance at 50%/);
   });
 
   it('ignores a window whose reset has passed', () => {
@@ -101,7 +101,7 @@ describe('allowance gate', () => {
   it('says which window is over the thresholds and when it resets, for pausing running agents', () => {
     const five = { pct: 74, resetsAt: now + 600_000 };
     const week = { pct: 81, resetsAt: now + 86400_000 };
-    const L: Limits = { fiveHour: 70, weekly: 80 };
+    const L: Limits = { fiveHour: 70, fiveHourStop: 70, weekly: 80 };
     expect(thresholdBlock({ fiveHour: five, sevenDay: null }, L, s(), now)).toEqual({ reason: expect.stringMatching(/^5-hour allowance at 74%, resets \d\d:\d\d$/), resetsAt: five.resetsAt });
     expect(thresholdBlock({ fiveHour: null, sevenDay: week }, L, s(), now)).toEqual({ reason: expect.stringMatching(/^Weekly allowance at 81%, resets /), resetsAt: week.resetsAt });
     expect(thresholdBlock({ fiveHour: { pct: 70, resetsAt: null }, sevenDay: { pct: 80, resetsAt: null } }, L, s(), now)).toBeNull();
@@ -109,8 +109,20 @@ describe('allowance gate', () => {
     expect(thresholdBlock({ fiveHour: five, sevenDay: null }, { fiveHour: 80, weekly: 80 }, s(), now)).toBeNull();
   });
 
+  it('holds launches above the 5-hour start limit and running agents only above the pause limit', () => {
+    const L: Limits = { fiveHour: 75, fiveHourStop: 90, weekly: 80 };
+    const at = (pct: number) => ({ fiveHour: { pct, resetsAt: null }, sevenDay: null });
+    const held = (pct: number) => [thresholdBlock(at(pct), L, s(), now), thresholdBlock(at(pct), stopLimits(L), s(), now)].map(Boolean);
+    expect(held(75)).toEqual([false, false]);
+    expect(held(76)).toEqual([true, false]);
+    expect(held(90)).toEqual([true, false]);
+    expect(held(91)).toEqual([true, true]);
+    // The weekly window has one limit for both.
+    expect(thresholdBlock({ fiveHour: null, sevenDay: { pct: 81, resetsAt: null } }, stopLimits(L), s(), now)?.reason).toMatch(/^Weekly/);
+  });
+
   it('stops the weekly window at the lower of the set limit and the burndown, and names the line it hit', () => {
-    const L: Limits = { fiveHour: 70, weekly: 80 };
+    const L: Limits = { fiveHour: 70, fiveHourStop: 70, weekly: 80 };
     const w = (pct: number) => ({ fiveHour: null, sevenDay: { pct, resetsAt: now + 86400_000 } });
     expect(thresholdBlock(w(52), L, s(), now, 50)?.reason).toMatch(/^Weekly allowance at 52%, over the burndown ceiling of 50%, resets /);
     expect(thresholdBlock(w(49), L, s(), now, 50)).toBeNull();

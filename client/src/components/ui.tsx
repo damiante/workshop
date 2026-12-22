@@ -6,27 +6,34 @@ export function Status({ tone, children }: { tone: Tone; children: ReactNode }) 
   return <span className={`status ${tone}`}>{children}</span>;
 }
 
-/** A usage bar with your limit as a solid line and, when the weekly burndown is on, its line dotted. */
-export function Meter({ label, window, threshold, burndown = null, target }: { label: string; window: UsageWindow | null; threshold: number; burndown?: number | null; target?: number }) {
+/** A usage bar with your limit as a solid line, a second one where running agents pause (`stop`) when that differs, and the weekly burndown's line dotted when it's on. */
+export function Meter({ label, window, threshold, stop = threshold, burndown = null, target }: { label: string; window: UsageWindow | null; threshold: number; stop?: number; burndown?: number | null; target?: number }) {
   const pct = window && (!window.resetsAt || window.resetsAt > Date.now()) ? window.pct : 0;
   const line = burndown === null ? threshold : Math.min(threshold, burndown);
   const title =
-    burndown === null
-      ? `Workshop starts no new agents above ${threshold}%`
-      : `Solid line: your limit, ${threshold}%. Dotted line: the burndown, ${Math.round(burndown)}% now${target === undefined ? '' : `, rising to ${target}% by the reset`}. No new agents start above the lower one.`;
+    stop > threshold
+      ? `No new agents start above ${threshold}%. Running agents carry on, and pause above ${stop}%.`
+      : burndown === null
+        ? `Workshop starts no new agents above ${threshold}%`
+        : `Solid line: your limit, ${threshold}%. Dotted line: the burndown, ${Math.round(burndown)}% now${target === undefined ? '' : `, rising to ${target}% by the reset`}. No new agents start above the lower one.`;
+  const limits =
+    stop > threshold
+      ? `no new agents above ${threshold}%, running agents pause above ${stop}%`
+      : `limit ${threshold}%${burndown === null ? '' : `, burndown ${Math.round(burndown)}%`}`;
   return (
     <div className="meter" title={title}>
       <span>{label}</span>
       <div
         className="meter-track"
         role="meter"
-        aria-label={burndown === null ? `${label} allowance used, limit ${threshold}%` : `${label} allowance used, limit ${threshold}%, burndown ${Math.round(burndown)}%`}
+        aria-label={`${label} allowance used, ${limits}`}
         aria-valuenow={Math.round(pct)}
         aria-valuemin={0}
         aria-valuemax={100}
       >
         <div className={`meter-fill${pct > line ? ' over' : ''}`} style={{ width: `${Math.min(100, pct)}%` }} />
         <div className="meter-mark" style={{ left: `${threshold}%` }} />
+        {stop > threshold && <div className="meter-mark" style={{ left: `${stop}%` }} />}
         {burndown !== null && <div className="meter-mark burndown" style={{ left: `${Math.min(100, burndown)}%` }} />}
       </div>
       <span className="muted">

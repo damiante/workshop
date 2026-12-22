@@ -21,7 +21,7 @@ vi.mock('../src/providers/index.ts', async (importOriginal) => ({
 
 const { agentViews, getAgent, markReviewed, seedAgents, updateAgent } = await import('../src/agents.ts');
 const { clearAlert } = await import('../src/alerts.ts');
-const { allowanceOf, closeWeeks, forgetRates, recordLimit, recordProbe } = await import('../src/allowance.ts');
+const { allowanceOf, closeWeeks, DEFAULT_LIMITS, forgetRates, recordLimit, recordProbe } = await import('../src/allowance.ts');
 const { allowanceBlock, ONE_AT_A_TIME } = await import('../src/scheduler/gates.ts');
 const { config } = await import('../src/config.ts');
 const { initCrypto } = await import('../src/crypto.ts');
@@ -656,12 +656,13 @@ describe('runner', () => {
     beforeEach(() => {
       setConnectionStatus(ids.env, 'ok');
       saveSettings({ mode: 'always' });
+      setLimits(ids.model, { fiveHour: 60, fiveHourStop: 70, weekly: 80 });
       run('DELETE FROM alerts');
       run('DELETE FROM allowance_samples'); // an earlier test leaves one stamped in the future
       low();
     });
     afterEach(() => {
-      setLimits(ids.model, { fiveHour: 70, weekly: 80 });
+      setLimits(ids.model, DEFAULT_LIMITS);
       saveSettings({ mode: 'paused' });
       low();
     });
@@ -793,7 +794,7 @@ describe('runner', () => {
       resumePaused(getSettings(), Date.now());
       expect(getRun(id)!.status).toBe('paused');
 
-      setLimits(ids.model, { fiveHour: 80, weekly: 80 });
+      setLimits(ids.model, { fiveHour: 80, fiveHourStop: 80, weekly: 80 });
       resumePaused(getSettings(), Date.now());
       expect(getRun(id)).toMatchObject({ pause_reason: null, resets_at: null });
       await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
@@ -821,11 +822,11 @@ describe('runner', () => {
         fake.env = new FakeEnv({ prepare: ['ok'], run: [DONE], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
         recordProbe(ids.model, { pct: 75, resetsAt: Date.now() + 3600_000 }, null);
 
-        setLimits(other, { fiveHour: 90, weekly: 90 });
+        setLimits(other, { fiveHour: 90, fiveHourStop: 90, weekly: 90 });
         resumePaused(getSettings(), Date.now());
         expect(getRun(id)!.status).toBe('paused');
 
-        setLimits(ids.model, { fiveHour: 80, weekly: 80 });
+        setLimits(ids.model, { fiveHour: 80, fiveHourStop: 80, weekly: 80 });
         resumePaused(getSettings(), Date.now());
         await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
       } finally {
@@ -834,11 +835,55 @@ describe('runner', () => {
     });
 
     it('pauses at its own subscription\'s limit', async () => {
-      setLimits(ids.model, { fiveHour: 40, weekly: 80 });
+      setLimits(ids.model, { fiveHour: 40, fiveHourStop: 40, weekly: 80 });
       const { env, state } = killable([rate(0.5), toolUse('a'), toolResult('a'), DONE]);
       fake.env = env;
       expect(await settle(go())).toMatchObject({ status: 'paused', pause_reason: 'threshold' });
       expect(state.killedAt).toBe(3);
+    });
+
+    describe('between the 5-hour start and pause limits', () => {
+      const at = (pct: number) => recordProbe(ids.model, { pct, resetsAt: Date.now() + 3600_000 }, null);
+      const finishing = () => new FakeEnv({ prepare: ['ok'], run: [DONE], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+      const between = 75;
+      beforeEach(() => setLimits(ids.model, { fiveHour: 70, fiveHourStop: 80, weekly: 80 }));
+
+      it('lets a running agent finish but holds new launches', async () => {
+        const { env, state } = killable([rate(between / 100), toolUse('a'), toolResult('a'), DONE]);
+        fake.env = env;
+        expect((await settle(go())).status).toBe('succeeded');
+        expect(state.killedAt).toBe(-1);
+        expect(allowanceBlock(allowanceOf(ids.model), getSettings(), Date.now())).toMatch(/^5-hour allowance at 75%/);
+      });
+
+      it('keeps a run that was paused for its usage waiting until usage is under the start limit', async () => {
+        const { env } = killable([rate(0.85), toolUse('a'), toolResult('a'), DONE]);
+        fake.env = env;
+        const id = go();
+        expect(await settle(id)).toMatchObject({ status: 'paused', pause_reason: 'threshold' });
+        fake.env = finishing();
+        at(between);
+        resumePaused(getSettings(), Date.now());
+        expect(getRun(id)!.status).toBe('paused');
+        at(70);
+        resumePaused(getSettings(), Date.now());
+        await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
+      });
+
+      it('resumes a run that was paused for another reason', async () => {
+        const { env } = killable([rate(0.85), toolUse('a'), toolResult('a'), DONE]);
+        fake.env = env;
+        const id = go();
+        await settle(id);
+        run("UPDATE runs SET pause_reason = 'connection', resets_at = NULL WHERE id = ?", id);
+        fake.env = finishing();
+        at(85);
+        resumePaused(getSettings(), Date.now());
+        expect(getRun(id)!.status).toBe('paused');
+        at(between);
+        resumePaused(getSettings(), Date.now());
+        await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
+      });
     });
 
     describe('on a ticket you let past your limits', () => {
@@ -889,7 +934,7 @@ describe('runner', () => {
 
       beforeEach(() => {
         forgetRates();
-        setLimits(ids.model, { fiveHour: 70, weekly: 100 });
+        setLimits(ids.model, { fiveHour: 70, fiveHourStop: 70, weekly: 100 });
         setBurndown(ids.model, true);
         week(10);
       });
@@ -1324,6 +1369,14 @@ describe('runner', () => {
         recordProbe(ids.model, { pct: 95, resetsAt: Date.now() + 3600_000 }, null);
         expect(() => resumeNow(id)).toThrow(/^Can't resume yet: /);
         expect(getRun(id)!.status).toBe('paused');
+      });
+
+      it('resumes above the 5-hour start limit, up to the pause limit', async () => {
+        const id = await pausedRun();
+        recordProbe(ids.model, { pct: DEFAULT_LIMITS.fiveHourStop, resetsAt: Date.now() + 3600_000 }, null);
+        fake.env = new FakeEnv({ prepare: ['ok'], run: [DONE], publish: [PUSHED] });
+        resumeNow(id);
+        await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
       });
 
       it('resumes over the thresholds when you let the ticket past your limits', async () => {
@@ -3478,7 +3531,7 @@ describe('subscription order', () => {
   afterEach(() => {
     run('DELETE FROM connections WHERE id = ?', second);
     run('DELETE FROM allowance_samples');
-    setLimits(ids.model, { fiveHour: 70, weekly: 80 });
+    setLimits(ids.model, DEFAULT_LIMITS);
     setConnectionPaused(ids.model, false);
   });
 
@@ -3486,14 +3539,14 @@ describe('subscription order', () => {
     reading(ids.model, 60);
     reading(second, 60);
     expect(pick()).toMatchObject({ modelConnectionId: ids.model, blockedBy: null });
-    setLimits(ids.model, { fiveHour: 50, weekly: 80 });
+    setLimits(ids.model, { fiveHour: 50, fiveHourStop: 50, weekly: 80 });
     expect(pick()).toMatchObject({ modelConnectionId: second, blockedBy: null });
-    setLimits(second, { fiveHour: 55, weekly: 80 });
+    setLimits(second, { fiveHour: 55, fiveHourStop: 55, weekly: 80 });
     expect(pick().blockedBy).toMatch(/^5-hour allowance at 60%/);
   });
 
   it('starts a new subscription at the default limits', () => {
-    expect(allowanceOf(second).limits).toEqual({ fiveHour: 70, weekly: 80 });
+    expect(allowanceOf(second).limits).toEqual({ fiveHour: 70, fiveHourStop: 85, weekly: 80 });
   });
 
   it('uses the first subscription in your order, and the next when it is over your limits', () => {

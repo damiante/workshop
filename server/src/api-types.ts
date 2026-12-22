@@ -491,7 +491,11 @@ export interface UsageWindow {
 
 /** Usage limits as percentages of a subscription's 5-hour and weekly windows. */
 export interface Limits {
+  /** No new agents start above this. Those already running carry on. */
   fiveHour: number;
+  /** Running agents pause above this; never below `fiveHour`. */
+  fiveHourStop: number;
+  /** No new agents start above this, and running agents pause. */
   weekly: number;
 }
 
@@ -507,7 +511,7 @@ export interface AllowanceView {
   unknown: boolean;
   /** Tokens (input including cache, plus output) that runs on this connection used in the last 5 hours and 7 days. */
   tokens: { fiveHour: number; sevenDay: number };
-  /** No new agents start on this subscription above these, and its running agents pause. With the burndown on, the weekly one applies as `min(limits.weekly, burndown.ceiling)`. */
+  /** With the burndown on, new agents wait for the weekly window at `min(limits.weekly, burndown.ceiling)`. */
   limits: Limits;
   burndown: Burndown;
 }
@@ -525,7 +529,7 @@ export interface Burndown {
   /** Weekly percentage points per hour: use that isn't Workshop's agents, and the agents' own while running (null until known). */
   otherPerHour: number;
   workshopPerHour: number | null;
-  /** Share of the time the 5-hour limit lets agents run, 0 to 1; null until known. */
+  /** Share of the time the 5-hour start limit lets agents run, 0 to 1; null until known. */
   duty: number | null;
   /** Which term set the ceiling now; null with no ceiling. */
   bound: BurndownBound | null;

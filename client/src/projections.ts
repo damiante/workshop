@@ -39,7 +39,7 @@ function subscriptionLines(a: AllowanceHistory, now: number, time: Time): { key:
   if (a.blockedUntil) return [{ key: `${id}`, text: `${a.connectionName}: Claude reported a usage limit; resumes at ${time(a.blockedUntil)}.` }];
   if (a.unknown) return [{ key: `${id}`, text: `${a.connectionName}: Claude doesn't report this subscription's usage. See its burn rate above.` }];
   return [
-    { key: `${id}-5h`, text: windowLine(`${a.connectionName}, 5-hour window`, a, a.fiveHour, a.limits.fiveHour, now, time) },
+    { key: `${id}-5h`, text: windowLine(`${a.connectionName}, 5-hour window`, a, a.fiveHour, a.limits.fiveHour, now, time, `your ${a.limits.fiveHour}% start limit`) },
     { key: `${id}-7d`, text: weeklyLine(a, now, time) },
   ];
 }
@@ -187,7 +187,7 @@ export function burndownSummary(b: Burndown): string {
   if (b.workshopPerHour === null) text += `; not enough readings of agents running yet (${hours(b.basis.workshopHours)}).`;
   else {
     text += `; agents add about ${b.workshopPerHour.toFixed(1)}% an hour while running`;
-    text += b.duty === null ? '.' : `, ${Math.round(b.duty * 100)}% of the time under your 5-hour limit.`;
+    text += b.duty === null ? '.' : `, ${Math.round(b.duty * 100)}% of the time under your 5-hour start limit.`;
   }
   return text;
 }

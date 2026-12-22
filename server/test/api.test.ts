@@ -492,16 +492,28 @@ describe('usage limits per subscription', () => {
 
   it('lists each subscription with its limits', async () => {
     const res = await request(app).get('/api/usage').set('cookie', cookie);
-    expect(res.body.allowance).toEqual([expect.objectContaining({ connectionId: sub, limits: { fiveHour: 70, weekly: 80 } })]);
-    expect((await request(app).get('/api/overview').set('cookie', cookie)).body.allowance[0].limits).toEqual({ fiveHour: 70, weekly: 80 });
+    expect(res.body.allowance).toEqual([expect.objectContaining({ connectionId: sub, limits: { fiveHour: 70, fiveHourStop: 85, weekly: 80 } })]);
+    expect((await request(app).get('/api/overview').set('cookie', cookie)).body.allowance[0].limits).toEqual({ fiveHour: 70, fiveHourStop: 85, weekly: 80 });
   });
 
   it('saves the limits you send and keeps the rest', async () => {
     const res = await request(app).put(`/api/usage/limits/${sub}`).set('cookie', cookie).send({ fiveHour: 50 });
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ connectionId: sub, connectionName: 'Claude', limits: { fiveHour: 50, weekly: 80 } });
+    expect(res.body).toMatchObject({ connectionId: sub, connectionName: 'Claude', limits: { fiveHour: 50, fiveHourStop: 85, weekly: 80 } });
     await request(app).put(`/api/usage/limits/${sub}`).set('cookie', cookie).send({ weekly: 90.5 });
-    expect((await request(app).get('/api/usage').set('cookie', cookie)).body.allowance[0].limits).toEqual({ fiveHour: 50, weekly: 90.5 });
+    expect((await request(app).get('/api/usage').set('cookie', cookie)).body.allowance[0].limits).toEqual({ fiveHour: 50, fiveHourStop: 85, weekly: 90.5 });
+  });
+
+  it('sets where running agents pause, which is never below where new ones stop starting', async () => {
+    const put = (body: object) => request(app).put(`/api/usage/limits/${sub}`).set('cookie', cookie).send(body);
+    expect((await put({ fiveHour: 75, fiveHourStop: 90 })).body.limits).toMatchObject({ fiveHour: 75, fiveHourStop: 90 });
+    for (const body of [{ fiveHourStop: 74 }, { fiveHour: 91 }]) {
+      const res = await put(body);
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/^Running agents can't pause below where new ones stop starting\. Set the 5-hour pause limit to \d+% or more/);
+    }
+    expect((await request(app).get('/api/usage').set('cookie', cookie)).body.allowance[0].limits).toMatchObject({ fiveHour: 75, fiveHourStop: 90 });
+    expect((await put({ fiveHour: 80, fiveHourStop: 80 })).status).toBe(200); // the same for both is one limit, as before
   });
 
   it('turns the weekly burndown on and off, and keeps it when the body leaves it out', async () => {
@@ -520,7 +532,7 @@ describe('usage limits per subscription', () => {
   });
 
   it('validates the limits', async () => {
-    for (const body of [{ fiveHour: 101 }, { weekly: -1 }, { fiveHour: 'lots' }]) {
+    for (const body of [{ fiveHour: 101 }, { fiveHourStop: 101 }, { weekly: -1 }, { fiveHour: 'lots' }]) {
       const res = await request(app).put(`/api/usage/limits/${sub}`).set('cookie', cookie).send(body);
       expect(res.status).toBe(400);
       expect(res.body.error).toMatch(/limit must be between 0 and 100/);
@@ -571,6 +583,18 @@ describe('usage limits per subscription', () => {
     expect(migrate({ mode: 'always', fiveHourMax: 55, weeklyMax: 65 })).toEqual({ conn: { five_hour_max: 55, weekly_max: 65 }, settings: { mode: 'always' } });
     expect(migrate(null)).toEqual({ conn: { five_hour_max: 70, weekly_max: 80 }, settings: null });
     expect(migrate({ mode: 'paused' })).toEqual({ conn: { five_hour_max: 70, weekly_max: 80 }, settings: { mode: 'paused' } });
+  });
+
+  it('migrates a 5-hour limit to the range around it', () => {
+    const at = MIGRATIONS.findIndex((m) => m.includes('ADD COLUMN five_hour_stop'));
+    const db = new DatabaseSync(':memory:');
+    for (const m of MIGRATIONS.slice(0, at)) db.exec(m);
+    const old = [80, 70, 90, 98, 3, 0, 100];
+    for (const pct of old) db.prepare("INSERT INTO connections (kind, provider, name, config, created_at, updated_at, five_hour_max) VALUES ('model', 'anthropic', 'c', '{}', 0, 0, ?)").run(pct);
+    db.exec(MIGRATIONS[at]);
+    const rows = db.prepare('SELECT five_hour_max AS start, five_hour_stop AS stop FROM connections ORDER BY id').all() as { start: number; stop: number }[];
+    db.close();
+    expect(rows.map((r) => [r.start, r.stop])).toEqual([[75, 90], [65, 80], [85, 95], [93, 98], [0, 13], [0, 0], [100, 100]]);
   });
 
   it('migrates the global hours onto every agent host', () => {
