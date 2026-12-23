@@ -59,6 +59,7 @@ const schemas: Record<string, Schema> = {
   AutoStart: object({
     limit: { ...num, description: 'limits.fiveHour before it is cut off at 0. Below 0, nothing new starts even in an empty window.' },
     running: { ...int, description: "This subscription's agents starting or running now." },
+    throttled: { ...int, description: 'Its agents paused to let older ones finish. They count as running, and while there are any the limit does not rise as others finish.' },
     perAgent: { ...num, description: 'Points of the 5-hour window each of them, and the next one, is expected to use.' },
     fixed: { ...num, description: 'The fixed start limit it goes back to when this is turned off.' },
   }),
@@ -238,7 +239,7 @@ const schemas: Record<string, Schema> = {
     startedAt: int,
     endedAt: nullable(int),
     resetsAt: nullable(int),
-    pauseReason: nullable(enumOf('limit', 'threshold', 'manual', 'connection')),
+    pauseReason: nullable(enumOf('limit', 'threshold', 'throttle', 'manual', 'connection')),
     pauseRequested: bool,
     mediaCount: int,
     batch: { ...nullable(ref('RunBatch')), description: 'The ticket batch a task run left in .workshop-tickets/; null for ticket runs and runs without one.' },

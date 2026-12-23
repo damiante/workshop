@@ -1,8 +1,8 @@
 import { getAgent } from '../agents.ts';
 import { resumeLoads } from '../batches.ts';
 import { clearAlert, raiseAlert, updateAlert } from '../alerts.ts';
-import { releaseLimit, allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
-import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostSchedule, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
+import { agentsAhead, releaseLimit, allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
+import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostSchedule, type HostView, type Limits, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
 import { config } from '../config.ts';
 import { all, one, run } from '../db.ts';
 import { sweepMedia } from '../media.ts';
@@ -14,6 +14,7 @@ import { appendLog, deleteLog, getRun, OOM_ERROR, RUNNING_SQL, type RunRow } fro
 import { check, HttpError } from '../http/util.ts';
 import { sweepExpiredTokens } from '../http/tokens.ts';
 import { getSettings } from '../settings.ts';
+import { giveWayLimit, resumeLimit } from '../start-limit.ts';
 import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '../tasks.ts';
 import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, lazy, openTicketsSql, pendingShapeSwitch, priorityGraph, workedTickets, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
@@ -236,8 +237,8 @@ async function allocateOnce() {
   const queue = allocate(s, now);
   probeStale(queue);
   const nextClock: ClockState = {
-    // The burndown's whole points and the start limit: the meters move with them.
-    blocks: JSON.stringify(allowanceViews().map((a) => [a.connectionId, a.blockedUntil, a.burndown.ceiling === null ? null : Math.floor(a.burndown.ceiling), a.limits.fiveHour])),
+    // The burndown's whole points, the start limit and what it counts: the meters move with them.
+    blocks: JSON.stringify(allowanceViews().map((a) => [a.connectionId, a.blockedUntil, a.burndown.ceiling === null ? null : Math.floor(a.burndown.ceiling), a.limits.fiveHour, a.autoStart?.running, a.autoStart?.throttled])),
     queue: JSON.stringify(queue.map((c) => [c.ticket.id, c.blockedBy])),
     hosts: JSON.stringify(hostLoads(now, s.timezone).map((h) => [h.id, h.inSchedule])),
   };
@@ -513,13 +514,29 @@ const bypassesLimits = (r: RunRow) => Boolean(r.ticket_id !== null ? getTicket(r
 /**
  * Why a paused run can't carry on. Work under way isn't held by the weekly burndown line, only by the limits you set
  * and Claude's own. A run paused for its usage waits for the limit new agents start under: resumed any closer to
- * the pause limit, it would soon pause again and rebuild its prompt cache twice.
+ * the pause limit, it would soon pause again and rebuild its prompt cache twice. With the automatic start limit that
+ * is room for the agents running and this one, but one paused to let older agents finish also resumes when none is
+ * left running, up to the pause limit: unless that limit has stopped an agent, there's always one working.
  */
 function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number) {
   const a = allowanceOf(connectionId);
-  const at = r.pause_reason === 'threshold' ? a : { ...a, limits: stopLimits(a.limits), autoStart: null };
-  return allowanceBlock({ ...at, burndown: { ...a.burndown, enabled: false } }, s, now, bypassesLimits(r));
+  const under = (limits: Limits) => allowanceBlock({ ...a, limits, autoStart: null, burndown: { ...a.burndown, enabled: false } }, s, now, bypassesLimits(r));
+  const stop = stopLimits(a.limits);
+  if (!a.autoStart || !a.fiveHour) return under(r.pause_reason === 'threshold' ? a.limits : stop);
+  const { running, perAgent } = a.autoStart;
+  if (r.pause_reason === 'threshold' || r.pause_reason === 'throttle') {
+    const alone = r.pause_reason === 'throttle' && running === 0 && !pausedAtLimit(connectionId);
+    return under({ ...stop, fiveHour: resumeLimit(stop.fiveHour, running, perAgent, alone) });
+  }
+  const full = under(stop);
+  if (full) return full;
+  // Paused for another reason: it resumes unless it would give way to older agents at once.
+  const crowded = under({ ...stop, fiveHour: giveWayLimit(stop.fiveHour, agentsAhead(r), perAgent) });
+  return crowded && `${crowded}, and older agents finish first`;
 }
+
+/** The 5-hour or weekly limit you set has paused an agent on this subscription: its burn-down is over until there's room again. */
+const pausedAtLimit = (connectionId: number) => Boolean(one("SELECT 1 FROM runs WHERE model_connection_id = ? AND status = 'paused' AND pause_reason = 'threshold'", connectionId));
 
 /** Subscription runs only: the connection the run is on is paused. */
 const onPausedSubscription = (r: RunRow) => r.billing === 'subscription' && Boolean(getConnection(r.model_connection_id)?.paused);
@@ -527,7 +544,8 @@ const onPausedSubscription = (r: RunRow) => r.billing === 'subscription' && Bool
 export function resumePaused(s: Settings, now: number) {
   const modeReason = modeBlock(s);
   const hosts = hostLoads();
-  for (let r of all<RunRow>("SELECT * FROM runs WHERE status = 'paused'")) {
+  // Oldest first: each one resumed takes room from the next.
+  for (let r of all<RunRow>("SELECT * FROM runs WHERE status = 'paused' ORDER BY started_at, id")) {
     if (onPausedSubscription(r)) {
       const to = moveTarget(r, s, now);
       if (to) {
@@ -551,7 +569,7 @@ export function resumePaused(s: Settings, now: number) {
     // Neither do they hold a task or a ticket you pushed: you asked for those.
     if (modeReason && r.pause_reason !== 'connection' && r.ticket_id !== null && !getTicket(r.ticket_id)?.push) continue;
     // A threshold pause also ends early when you raise that subscription's limits: allowanceBlock below decides.
-    if (r.pause_reason !== 'threshold' && r.resets_at && r.resets_at > now) continue;
+    if (r.pause_reason !== 'threshold' && r.pause_reason !== 'throttle' && r.resets_at && r.resets_at > now) continue;
     if (r.billing === 'subscription' && r.model_connection_id) {
       const block = continueBlock(r, r.model_connection_id, s, now);
       if (block === 'Checking allowance') void probeAllowance(r.model_connection_id).catch(() => {});

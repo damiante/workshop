@@ -58,7 +58,7 @@ describe('projection windows', () => {
   });
 
   it('measures against the pause limit while the start limit moves with the agents running', () => {
-    const auto = { limits: { fiveHour: 61, fiveHourStop: 85, weekly: 80 }, autoStart: { limit: 61, running: 5, perAgent: 4, fixed: 70 } };
+    const auto = { limits: { fiveHour: 61, fiveHourStop: 85, weekly: 80 }, autoStart: { limit: 61, running: 5, throttled: 0, perAgent: 4, fixed: 70 } };
     expect(five({ ...auto, fiveHour: win({ limitAt: now + 60 * 60_000 }) })).toBe('Claude-1, 5-hour window: 40% used, 10.0% an hour. Reaches your 85% pause limit at T60 and resets at T180.');
   });
 

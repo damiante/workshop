@@ -306,7 +306,7 @@ function UsageLimits({ allowance: a }: { allowance: AllowanceView }) {
         </label>
         <span className="small muted">
           Workshop stops starting agents early enough for the running ones to finish before the pause limit, going by how much this subscription's agents have been using. The more agents are
-          running, the earlier it stops.
+          running, the earlier it stops. If usage still gets close to the pause limit, the newest agents pause first and carry on as the older ones finish.
           {auto && (auto.limit < 0 ? ` Nothing new starts now, ${startLimitReason(auto)}.` : ` Now ${a.limits.fiveHour}%, ${startLimitReason(auto)}.`)}
         </span>
       </div>

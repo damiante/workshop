@@ -3682,6 +3682,12 @@ describe('automatic start limit', () => {
     const cols = { id: `past-${n++}`, ticket_id: 1, repo_id: 1, agent: 'implement', attempt: 1, model: 'm', model_connection_id: ids.model, billing: 'subscription', status: 'succeeded', started_at: Date.now() - 10 * H, ended_at: Date.now() - 10 * H + hours * H, ...over };
     run(`INSERT INTO runs (${Object.keys(cols).join(', ')}) VALUES (${Object.keys(cols).map(() => '?').join(', ')})`, ...Object.values(cols));
   };
+  /** A run on a ticket of its own that hasn't ended. Returns its id. */
+  const active = (status: string, over: Record<string, number | string | null> = {}) => {
+    const { lastInsertRowid } = run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, ?, 'x', '', 'u', 'me', 'closed', '[]', 'x')", 900 + n);
+    past(0, { ticket_id: Number(lastInsertRowid), status, ended_at: null, ...over });
+    return `past-${n - 1}`;
+  };
   const perAgent = () => {
     forgetRates();
     return allowanceOf(ids.model).autoStart!.perAgent;
@@ -3718,15 +3724,11 @@ describe('automatic start limit', () => {
   });
 
   it("counts this subscription's agents that are starting or running, not paused, publishing or API ones", () => {
-    const active = (status: string, over = {}) => {
-      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, ?, 'x', '', 'u', 'me', 'closed', '[]', 'x')", 900 + n);
-      past(0, { ticket_id: one<{ id: number }>('SELECT MAX(id) AS id FROM tickets')!.id, status, ended_at: null, ...over });
-    };
     try {
       for (const status of ['starting', 'running', 'paused', 'publishing']) active(status);
       active('running', { billing: 'api' });
       active('running', { model_connection_id: null });
-      expect(allowanceOf(ids.model)).toMatchObject({ autoStart: { running: 2 }, limits: { fiveHour: 73 } });
+      expect(allowanceOf(ids.model)).toMatchObject({ autoStart: { running: 2, throttled: 0 }, limits: { fiveHour: 73 } });
     } finally {
       run('DELETE FROM runs');
       run('DELETE FROM tickets WHERE number >= 900');
@@ -3749,6 +3751,133 @@ describe('automatic start limit', () => {
     const r = await settle(id);
     expect(r).toMatchObject({ status: 'succeeded', paused_at: null });
     expect(r.paused_ms).toBeGreaterThanOrEqual(H);
+  });
+
+  // The pause limit is 85% and an agent is expected to use 4 points, so 3 agents hold launches above 69%.
+  describe('giving way to older agents', () => {
+    const at = (pct: number) => recordProbe(ids.model, { pct, resetsAt: Date.now() + 5 * H }, null);
+    const statusOf = (...runs: string[]) => runs.map((id) => getRun(id)!.status);
+    const finish = (id: string) => run("UPDATE runs SET status = 'succeeded', ended_at = ? WHERE id = ?", Date.now(), id);
+    /** Agents that started an hour apart, oldest first. */
+    const agents = (...statuses: string[]) =>
+      statuses.map((status, i) =>
+        active(status, {
+          environment_id: ids.env,
+          volume: 'v',
+          started_at: Date.now() - (statuses.length - i) * H,
+          ...(status === 'paused' && { step: 'run', pause_reason: 'throttle', paused_at: Date.now(), resets_at: Date.now() + 5 * H, held_start_limit: 69 }),
+        }),
+      );
+    /** Makes the agents so far start after the ticket's own. */
+    const startLater = () => run('UPDATE runs SET started_at = started_at + ?', 24 * H);
+    /** Runs the ticket's agent until just after one tool call, with 5-hour usage at `pct`. */
+    const turnAt = async (pct: number) => {
+      fake.env = new FakeEnv({
+        prepare: ['ok'],
+        run: [
+          line({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: pct / 100, resetsAt: Math.floor(Date.now() / 1000) + 5 * 3600 } } } }),
+          line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a', name: 'Bash', input: { command: 'npm test' } }] }, parent_tool_use_id: null }),
+          line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: 'ok' }] }, parent_tool_use_id: null }),
+        ],
+      });
+      return settle(go());
+    };
+
+    beforeEach(() => {
+      forgetRates();
+      saveSettings({ mode: 'always' });
+      setConnectionStatus(ids.env, 'ok');
+      updateAgent('implement', { model: 'claude-sonnet-5-5', billing: 'subscription' });
+      run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 5, cpus: 2, memoryGb: 4 }), ids.env);
+      fake.env = new FakeEnv({});
+      fake.env.wait = async () => new Promise(() => {}); // keeps resumed agents running
+    });
+    afterEach(() => {
+      run('DELETE FROM runs');
+      run('DELETE FROM tickets WHERE number >= 900');
+      run('UPDATE connections SET config = ? WHERE id = ?', JSON.stringify({ mode: 'socket', slots: 1, cpus: 2, memoryGb: 4 }), ids.env);
+      saveSettings({ mode: 'paused' });
+    });
+
+    it('pauses the newest agent once the older ones are expected to need the rest, keeping the start limit', async () => {
+      agents('running', 'running');
+      expect(await turnAt(78)).toMatchObject({ status: 'paused', pause_reason: 'throttle', held_start_limit: 69, resets_at: expect.any(Number) });
+      expect(allowanceOf(ids.model)).toMatchObject({ autoStart: { running: 2, throttled: 1 }, limits: { fiveHour: 69 } });
+    });
+
+    it('leaves the newest agent working until then', async () => {
+      agents('running', 'running');
+      expect((await turnAt(77)).status).toBe('failed'); // it ran to the end of its output, which has no result
+    });
+
+    it('lets the oldest agent work up to the pause limit', async () => {
+      agents('running', 'running');
+      startLater();
+      expect((await turnAt(85)).status).toBe('failed');
+      run('DELETE FROM runs WHERE ticket_id = 1');
+      expect(await turnAt(86)).toMatchObject({ status: 'paused', pause_reason: 'threshold', held_start_limit: null });
+    });
+
+    it('gives way to a newer agent you let past your limits', async () => {
+      const [other] = agents('running');
+      startLater();
+      run('UPDATE tickets SET bypass_limits = 1 WHERE id = ?', getRun(other)!.ticket_id);
+      expect(await turnAt(82)).toMatchObject({ status: 'paused', pause_reason: 'throttle' });
+    });
+
+    it('does nothing with a fixed start limit', async () => {
+      setLimits(ids.model, DEFAULT_LIMITS);
+      agents('running', 'running');
+      expect((await turnAt(84)).status).toBe('failed');
+    });
+
+    it('resumes the next oldest as each agent finishes, without raising the start limit for new ones', () => {
+      const [a, b, c] = agents('running', 'paused', 'paused');
+      at(83);
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(a, b, c)).toEqual(['running', 'paused', 'paused']);
+      finish(a);
+      expect(allowanceOf(ids.model).limits.fiveHour).toBe(69); // not 73
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(b, c)).toEqual(['running', 'paused']);
+      expect(getRun(b)).toMatchObject({ pause_reason: null, held_start_limit: null, resets_at: null });
+      expect(allowanceOf(ids.model).limits.fiveHour).toBe(69);
+      expect(buildQueue().find((q) => q.ticket.id === 1)!.blockedBy).toMatch(/^5-hour allowance at 83%, over the 69% start limit with 2 agents under way/);
+      finish(b);
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(c)).toEqual(['running']);
+    });
+
+    it('resumes as many as there is room for', () => {
+      const runs = agents('paused', 'paused', 'paused');
+      at(76); // 9 points left, 4 each
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(...runs)).toEqual(['running', 'running', 'paused']);
+    });
+
+    it('resumes nothing over the pause limit, nor just under it once that has paused an agent', () => {
+      const [a, b] = agents('paused', 'paused');
+      at(86);
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(a, b)).toEqual(['paused', 'paused']);
+      run("UPDATE runs SET pause_reason = 'threshold', held_start_limit = NULL WHERE id = ?", a);
+      at(84);
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(a, b)).toEqual(['paused', 'paused']);
+      at(80);
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(a, b)).toEqual(['running', 'paused']);
+    });
+
+    it("won't resume an agent you paused where it would give way at once", () => {
+      const [, , c] = agents('running', 'running', 'paused');
+      run("UPDATE runs SET pause_reason = 'manual', held_start_limit = NULL WHERE id = ?", c);
+      at(78);
+      expect(() => resumeNow(c)).toThrow(/^Can't resume yet: 5-hour allowance at 78%, resets .*, and older agents finish first\.$/);
+      at(77);
+      resumeNow(c);
+      expect(statusOf(c)).toEqual(['running']);
+    });
   });
 });
 

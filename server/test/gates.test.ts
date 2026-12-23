@@ -61,16 +61,17 @@ describe('allowance gate', () => {
   });
 
   it('says how many agents are running when they set the start limit', () => {
-    const auto = (pct: number, limit: number, running: number) =>
-      allowanceBlock(a({ fiveHour: { pct, resetsAt: now + 600_000 }, limits: { fiveHour: Math.max(0, limit), fiveHourStop: 85, weekly: 80 }, autoStart: { limit, running, perAgent: 4, fixed: 70 } }), s(), now);
+    const auto = (pct: number, limit: number, running: number, throttled = 0) =>
+      allowanceBlock(a({ fiveHour: { pct, resetsAt: now + 600_000 }, limits: { fiveHour: Math.max(0, limit), fiveHourStop: 85, weekly: 80 }, autoStart: { limit, running, throttled, perAgent: 4, fixed: 70 } }), s(), now);
     expect(auto(61, 61, 5)).toBeNull();
     expect(auto(62, 61, 5)).toMatch(/^5-hour allowance at 62%, over the 61% start limit with 5 agents running, resets \d\d:\d\d$/);
     expect(auto(80, 77, 1)).toMatch(/with 1 agent running/);
+    expect(auto(82, 69, 1, 2)).toMatch(/over the 69% start limit with 3 agents under way/);
     // The running agents may need the whole window: nothing more starts, even at 0%.
     expect(auto(0, 0, 3)).toBeNull();
     expect(auto(0, -1, 3)).toMatch(/^5-hour allowance at 0%, and the 3 agents running may need the rest, resets/);
     // An account that doesn't report its usage can't be held at a limit.
-    expect(allowanceBlock(a({ fiveHour: null, autoStart: { limit: -1, running: 3, perAgent: 30, fixed: 70 } }), s(), now)).toBeNull();
+    expect(allowanceBlock(a({ fiveHour: null, autoStart: { limit: -1, running: 3, throttled: 0, perAgent: 30, fixed: 70 } }), s(), now)).toBeNull();
   });
 
   it('passes under both thresholds', () => {

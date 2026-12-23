@@ -42,13 +42,15 @@ export interface RunRow {
   output_tokens: number | null;
   cost_usd: number | null;
   resets_at: number | null;
-  /** Why a paused run waits: a usage limit Claude reported, its subscription's limits, you ('manual'), or a move off a paused subscription ('connection'). Null on older rows means 'limit'. */
+  /** Why a paused run waits: a usage limit Claude reported, its subscription's limits, older agents that finish first ('throttle'), you ('manual'), or a move off a paused subscription ('connection'). Null on older rows means 'limit'. */
   pause_reason: PauseReason | null;
   /** While starting or running: when you asked it to pause at the next turn boundary. */
   pause_requested_at: number | null;
   /** When it last paused, until it resumes, and how long it was paused before that. */
   paused_at: number | null;
   paused_ms: number;
+  /** While paused with 'throttle': the automatic 5-hour start limit when it paused, which can't rise until it resumes. */
+  held_start_limit: number | null;
   started_at: number;
   ended_at: number | null;
   image: string | null;

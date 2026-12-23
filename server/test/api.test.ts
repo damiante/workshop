@@ -567,7 +567,7 @@ describe('usage limits per subscription', () => {
   it('lists each subscription with its limits', async () => {
     const res = await request(app).get('/api/usage').set('cookie', cookie);
     expect(res.body.allowance).toEqual([
-      expect.objectContaining({ connectionId: sub, limits: { fiveHour: 81, fiveHourStop: 85, weekly: 80 }, autoStart: { limit: 81, running: 0, perAgent: 4, fixed: 70 } }),
+      expect.objectContaining({ connectionId: sub, limits: { fiveHour: 81, fiveHourStop: 85, weekly: 80 }, autoStart: { limit: 81, running: 0, throttled: 0, perAgent: 4, fixed: 70 } }),
     ]);
     expect((await request(app).get('/api/overview').set('cookie', cookie)).body.allowance[0].limits).toEqual({ fiveHour: 81, fiveHourStop: 85, weekly: 80 });
   });

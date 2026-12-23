@@ -300,6 +300,7 @@ export function RunView() {
         {tokens((run.inputTokens ?? 0) + (run.outputTokens ?? 0) || null) && <span>{tokens((run.inputTokens ?? 0) + (run.outputTokens ?? 0))}</span>}
         {run.costUsd ? <span>{money(run.costUsd)}{run.billing === 'api' ? '' : ' at API prices'}</span> : null}
         {run.status === 'paused' && run.pauseReason === 'threshold' && <span>Resumes when usage is under your limit{run.resetsAt ? `, by ${clock(run.resetsAt)}` : ''}</span>}
+        {run.status === 'paused' && run.pauseReason === 'throttle' && <span>Resumes when older agents finish{run.resetsAt ? `, or after ${clock(run.resetsAt)}` : ''}</span>}
         {run.status === 'paused' && (run.pauseReason ?? 'limit') === 'limit' && run.resetsAt && <span>Resumes after {clock(run.resetsAt)}</span>}
         {run.status === 'paused' && run.pauseReason === 'connection' && <span>Moving to another Claude subscription</span>}
         {working && run.pauseRequested && <span>Pauses after the current step</span>}

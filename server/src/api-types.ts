@@ -314,7 +314,7 @@ export interface RunView {
   startedAt: number;
   endedAt: number | null;
   resetsAt: number | null;
-  /** Why a paused run waits: 'limit' (Claude reported a usage limit), 'threshold' (usage is over your Settings limit) or 'manual' (you paused it; it waits for you to resume it) or 'connection' (its Claude subscription was paused, and it moves to another one). */
+  /** Why a paused run waits: 'limit' (Claude reported a usage limit), 'threshold' (usage is over your Settings limit) 'throttle' (usage nears that limit, and it lets older agents finish first), 'manual' (you paused it; it waits for you to resume it) or 'connection' (its Claude subscription was paused, and it moves to another one). */
   pauseReason: PauseReason | null;
   /** You asked a starting or running agent to pause; it stops after its current step. */
   pauseRequested: boolean;
@@ -464,7 +464,7 @@ export interface TasksView {
   skills: SkillInfo[];
 }
 
-export type PauseReason = 'limit' | 'threshold' | 'manual' | 'connection';
+export type PauseReason = 'limit' | 'threshold' | 'throttle' | 'manual' | 'connection';
 
 export interface MediaItem {
   name: string;
@@ -532,6 +532,8 @@ export interface AutoStart {
   limit: number;
   /** This subscription's agents starting or running now. */
   running: number;
+  /** Its agents paused to let older ones finish. They count as running, and while there are any the limit doesn't rise as others finish. */
+  throttled: number;
   /** 5-hour points each of them, and the next one, is expected to use before it finishes or the window resets. */
   perAgent: number;
   /** The fixed start limit it goes back to when you turn this off. */

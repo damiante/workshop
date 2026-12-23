@@ -82,9 +82,10 @@ export function ticketStatus(t: Pick<TicketView, 'activeRunId' | 'failed' | 'nee
   return null;
 }
 
-/** A run's status label, telling a pause you made, or a move off a paused subscription, apart from one for usage. */
+/** A run's status label, telling a pause you made, one that lets older agents finish, or a move off a paused subscription, apart from one for usage. */
 export function runStatus(run: Pick<RunView, 'status' | 'pauseReason'>): { label: string; tone: Tone } {
   if (run.status === 'paused' && run.pauseReason === 'manual') return { label: 'Paused by you', tone: 'attention' };
+  if (run.status === 'paused' && run.pauseReason === 'throttle') return { label: 'Paused for older agents', tone: 'attention' };
   if (run.status === 'paused' && run.pauseReason === 'connection') return { label: 'Paused: subscription paused', tone: 'attention' };
   return RUN_STATUS[run.status];
 }

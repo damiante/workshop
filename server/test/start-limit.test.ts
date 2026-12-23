@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fiveHourTarget, hoursLeft, pointsPerAgentHour, PRIOR_AGENT_HOURS, PRIOR_HOURS_LEFT, PRIOR_POINTS_PER_HOUR, startLimit } from '../src/start-limit.ts';
+import { fiveHourTarget, giveWayLimit, hoursLeft, pointsPerAgentHour, PRIOR_AGENT_HOURS, PRIOR_HOURS_LEFT, PRIOR_POINTS_PER_HOUR, resumeLimit, startLimit } from '../src/start-limit.ts';
 
 const H = 3600_000;
 const now = Date.parse('2026-12-22T10:00:00Z');
@@ -8,7 +8,7 @@ describe('startLimit', () => {
   const at = (running: number, over: Partial<Parameters<typeof startLimit>[0]> = {}) => startLimit({ stop: 85, running, use: { pointsPerHour: 8, hoursLeft: 0.5 }, resetsAt: now + 4 * H, now, ...over });
 
   it('keeps room under the pause limit for each running agent and the next one', () => {
-    expect(at(0)).toEqual({ limit: 81, running: 0, perAgent: 4 });
+    expect(at(0)).toEqual({ limit: 81, perAgent: 4 });
     expect(at(3).limit).toBe(69);
     expect(at(6).limit).toBe(57);
   });
@@ -62,6 +62,22 @@ describe('pointsPerAgentHour', () => {
   });
 });
 
+describe('giving way to older agents', () => {
+  it('pauses each agent where the ones ahead of it need the rest, and the oldest only at the pause limit', () => {
+    expect([0, 1, 2, 3].map((ahead) => giveWayLimit(85, ahead, 4))).toEqual([85, 81, 77, 73]);
+    // However many are ahead, nothing pauses in an empty window.
+    expect(giveWayLimit(85, 30, 4)).toBe(0);
+  });
+
+  it('resumes an agent when everything running and it have room, or up to the pause limit when nothing runs', () => {
+    expect(resumeLimit(85, 2, 4, false)).toBe(73);
+    expect(resumeLimit(85, 0, 4, false)).toBe(81);
+    expect(resumeLimit(85, 0, 4, true)).toBe(85);
+    // Always below where it would give way again.
+    for (let ahead = 0; ahead < 10; ahead++) expect(resumeLimit(85, ahead, 4, false)).toBeLessThan(giveWayLimit(85, ahead, 4));
+  });
+});
+
 describe('hoursLeft', () => {
   it('starts from a typical figure', () => {
     expect(hoursLeft([])).toBe(PRIOR_HOURS_LEFT);
@@ -81,6 +97,6 @@ describe('fiveHourTarget', () => {
   it('is the pause limit while the start limit moves', () => {
     const limits = { fiveHour: 61, fiveHourStop: 85, weekly: 80 };
     expect(fiveHourTarget({ limits, autoStart: null })).toBe(61);
-    expect(fiveHourTarget({ limits, autoStart: { limit: 61, running: 5, perAgent: 4, fixed: 70 } })).toBe(85);
+    expect(fiveHourTarget({ limits, autoStart: { limit: 61, running: 5, throttled: 0, perAgent: 4, fixed: 70 } })).toBe(85);
   });
 });

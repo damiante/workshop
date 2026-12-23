@@ -1,5 +1,6 @@
 // The automatic 5-hour start limit (#257): the pause limit less what the running agents, and the next one, are
-// expected to use. Pure: no database, no clock. allowance.ts feeds it readings, run lengths and the count.
+// expected to use, and where the newest agents give way so the older ones can finish (#260). Pure: no database, no clock.
+// allowance.ts feeds it readings, run lengths and the count.
 import type { AllowanceView, AutoStart } from './api-types.ts';
 import { MAX_PAIR_GAP_MS, SAME_WINDOW_MS, type Reading } from './burndown.ts';
 
@@ -55,13 +56,26 @@ export function hoursLeft(lengths: number[]): number {
 }
 
 /** The start limit with `running` agents under way: room under the pause limit for each of them and one more. */
-export function startLimit(o: { stop: number; running: number; use: AgentUse; resetsAt: number | null; now: number }): Pick<AutoStart, 'limit' | 'running' | 'perAgent'> {
+export function startLimit(o: { stop: number; running: number; use: AgentUse; resetsAt: number | null; now: number }): Pick<AutoStart, 'limit' | 'perAgent'> {
   // Use after the reset doesn't count against this window.
   const untilReset = o.resetsAt !== null && o.resetsAt > o.now ? (o.resetsAt - o.now) / HOUR : Infinity;
   // At most half, so one agent can always start while usage is low, however much agents seem to use.
   const perAgent = Math.min(o.stop / 2, o.use.pointsPerHour * Math.min(o.use.hoursLeft, untilReset));
-  return { limit: Math.floor(o.stop - (o.running + 1) * perAgent), running: o.running, perAgent };
+  return { limit: Math.floor(o.stop - (o.running + 1) * perAgent), perAgent };
 }
+
+/**
+ * The 5-hour limit a running agent pauses at, with `ahead` agents to finish before it: where those alone are expected
+ * to use the rest. Nothing is ahead of the oldest, so it carries on to the pause limit. An agent starts one agent's
+ * points below where it gives way, so one that has just started or resumed isn't paused at once.
+ */
+export const giveWayLimit = (stop: number, ahead: number, perAgent: number): number => Math.max(0, stop - ahead * perAgent);
+
+/**
+ * The 5-hour limit an agent paused for its usage resumes under: room for the `running` agents and for it. With
+ * `alone` (nothing is running and the window isn't used up) it carries on to the pause limit, so there's always one to finish.
+ */
+export const resumeLimit = (stop: number, running: number, perAgent: number, alone: boolean): number => (alone ? stop : stop - (running + 1) * perAgent);
 
 /** The 5-hour limit to size and project a whole window against: a fixed start limit, or the pause limit when the start limit moves with the agents running. */
 export const fiveHourTarget = (a: Pick<AllowanceView, 'limits' | 'autoStart'>): number => (a.autoStart ? a.limits.fiveHourStop : a.limits.fiveHour);
