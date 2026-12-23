@@ -25,7 +25,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
-      - run: bash -n agent/entrypoint.sh
+      - run: bash -n agent/entrypoint.sh && sh -n agent/gh
 
   agent-image:
     # Natively on each architecture agent hosts run: amd64, and arm64 (Apple silicon, Raspberry Pi, Graviton).
@@ -58,6 +58,14 @@ jobs:
         run: docker run --rm --entrypoint bash workshop-agent-browser:ci -c 'cd /tmp && playwright screenshot --full-page "data:text/html,<h1>hi</h1>" s.png && test -s s.png && node -e "require(\"playwright\")"'
       - name: Check the capabilities label
         run: test "$(docker image inspect workshop-agent-browser:ci --format '{{index .Config.Labels "workshop.capabilities"}}')" = browser
+      - name: Check gh reads the token file at every call
+        run: |
+          docker run --rm --entrypoint bash workshop-agent:ci -c '
+            set -e
+            gh --version
+            export GITHUB_TOKEN_FILE=/tmp/token
+            echo first > /tmp/token && test "$(gh auth token)" = first
+            echo second > /tmp/token && test "$(gh auth token)" = second'
       - name: Check the base image has no browser
         run: |
           docker run --rm --entrypoint bash workshop-agent:ci -c '! command -v playwright'

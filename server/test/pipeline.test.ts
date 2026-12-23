@@ -32,7 +32,7 @@ const { activity, appendLog, getRun, readLog, runView, saveBatch } = await impor
 const { startLoad, resumeLoads, resetLoads } = await import('../src/batches.ts');
 const { createTask, getTask, setTaskBypassLimits, setTaskClosed, taskPrBody, taskView, taskViews } = await import('../src/tasks.ts');
 const { sweepMedia } = await import('../src/media.ts');
-const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, RESULT_TASKS_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
+const { checkRaiseRate, connectionPaused, drive, GITHUB_CHECK_MS, GITHUB_MARGIN_MS, GITHUB_TOKEN_FILE, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, RESULT_TASKS_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { advanceMerge } = await import('../src/scheduler/merge.ts');
 const { forgetNetwork, NETWORK_FAIL_RECHECK_MS } = await import('../src/scheduler/host-network.ts');
 const { testConnection } = await import('../src/http/connections.ts');
@@ -98,6 +98,11 @@ class FakeEnv {
   batch: Buffer | null = null;
   readArchive = async (p: { path: string }) => (p.path.endsWith('.workshop-tickets') ? this.batch : this.archive);
   spec = (step: string) => this.started.find((s) => s.cmd[0] === step);
+  /** Files written into running containers, in order. */
+  put: { id: string; files: Record<string, string> }[] = [];
+  putFiles = async (id: string, files: Record<string, string>) => {
+    this.put.push({ id, files });
+  };
 }
 
 let ids: { env: number; model: number };
@@ -146,6 +151,7 @@ beforeEach(() => {
       name: 'bot[bot]',
       email: '1+bot[bot]@users.noreply.github.com',
     }),
+    agentAccess: vi.fn(async () => ({ token: 'ghs_AGENT', expiresAt: Date.now() + 3600_000, permissions: { issues: 'write', pull_requests: 'write', contents: 'read' } })),
     pullRequestPushBlock: () => null,
     gitAccessForPullRequest: async (repo: { fullName: string }, pr: { headRepo: string | null }) => ({
       url: `https://x-access-token:WRITE@github.com/${pr.headRepo ?? repo.fullName}.git`,
@@ -261,6 +267,9 @@ describe('runner', () => {
     expect(prepare.env.MERGE_BASE).toBe('1');
     expect(publish.env.PUSH_URL).toContain('WRITE');
     expect(JSON.stringify(agent.env)).not.toMatch(/READ|WRITE|x-access-token/);
+    expect(fake.vcs.agentAccess).not.toHaveBeenCalled(); // only agents on tasks get a GitHub token
+    expect(agent.env).not.toHaveProperty('GITHUB_TOKEN_FILE');
+    expect(agent.privateFiles).toBeUndefined();
     expect(agent.env.CLAUDE_CODE_OAUTH_TOKEN).toBe('sk-ant-oat01-test');
     expect(agent.env.SESSION_ID).toBe(r.id);
 
@@ -6514,36 +6523,202 @@ describe('tasks', () => {
     });
   });
 
+  /** A host whose agent works until the test calls `finish`, which prints the lines and lets it exit (a kill prints none). */
+  const working = () => {
+    const env = new FakeEnv({});
+    let emit: ((text: string) => void) | null = null;
+    let end = () => {};
+    let killed = false;
+    env.follow = async (id, _skip, onLine) => {
+      if (!id.startsWith('run')) return onLine({ stream: 'stdout', text: id.startsWith('publish') ? line({ ahead: 0 }) : 'ok' });
+      emit = (text) => onLine({ stream: 'stdout', text });
+      await new Promise<void>((resolve) => (end = resolve));
+    };
+    env.kill = async () => {
+      killed = true;
+      end();
+    };
+    env.wait = async (id) => ({ running: false, exitCode: id.startsWith('run') && killed ? 137 : 0, oomKilled: false });
+    fake.env = env;
+    const say = async (...texts: string[]) => {
+      await vi.waitFor(() => expect(emit).not.toBeNull());
+      for (const t of texts) emit!(t);
+    };
+    const finish = async (...texts: string[]) => {
+      await say(...texts);
+      end();
+    };
+    return { env, say, finish };
+  };
+
+  describe("the agent's GitHub token", () => {
+    const FILE = GITHUB_TOKEN_FILE;
+    const systemOf = (env: FakeEnv) => String(env.spec('run')!.files!['.workshop/system.md']);
+    /** Each token is new, and lasts an hour. */
+    const minting = () => {
+      let n = 0;
+      fake.vcs.agentAccess = vi.fn(async () => ({ token: `ghs_${++n}`, expiresAt: Date.now() + 3600_000, permissions: { issues: 'write', pull_requests: 'write', actions: 'write', contents: 'read' } }));
+      return fake.vcs.agentAccess;
+    };
+    const fakeClock = () => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+      onTestFinished(() => void vi.useRealTimers());
+    };
+
+    it('goes to the agent alone, outside the volume, and its instructions say what it can do', async () => {
+      minting();
+      const { env, say, finish } = working();
+      const [id] = runsOf(await create());
+      await say(RATE);
+      const spec = env.spec('run')!;
+      expect(spec.env.GITHUB_TOKEN_FILE).toBe(FILE);
+      expect(FILE).not.toMatch(/^\/work/);
+      expect(spec.privateFiles).toEqual({ [FILE]: 'ghs_1' });
+      expect(JSON.stringify([spec.env, spec.files])).not.toContain('ghs_1');
+      expect(systemOf(env)).toContain('You can work with GitHub on `me/app`');
+      expect(systemOf(env)).toContain("You have no git credentials. Don't push");
+      await finish(done());
+      expect((await settle(id)).status).toBe('succeeded');
+      for (const step of ['prepare', 'publish']) {
+        expect(env.spec(step)!.env).not.toHaveProperty('GITHUB_TOKEN_FILE');
+        expect(env.spec(step)!.privateFiles).toBeUndefined();
+      }
+    });
+
+    it('goes to a follow-up on a task that was open before agents had GitHub access, whichever agent it is', async () => {
+      fake.vcs.agentAccess = vi.fn(async () => null);
+      const first = working();
+      const taskId = await create();
+      await first.finish(RATE, done());
+      await settle(runsOf(taskId)[0]);
+      expect(first.env.spec('run')!.env).not.toHaveProperty('GITHUB_TOKEN_FILE');
+
+      minting();
+      for (const [i, agent] of (['task', 'code-review'] as const).entries()) {
+        const next = working();
+        await follow(taskId, agent, 'Now close the stale issues.');
+        await next.finish(RATE, done({ findings: [] }));
+        expect((await settle(runsOf(taskId)[i + 1])).status).toBe('succeeded');
+        expect(next.env.spec('run')!.privateFiles).toEqual({ [FILE]: `ghs_${i + 1}` });
+        expect(systemOf(next.env)).toContain('You can work with GitHub on `me/app`');
+      }
+    });
+
+    it('is new for a resumed agent', async () => {
+      minting();
+      const first = working();
+      const [id] = runsOf(await create());
+      await first.say(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'a', name: 'Bash', input: {} }] } }));
+      requestPause(id);
+      await first.say(line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'a', content: 'ok' }] } }));
+      expect((await settle(id)).status).toBe('paused');
+      const second = working();
+      resumeNow(id);
+      await second.finish(RATE, done());
+      expect((await settle(id)).status).toBe('succeeded');
+      expect(second.env.spec('run')!.env.GITHUB_TOKEN_FILE).toBe(FILE);
+      expect(second.env.spec('run')!.privateFiles).toEqual({ [FILE]: 'ghs_2' });
+    });
+
+    it('is replaced before it expires for as long as the agent works, trying again after a failure', async () => {
+      const mint = minting();
+      fakeClock();
+      const { env, say, finish } = working();
+      const [id] = runsOf(await create());
+      await say(RATE);
+      await vi.advanceTimersByTimeAsync(3600_000 - GITHUB_MARGIN_MS - GITHUB_CHECK_MS);
+      expect(env.put).toEqual([]);
+      await vi.advanceTimersByTimeAsync(GITHUB_CHECK_MS);
+      expect(env.put).toEqual([{ id: 'run-container-2', files: { [FILE]: 'ghs_2' } }]);
+
+      // An outage when the second is due: one warning, however many tries it takes.
+      await vi.advanceTimersByTimeAsync(3600_000 - GITHUB_MARGIN_MS - GITHUB_CHECK_MS);
+      mint.mockRejectedValueOnce(new Error('GitHub is down')).mockRejectedValueOnce(new Error('GitHub is down'));
+      await vi.advanceTimersByTimeAsync(GITHUB_CHECK_MS * 2);
+      expect(env.put).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(GITHUB_CHECK_MS);
+      expect(env.put.map((p) => p.files[FILE])).toEqual(['ghs_2', 'ghs_3']);
+      expect(logOf(id).filter((t) => t.includes("couldn't renew the agent's GitHub token"))).toHaveLength(1);
+
+      await finish(done());
+      await settle(id);
+      const calls = mint.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(2 * 3600_000);
+      expect(mint).toHaveBeenCalledTimes(calls);
+    });
+
+    it('is replaced at once when Workshop re-attaches after a restart, as its age is unknown', async () => {
+      minting();
+      const { env, finish } = working();
+      run("INSERT INTO tasks (id, repo_id, title, body, branch, created_at, updated_at) VALUES (77, 1, 'T', 'B', 'workshop/task-77-t', 0, 0)");
+      run(
+        `INSERT INTO runs (id, task_id, repo_id, agent, mode, attempt, environment_id, model_connection_id, model, billing, status, step, container_id, volume, image, max_turns, timeout_min, step_started_at, started_at)
+         VALUES ('attached', 77, 1, 'task', 'normal', 1, ?, ?, 'claude-opus-5-5', 'subscription', 'running', 'run', 'run-container-old', 'v', 'img', 300, 120, ?, ?)`,
+        ids.env,
+        ids.model,
+        Date.now() - 50 * 60_000,
+        Date.now() - 51 * 60_000,
+      );
+      reattachRuns();
+      await vi.waitFor(() => expect(env.put).toEqual([{ id: 'run-container-old', files: { [FILE]: 'ghs_1' } }]));
+      await finish(done());
+      expect((await settle('attached')).status).toBe('succeeded');
+    });
+
+    it('is left alone when you made it yourself', async () => {
+      fake.vcs.agentAccess = vi.fn(async () => ({ token: 'github_pat_mine', expiresAt: null, permissions: null }));
+      fakeClock();
+      const { env, say, finish } = working();
+      const [id] = runsOf(await create());
+      await say(RATE);
+      expect(env.spec('run')!.privateFiles).toEqual({ [FILE]: 'github_pat_mine' });
+      await vi.advanceTimersByTimeAsync(2 * 3600_000);
+      expect(env.put).toEqual([]);
+      expect(fake.vcs.agentAccess).toHaveBeenCalledOnce();
+      await finish(done());
+      await settle(id);
+    });
+
+    it("doesn't stop the run when there is none, and the agent is told why", async () => {
+      fake.vcs.agentAccess = vi.fn(async () => null);
+      const unset = working();
+      const [a] = runsOf(await create());
+      await unset.finish(RATE, done());
+      expect((await settle(a)).status).toBe('succeeded');
+      expect(unset.env.spec('run')!.env).not.toHaveProperty('GITHUB_TOKEN_FILE');
+      expect(systemOf(unset.env)).toContain('You have no GitHub access');
+      expect(systemOf(unset.env)).toContain('"Token for agents on tasks"');
+
+      fake.vcs.agentAccess = vi.fn(async () => {
+        throw new Error('GitHub is down');
+      });
+      const failing = working();
+      const [b] = runsOf(await create());
+      await failing.finish(RATE, done());
+      expect((await settle(b)).status).toBe('succeeded');
+      expect(systemOf(failing.env)).toContain("couldn't get a GitHub token for this run");
+      expect(logOf(b).join('\n')).toContain('works without GitHub access: GitHub is down');
+    });
+
+    it('is hidden from the log and the report when the agent prints it', async () => {
+      const app = `ghs_${'a1B2'.repeat(9)}`;
+      const own = `github_pat_${'a1B2_'.repeat(9)}`;
+      const { finish } = working();
+      const [id] = runsOf(await create());
+      await finish(RATE, line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: `env\n${app}\nhttps://x-access-token:${own}@github.com, highs_and_lows_of_the_whole_month` }] } }), done({ summary: `The token is ${app}.` }));
+      const r = await settle(id);
+      const log = readLog(id).map((e) => e.text).join('\n');
+      expect(log).not.toContain(app);
+      expect(log).not.toContain(own);
+      expect(log).toContain('highs_and_lows_of_the_whole_month');
+      expect(JSON.stringify(r)).not.toContain(app);
+      expect(r.summary).toContain('[GitHub token hidden by Workshop]');
+    });
+  });
+
   describe("the agent's Workshop token", () => {
     const URL = 'https://workshop.example.com';
     const tokens = () => all<{ name: string; scope: string; token_hash: string; run_id: string | null }>('SELECT name, scope, token_hash, run_id FROM api_tokens');
-    /** A host whose agent works until the test calls `finish`, which prints the lines and lets it exit (a kill prints none). */
-    const working = () => {
-      const env = new FakeEnv({});
-      let emit: ((text: string) => void) | null = null;
-      let end = () => {};
-      let killed = false;
-      env.follow = async (id, _skip, onLine) => {
-        if (!id.startsWith('run')) return onLine({ stream: 'stdout', text: id.startsWith('publish') ? line({ ahead: 0 }) : 'ok' });
-        emit = (text) => onLine({ stream: 'stdout', text });
-        await new Promise<void>((resolve) => (end = resolve));
-      };
-      env.kill = async () => {
-        killed = true;
-        end();
-      };
-      env.wait = async (id) => ({ running: false, exitCode: id.startsWith('run') && killed ? 137 : 0, oomKilled: false });
-      fake.env = env;
-      const say = async (...texts: string[]) => {
-        await vi.waitFor(() => expect(emit).not.toBeNull());
-        for (const t of texts) emit!(t);
-      };
-      const finish = async (...texts: string[]) => {
-        await say(...texts);
-        end();
-      };
-      return { env, say, finish };
-    };
     const tokenOf = (env: FakeEnv) => env.spec('run')!.env.WORKSHOP_TOKEN;
 
     beforeEach(() => {

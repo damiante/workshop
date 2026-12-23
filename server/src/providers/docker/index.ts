@@ -225,8 +225,14 @@ export class DockerEnvironment implements Environment {
       },
     });
     if (spec.files) await container.putArchive(tar(spec.files), { path: '/work' });
+    if (spec.privateFiles) await this.putFiles(container.id, spec.privateFiles);
     await container.start();
     return container.id;
+  }
+
+  async putFiles(id: string, files: Record<string, string>) {
+    const entries = Object.fromEntries(Object.entries(files).map(([path, content]) => [path.replace(/^\//, ''), content]));
+    await this.docker.getContainer(id).putArchive(tar(entries), { path: '/' });
   }
 
   async readArchive(p: { image: string; volume: string; path: string; labels: Record<string, string>; maxBytes: number }) {

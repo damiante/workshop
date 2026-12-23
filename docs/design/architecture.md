@@ -48,7 +48,7 @@ GitHub doesn't let you approve or request changes on a pull request you authored
 Each run is three containers sharing one volume:
 
 1. `prepare`: fetches the repository with a read-only token scoped to that one repository and valid for an hour. The token is never written to the volume. On a branch that already exists, it merges the base branch in, so fixes pushed to the base since the ticket started reach its later runs. The Code reviewer and Design adversary are left out, so they see the change as it was made. A conflicting merge is dropped and left for the Merge agent at merge time.
-2. `run`: Claude Code, as a non-root user, with permission prompts skipped. It has **no git credentials**.
+2. `run`: Claude Code, as a non-root user, with permission prompts skipped. It has **no git credentials**. (An agent on a [task](#tasks-are-virtual-tickets) gets a GitHub token that can't push.)
 3. `publish`: copies the agent's commits into a fresh repository, commits anything left uncommitted there and pushes with a write token scoped to that one repository. Nothing the agent left in `.git` (hooks, filters, config) runs while the token is present.
 
 The agent returns a result validated against a JSON schema (`--json-schema`). Workshop then applies every label, comment, branch, pull request and merge itself, through the provider interfaces. This keeps the state machine deterministic: no LLM can forget a label. It also limits what a prompt injection in issue text can do: the agent can't push anywhere or leak a GitHub token. And it keeps prompts provider-agnostic.
@@ -105,6 +105,8 @@ You sometimes want an agent for something that isn't a ticket, the way you'd use
 Every run is a fresh Claude session. Its prompt holds the task, then each earlier run's instructions and stored result (the report, questions, tests and findings), so a different agent can follow up on an answer. All runs share the task's branch, and the publish step pushes it only when it has commits. A task run never opens a pull request, edits labels, comments or counts failures, and the `run` container still gets no git credentials. Runs start at once or not at all (there's no queue). Task runs outlive the run cleanup, which only removes their logs, so a task's history stays.
 
 Many tasks are about Workshop itself, so a task's agent can read the instance that started it. While it works it holds a read-only API token, made when its container starts and revoked when the run leaves `running`, so nobody has to issue one by hand and none is left over. The token follows the run rather than a clock, because a run can wait days on a pause. Ticket runs get none: they work through text other people may have written, and don't need it. See [the design](../workshop/253-feature-task-agents-have-access-to-the-w.md).
+
+You also use tasks to look after the repository on GitHub: sort the backlog, or find out why a workflow fails and run it again. So every agent on a task gets a GitHub token for its own repository, with issues, pull requests and Actions to write and contents only to read. Workshop still does the pushing, and GitHub refuses a merge without write access to contents. The token lasts an hour and a task agent can work for longer, so Workshop writes it to a file in the container and replaces that file while the agent works. Ticket agents get none: Workshop makes every change they need, and tickets hold text other people may have written. See [the design](../workshop/259-feature-task-agents-get-github-access.md).
 
 ### Host capacity is slots, not LLM-chosen sizes
 

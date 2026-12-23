@@ -222,6 +222,11 @@ function withoutBase64(text: string): string {
   return JSON.stringify(strip(event));
 }
 
+// After anything but a letter, digit or underscore, or after an escaped line break: agent output is mostly JSON.
+const GITHUB_TOKEN = /(?<=^|[^A-Za-z0-9_]|\\[nrt])(?:gh[pousr]_[\w.-]{20,}|github_pat_\w{20,})/g;
+/** Hides GitHub tokens in what an agent printed: logs and reports can be read by people and tokens that shouldn't have them. */
+export const maskTokens = (text: string) => text.replace(GITHUB_TOKEN, '[GitHub token hidden by Workshop]');
+
 export function appendLog(runId: string, entry: LogEntry) {
   if (entry.text.length > MAX_LINE) entry = { ...entry, text: withoutBase64(entry.text) };
   if (entry.text.length > MAX_LINE) entry = { ...entry, text: entry.text.slice(0, MAX_LINE) + ' …[truncated by Workshop]' };

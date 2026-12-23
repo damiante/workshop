@@ -26,6 +26,8 @@ Every agent you start on a task gets a read-only token of its own, so a task can
 
 This needs `WORKSHOP_PUBLIC_URL` (see the README), set to an address the agent containers can reach: `localhost` there means the container itself. Without it, agents get no token and are told so. Agents on tickets never get one.
 
+This token is for Workshop only. For GitHub, agents on tasks get a separate one (see the README's [Security](../README.md#security) section).
+
 ## Examples
 
 ```sh

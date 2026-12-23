@@ -48,6 +48,25 @@ describe.skipIf(!socketPath)('DockerEnvironment against a real engine', () => {
     expect(await env.inspect(id)).toBeNull();
   }, 120_000);
 
+  it("writes files outside the volume before the start and while it runs, which other containers don't see", async () => {
+    await env.ensureImage(IMAGE);
+    const read = 'cat /opt/secret; echo';
+    const base = { image: IMAGE, env: {}, volume, labels: { 'workshop.test': '1' } };
+    const id = await env.start({ ...base, cmd: ['sh', '-c', `${read}; until grep -q second /opt/secret; do sleep 0.2; done; ${read}`], privateFiles: { '/opt/secret': 'first' } });
+    const lines: string[] = [];
+    let replaced: Promise<void> | undefined;
+    await env.follow(id, 0, (l) => {
+      lines.push(l.text);
+      replaced ??= env.putFiles(id, { '/opt/secret': 'second' });
+    });
+    await replaced;
+    await env.remove(id);
+    expect(lines).toEqual(['first', 'second']);
+    const other = await env.start({ ...base, cmd: ['sh', '-c', 'test ! -e /opt/secret && ! grep -r second /work'] });
+    expect(await env.wait(other)).toMatchObject({ exitCode: 0 });
+    await env.remove(other);
+  }, 120_000);
+
   it('reads /work/media back from a volume through a throwaway container, byte for byte', async () => {
     await env.ensureImage(IMAGE);
     const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => i));

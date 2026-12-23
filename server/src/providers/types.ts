@@ -114,6 +114,15 @@ export interface GitAccess {
   email: string;
 }
 
+/** What an agent on a task gets to work with the repository's issues, pull requests and Actions. */
+export interface AgentAccess {
+  token: string;
+  /** When the token stops working (epoch ms), so Workshop can replace it first. Null for one that Workshop didn't make and can't replace. */
+  expiresAt: number | null;
+  /** What the token may do on the repository, by GitHub's permission names. Null when Workshop can't tell. */
+  permissions: Record<string, 'read' | 'write'> | null;
+}
+
 export type Mergeability = 'clean' | 'conflict' | 'behind' | 'blocked' | 'unknown';
 
 export interface PullRequestState {
@@ -168,6 +177,8 @@ export interface VcsHost {
   findUser(repo: RepoRef, login: string): Promise<string | null>;
   createBranch(repo: RepoRef, branch: string, ticket: { number: number; nodeId?: string }): Promise<void>;
   gitAccess(repo: RepoRef, write: boolean): Promise<GitAccess>;
+  /** A token for an agent on a task. Null when signed in with a personal access token and none was added for agents. */
+  agentAccess(repo: RepoRef): Promise<AgentAccess | null>;
   /** Why Workshop can't push to this pull request's head branch, phrased to follow "because"; null when it can. A reason means Workshop carries the pull request on a branch of its own instead. */
   pullRequestPushBlock(pr: OutsidePull): string | null;
   /** Write access whose url points at the repository the pull request's head lives in. Throws when `pullRequestPushBlock` gives a reason. */
@@ -226,6 +237,8 @@ export interface StepSpec {
   env: Record<string, string>;
   /** Files written into the container before it starts (path → content). Names ending in "/" are folders. */
   files?: Record<string, string | Buffer>;
+  /** Files outside the volume (absolute path → content): they go with the container, and no other step sees them. */
+  privateFiles?: Record<string, string>;
   volume?: string;
   /** Other volumes on the host, by name, and where each is mounted. */
   mounts?: { volume: string; target: string }[];
@@ -260,6 +273,8 @@ export interface Environment {
   removeVolume(name: string): Promise<void>;
   /** Creates and starts a container; returns its id. */
   start(spec: StepSpec): Promise<string>;
+  /** Writes files into a running container's own filesystem (absolute path → content), replacing any that exist. */
+  putFiles(id: string, files: Record<string, string>): Promise<void>;
   /** Streams the container's log lines, skipping the first `skip`, until the container stops. */
   follow(id: string, skip: number, onLine: (line: LogLine) => void): Promise<void>;
   wait(id: string): Promise<ContainerState>;

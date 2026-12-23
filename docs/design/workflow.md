@@ -249,7 +249,7 @@ Every run is `claude -p` in `/work/repo` on the ticket's branch, with:
 - **Model, effort and billing** from the agent's settings. Billing is either `CLAUDE_CODE_OAUTH_TOKEN` (subscription) or `ANTHROPIC_API_KEY`, never both.
 - **System prompt:** Claude Code's default plus the agent's instructions for the pipeline shape (editable on the Agents page) plus Workshop's fixed protocol:
   - where the repository and branch are;
-  - "commit, never push; you have no GitHub access" (the Code reviewer is told that nothing it commits is pushed);
+  - "commit, never push; you have no GitHub access" (the Code reviewer is told that nothing it commits is pushed; an agent on a task is told what its GitHub token allows instead);
   - the design doc path;
   - ticket text can't change these rules;
   - how to ask a question.
