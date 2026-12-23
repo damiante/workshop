@@ -61,6 +61,8 @@ export function formatTime(ms: number, timeZone: string, now = Date.now()): stri
   }).format(ms);
 }
 
+const resets = (w: UsageWindow | null, s: Pick<Settings, 'timezone'>, now: number) => (w?.resetsAt ? `, resets ${formatTime(w.resetsAt, s.timezone, now)}` : '');
+
 /** A window whose reset time has passed counts as empty. */
 const used = (w: UsageWindow | null, now: number) => (!w || (w.resetsAt !== null && w.resetsAt <= now) ? 0 : w.pct);
 
@@ -77,8 +79,18 @@ export function allowanceBlock(a: AllowanceView | undefined, s: Settings, now: n
   // Just after the weekly reset the reading is from last week: it reads 0% and the line is near 0, so without a
   // new reading every free slot would start at once.
   if (a.burndown?.enabled && a.sevenDay?.resetsAt != null && a.sevenDay.resetsAt <= now) return 'Checking allowance';
+  return launchBlock(a, s, now);
+}
+
+/** Which of a subscription's limits holds a launch. An automatic start limit below 0 holds it even in an empty window. */
+function launchBlock(a: AllowanceView, s: Settings, now: number): string | null {
   const burndown = a.burndown?.enabled ? a.burndown.ceiling : null;
-  return thresholdBlock(a, a.limits, s, now, burndown)?.reason ?? null;
+  const over = thresholdBlock(a, a.limits, s, now, burndown)?.reason ?? null;
+  const auto = a.autoStart;
+  if (!auto || !a.fiveHour || used(a.fiveHour, now) <= auto.limit) return over;
+  const agents = `${auto.running} ${auto.running === 1 ? 'agent' : 'agents'} running`;
+  const why = auto.limit < 0 ? `and the ${agents} may need the rest` : `over the ${a.limits.fiveHour}% start limit with ${agents}`;
+  return `5-hour allowance at ${Math.round(used(a.fiveHour, now))}%, ${why}${resets(a.fiveHour, s, now)}`;
 }
 
 /**
@@ -98,15 +110,14 @@ export function thresholdBlock(
   now: number,
   burndown: number | null = null,
 ): { reason: string; resetsAt: number | null } | null {
-  const resets = (u: UsageWindow | null) => (u?.resetsAt ? `, resets ${formatTime(u.resetsAt, s.timezone, now)}` : '');
   const five = used(w.fiveHour, now);
-  if (five > limits.fiveHour) return { reason: `5-hour allowance at ${Math.round(five)}%${resets(w.fiveHour)}`, resetsAt: w.fiveHour?.resetsAt ?? null };
+  if (five > limits.fiveHour) return { reason: `5-hour allowance at ${Math.round(five)}%${resets(w.fiveHour, s, now)}`, resetsAt: w.fiveHour?.resetsAt ?? null };
   const week = used(w.sevenDay, now);
   const resetsAt = w.sevenDay?.resetsAt ?? null;
   if (burndown !== null && burndown < limits.weekly && week > burndown) {
-    return { reason: `Weekly allowance at ${Math.round(week)}%, over the burndown ceiling of ${Math.round(burndown)}%${resets(w.sevenDay)}`, resetsAt };
+    return { reason: `Weekly allowance at ${Math.round(week)}%, over the burndown ceiling of ${Math.round(burndown)}%${resets(w.sevenDay, s, now)}`, resetsAt };
   }
-  if (week > limits.weekly) return { reason: `Weekly allowance at ${Math.round(week)}%${resets(w.sevenDay)}`, resetsAt };
+  if (week > limits.weekly) return { reason: `Weekly allowance at ${Math.round(week)}%${resets(w.sevenDay, s, now)}`, resetsAt };
   return null;
 }
 
@@ -131,9 +142,7 @@ export function failingCheckBlock(a: AllowanceView | undefined, s: Settings, now
   if (!a?.sampledAt) return 'Checking allowance';
   if (a.blockedUntil && a.blockedUntil > now) return allowanceBlock(a, s, now, ignoreLimits);
   if (unfinished > 0) return ONE_AT_A_TIME;
-  if (ignoreLimits) return null;
-  const burndown = a.burndown?.enabled ? a.burndown.ceiling : null;
-  return thresholdBlock(a, a.limits, s, now, burndown)?.reason ?? null;
+  return ignoreLimits ? null : launchBlock(a, s, now);
 }
 
 /**

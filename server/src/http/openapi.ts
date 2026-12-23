@@ -52,9 +52,15 @@ const schemas: Record<string, Schema> = {
     timezone: { ...nullable(str), description: "A time zone name like Australia/Melbourne. null means the instance's time zone." },
   }),
   Limits: object({
-    fiveHour: { ...num, description: 'No new agents start above this; those already running carry on.' },
+    fiveHour: { ...num, description: 'No new agents start above this; those already running carry on. In an allowance entry with autoStart, this is the limit in force now.' },
     fiveHourStop: { ...num, description: 'Running agents pause above this. Never below fiveHour.' },
     weekly: { ...num, description: 'No new agents start above this, and running agents pause.' },
+  }),
+  AutoStart: object({
+    limit: { ...num, description: 'limits.fiveHour before it is cut off at 0. Below 0, nothing new starts even in an empty window.' },
+    running: { ...int, description: "This subscription's agents starting or running now." },
+    perAgent: { ...num, description: 'Points of the 5-hour window each of them, and the next one, is expected to use.' },
+    fixed: { ...num, description: 'The fixed start limit it goes back to when this is turned off.' },
   }),
   UsageWindow: object({ pct: num, resetsAt: nullable(int) }),
   Burndown: object({
@@ -78,6 +84,7 @@ const schemas: Record<string, Schema> = {
     unknown: bool,
     tokens: object({ fiveHour: int, sevenDay: int }),
     limits: ref('Limits'),
+    autoStart: nullable(ref('AutoStart')),
     burndown: ref('Burndown'),
   }),
   ApiCaps: object({ perRunUsd: num, dailyUsd: num }),
@@ -128,6 +135,7 @@ const schemas: Record<string, Schema> = {
     connectionId: int,
     connectionName: str,
     limits: ref('Limits'),
+    autoStart: nullable(ref('AutoStart')),
     burndown: ref('Burndown'),
     weeks: array(ref('BurndownWeek')),
     samples: array(object({ ts: int, fiveHour: nullable(num), sevenDay: nullable(num), ceiling: nullable(num), burndown: nullable(bool) })),
@@ -511,9 +519,9 @@ const paths: Record<string, Record<string, Op>> = {
   '/usage': { get: { summary: 'Claude allowance and limits per subscription, and today\'s API spend against each API key\'s limits.', ok: ref('Usage') } },
   '/usage/limits/{connectionId}': {
     put: {
-      summary: "Changes a Claude subscription's 5-hour and weekly limits (percentages, 0 to 100) and whether its weekly limit follows the burndown. Send only the ones to change; fiveHourStop can't end up below fiveHour.",
+      summary: "Changes a Claude subscription's 5-hour and weekly limits (percentages, 0 to 100) and whether its weekly limit follows the burndown. With fiveHourAuto, Workshop works out the 5-hour start limit from the agents running; sending fiveHour without it sets a fixed one. Send only the ones to change; fiveHourStop can't end up below a fixed fiveHour.",
       params: ['connectionId'],
-      body: { type: 'object', properties: { ...(schemas.Limits as { properties: Record<string, Schema> }).properties, burndown: bool } },
+      body: { type: 'object', properties: { ...(schemas.Limits as { properties: Record<string, Schema> }).properties, fiveHourAuto: bool, burndown: bool } },
       ok: ref('AllowanceView'),
       errors: [400, 403, 404],
     },

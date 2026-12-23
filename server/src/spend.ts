@@ -20,6 +20,7 @@ import { getConnection, hasApiKey, listConnections } from './providers/index.ts'
 import type { RunRow } from './runs.ts';
 import { startOfDay } from './scheduler/gates.ts';
 import { getSettings } from './settings.ts';
+import { fiveHourTarget } from './start-limit.ts';
 import { getRepo, isAllowedTicket, labelsOf, openTicketsSql, shapeOf, ticketInScope, type TicketRow } from './tickets.ts';
 import { parseLabels } from './workflow/labels.ts';
 
@@ -291,13 +292,14 @@ export function usageHistory(range: UsageRange, timeZone: string, now = Date.now
     connectionId: v.connectionId,
     connectionName: v.connectionName,
     limits: v.limits,
+    autoStart: v.autoStart,
     burndown: v.burndown,
     weeks: burndownWeeks(v.connectionId),
     samples: allowanceSamples(v.connectionId, now - SEVEN_DAYS),
     sampledAt: v.sampledAt,
     blockedUntil: v.blockedUntil,
     unknown: v.unknown,
-    fiveHour: windowProjection(v.fiveHour, FIVE_HOURS, v.limits.fiveHour, v.sampledAt, now),
+    fiveHour: windowProjection(v.fiveHour, FIVE_HOURS, fiveHourTarget(v), v.sampledAt, now),
     // Against the burndown's target, not its moving line: "reaches your 54% limit" means nothing when the line keeps rising.
     sevenDay: windowProjection(v.sevenDay, SEVEN_DAYS, weeklyTarget(v.limits.weekly, v.burndown), v.sampledAt, now),
     burn: burn(
@@ -398,7 +400,7 @@ function backlog(
         if (w) windows.push(w);
         else unsized.push(`${a.connectionName} ${label}`);
       };
-      sized(a.fiveHour, a.limits.fiveHour, 'five-hour', FIVE_HOURS, '5-hour');
+      sized(a.fiveHour, fiveHourTarget(a), 'five-hour', FIVE_HOURS, '5-hour');
       sized(a.sevenDay, weeklyTarget(a.limits.weekly, a.burndown), 'weekly', SEVEN_DAYS, 'weekly'); // the burndown reaches its target at each reset
     }
     if (a.blockedUntil) windows.push({ kind: 'limit', left: 0, perWindow: Infinity, resetsAt: a.blockedUntil, length: Infinity });

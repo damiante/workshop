@@ -706,7 +706,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   if (pausedFor && res?.structured === undefined) {
     // Killed between turns, so the session resumes cleanly. A killed segment prints no result; its usage was
     // recorded above from the responses counted on the way (output and cost as estimates).
-    setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: pausedFor.resetsAt, pause_reason: pausedFor.kind, pause_requested_at: null });
+    setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: pausedFor.resetsAt, pause_reason: pausedFor.kind, pause_requested_at: null, paused_at: Date.now() });
     if (ctx.ticket) await markRunning(ctx.ticket, false);
     return false;
   }
@@ -720,7 +720,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     throw new Error(`${OOM_ERROR} (limit ${limitsFor(ctx.host.cfg, size).memoryGb ?? '?'} GB per ${size} agent on ${ctx.host.name}).`);
   }
   if (hitUsageLimit(claude)) {
-    setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: claude.limit?.resetsAt ?? Date.now() + 3600_000, pause_reason: 'limit' });
+    setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: claude.limit?.resetsAt ?? Date.now() + 3600_000, pause_reason: 'limit', paused_at: Date.now() });
     if (ctx.ticket) await markRunning(ctx.ticket, false);
     return false;
   }
@@ -1526,7 +1526,8 @@ export function startQueued(runId: string, p: { environmentId: number; size: Age
 export function resume(runId: string, slot?: AgentSize) {
   const r = getRun(runId);
   if (r?.status !== 'paused') return;
-  setRun(runId, { status: 'running', step: 'run', container_id: null, resets_at: null, pause_reason: null, pause_requested_at: null, resumes: r.resumes + 1, ...(slot && { slot }) });
+  const pausedMs = r.paused_ms + (r.paused_at === null ? 0 : Date.now() - r.paused_at);
+  setRun(runId, { status: 'running', step: 'run', container_id: null, resets_at: null, pause_reason: null, pause_requested_at: null, paused_at: null, paused_ms: pausedMs, resumes: r.resumes + 1, ...(slot && { slot }) });
   void drive(runId);
 }
 

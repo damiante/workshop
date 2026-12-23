@@ -26,6 +26,7 @@ interface Row {
   five_hour_max: number;
   five_hour_stop: number;
   weekly_max: number;
+  five_hour_auto: number;
   api_run_cap_usd: number;
   api_daily_cap_usd: number;
   paused: number;
@@ -48,6 +49,8 @@ export interface Connection<C = Record<string, unknown>, S = Record<string, stri
   updatedAt: number;
   /** Usage limits (percentages); only Claude subscriptions use them. */
   limits: Limits;
+  /** The 5-hour start limit is worked out from the agents running; `limits.fiveHour` is then only what it goes back to. */
+  fiveHourAuto: boolean;
   /** API billing limits; only connections with an API key use them. */
   apiCaps: ApiCaps;
   paused: boolean;
@@ -72,6 +75,7 @@ function fromRow(row: Row): Connection {
     error: row.error,
     updatedAt: row.updated_at,
     limits: { fiveHour: row.five_hour_max, fiveHourStop: row.five_hour_stop, weekly: row.weekly_max },
+    fiveHourAuto: Boolean(row.five_hour_auto),
     apiCaps: { perRunUsd: row.api_run_cap_usd, dailyUsd: row.api_daily_cap_usd },
     paused: Boolean(row.paused),
     burndown: Boolean(row.burndown),
@@ -152,8 +156,9 @@ export function setModels(id: number, models: FoundModels, complete = true) {
   publish('connections');
 }
 
-export function setLimits(id: number, limits: Limits) {
-  run('UPDATE connections SET five_hour_max = ?, five_hour_stop = ?, weekly_max = ? WHERE id = ?', limits.fiveHour, limits.fiveHourStop, limits.weekly, id);
+/** With `fiveHourAuto`, the start limit is worked out from the agents running and `limits.fiveHour` is kept for when that's off. */
+export function setLimits(id: number, limits: Limits, fiveHourAuto = false) {
+  run('UPDATE connections SET five_hour_max = ?, five_hour_stop = ?, weekly_max = ?, five_hour_auto = ? WHERE id = ?', limits.fiveHour, limits.fiveHourStop, limits.weekly, Number(fiveHourAuto), id);
   publish('allowance');
 }
 

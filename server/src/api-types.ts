@@ -500,7 +500,7 @@ export interface UsageWindow {
 
 /** Usage limits as percentages of a subscription's 5-hour and weekly windows. */
 export interface Limits {
-  /** No new agents start above this. Those already running carry on. */
+  /** No new agents start above this. Those already running carry on. In a view this is the limit in force now, which moves when `autoStart` is set. */
   fiveHour: number;
   /** Running agents pause above this; never below `fiveHour`. */
   fiveHourStop: number;
@@ -522,7 +522,20 @@ export interface AllowanceView {
   tokens: { fiveHour: number; sevenDay: number };
   /** With the burndown on, new agents wait for the weekly window at `min(limits.weekly, burndown.ceiling)`. */
   limits: Limits;
+  autoStart: AutoStart | null;
   burndown: Burndown;
+}
+
+/** How Workshop worked out the 5-hour start limit from the agents running; null in a view when you set it yourself. */
+export interface AutoStart {
+  /** `limits.fiveHour` before it's cut off at 0. Below 0, nothing new starts even in an empty window. */
+  limit: number;
+  /** This subscription's agents starting or running now. */
+  running: number;
+  /** 5-hour points each of them, and the next one, is expected to use before it finishes or the window resets. */
+  perAgent: number;
+  /** The fixed start limit it goes back to when you turn this off. */
+  fixed: number;
 }
 
 /** Which term of the burndown set its ceiling: the even share of the week, raised to catch up, held for your own use, or the target. */
@@ -538,7 +551,7 @@ export interface Burndown {
   /** Weekly percentage points per hour: use that isn't Workshop's agents, and the agents' own while running (null until known). */
   otherPerHour: number;
   workshopPerHour: number | null;
-  /** Share of the time the 5-hour start limit lets agents run, 0 to 1; null until known. */
+  /** Share of the time the 5-hour limit lets agents run, 0 to 1; null until known. */
   duty: number | null;
   /** Which term set the ceiling now; null with no ceiling. */
   bound: BurndownBound | null;
@@ -773,6 +786,7 @@ export interface AllowanceHistory {
   connectionId: number;
   connectionName: string;
   limits: Limits;
+  autoStart: AutoStart | null;
   burndown: Burndown;
   /** Closed weeks, newest first, up to 8. */
   weeks: BurndownWeek[];

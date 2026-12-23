@@ -131,17 +131,20 @@ apiRouter.put('/usage/limits/:connectionId', (req, res) => {
   check(hasSubscription(c), "That isn't a Claude subscription connection.", 404);
   const b = req.body ?? {};
   const limits = { ...c.limits };
+  check(b.fiveHourAuto === undefined || typeof b.fiveHourAuto === 'boolean', 'Say whether Workshop should work out the 5-hour start limit for this subscription.');
+  // A start limit on its own is a fixed one, as it was before Workshop could work it out.
+  const auto: boolean = b.fiveHourAuto ?? (b.fiveHour === undefined && c.fiveHourAuto);
   if (b.fiveHour !== undefined) limits.fiveHour = num(b.fiveHour, '5-hour start limit', 0, 100);
   if (b.fiveHourStop !== undefined) limits.fiveHourStop = num(b.fiveHourStop, '5-hour pause limit', 0, 100);
   if (b.weekly !== undefined) limits.weekly = num(b.weekly, 'Weekly limit', 0, 100);
   check(b.burndown === undefined || typeof b.burndown === 'boolean', 'Say whether this subscription should follow the weekly burndown.');
-  check(limits.fiveHourStop >= limits.fiveHour, `Running agents can't pause below where new ones stop starting. Set the 5-hour pause limit to ${limits.fiveHour}% or more, or lower the start limit.`);
-  setLimits(c.id, limits);
+  check(auto || limits.fiveHourStop >= limits.fiveHour, `Running agents can't pause below where new ones stop starting. Set the 5-hour pause limit to ${limits.fiveHour}% or more, or lower the start limit.`);
+  setLimits(c.id, limits, auto);
   if (b.burndown !== undefined) setBurndown(c.id, b.burndown);
   forgetBurndown(c.id);
   // Launches and threshold-paused runs are reconsidered at once.
   kick();
-  res.json(allowanceOf(c.id, c.name, limits));
+  res.json(allowanceOf(c.id, c.name));
 });
 
 /** An API key's own billing limits. */

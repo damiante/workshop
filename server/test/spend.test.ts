@@ -273,7 +273,7 @@ describe('usageHistory', () => {
       { ts: now - H, fiveHour: 10, sevenDay: 40, ceiling: null, burndown: null },
       { ts: now, fiveHour: 20, sevenDay: 50, ceiling: null, burndown: null },
     ]);
-    expect(a).toMatchObject({ connectionName: 'Claude-9', sampledAt: now, unknown: false, limits: { fiveHour: 70, fiveHourStop: 85, weekly: 80 } });
+    expect(a).toMatchObject({ connectionName: 'Claude-9', sampledAt: now, unknown: false, limits: { fiveHour: 81, fiveHourStop: 85, weekly: 80 }, autoStart: { running: 0, fixed: 70 } });
     expect(a.fiveHour).toMatchObject({ pct: 20, ratePerHour: 10, limitAt: null, over: false });
     expect(a.sevenDay).toMatchObject({ pct: 50, limitAt: now + Math.round(50.4 * H) });
     expect(a.weeks).toEqual([]);

@@ -540,6 +540,15 @@ export const MIGRATIONS = [
   UPDATE agent_classes SET build_prompt = prompt, build_prompt_base = prompt_base, build_prompt_alerted = prompt_alerted
     WHERE name IN ('classifier', 'code-review', 'merge');
   `,
+  `
+  -- The 5-hour start limit is worked out from the agents running (#257); five_hour_max is what it goes back to when that's off.
+  -- 0 (nothing starts) and 100 (no limit) were set to mean exactly that, so they stay fixed.
+  ALTER TABLE connections ADD COLUMN five_hour_auto INTEGER NOT NULL DEFAULT 1;
+  UPDATE connections SET five_hour_auto = 0 WHERE five_hour_max <= 0 OR five_hour_max >= 100;
+  -- When a paused run paused, and how long it was paused before that, so its length can leave the pauses out.
+  ALTER TABLE runs ADD COLUMN paused_at INTEGER;
+  ALTER TABLE runs ADD COLUMN paused_ms INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export let db: DatabaseSync;

@@ -862,6 +862,18 @@ describe('runner', () => {
         expect(getRun(id)).toMatchObject({ status: 'paused', resets_at: expect.any(Number) });
       });
 
+      // The fixed start limit (70) isn't in force then, so the pause limit (85) says whether there's room.
+      it.each([
+        [0.75, true],
+        [0.9, false],
+      ])('judges a 5-hour reading of %s by the pause limit when the start limit is automatic', async (fiveHour, released) => {
+        setLimits(ids.model, DEFAULT_LIMITS, true);
+        onTestFinished(() => setLimits(ids.model, DEFAULT_LIMITS));
+        await limitedRun();
+        await checkWith(usageOf(fiveHour, 0.03));
+        expect(allowanceOf(ids.model).blockedUntil === null).toBe(released);
+      });
+
       it('leaves a run you paused, and another subscription, waiting', async () => {
         const id = await limitedRun();
         run("UPDATE runs SET pause_reason = 'manual' WHERE id = ?", id);
@@ -3182,6 +3194,26 @@ describe('allocation', () => {
     expect(ticketIds()).toContain(queue[0].ticket.id);
   });
 
+  it('stops starting agents once the running ones need the room under the pause limit', () => {
+    configure(3);
+    run('DELETE FROM allowance_samples');
+    forgetRates();
+    setLimits(ids.model, DEFAULT_LIMITS, true);
+    try {
+      recordProbe(ids.model, { pct: 75, resetsAt: Date.now() + 2 * 3600_000 }, null);
+      // About 4 points an agent before anything is measured: up to 81% with none running, 77% with one, 73% with two.
+      expect(allocate(getSettings(), Date.now()).map((c) => c.blockedBy)).toEqual(Array(2).fill(expect.stringMatching(/^5-hour allowance at 75%, over the 73% start limit with 2 agents running, resets/)));
+      expect(started()).toHaveLength(2);
+      // One finishes: there's room for another.
+      run("UPDATE runs SET status = 'cancelled', ended_at = started_at WHERE id = ?", started()[0].id);
+      expect(allowanceOf(ids.model).limits.fiveHour).toBe(77);
+      expect(allowanceBlock(allowanceOf(ids.model), getSettings(), Date.now())).toBeNull();
+    } finally {
+      setLimits(ids.model, DEFAULT_LIMITS);
+      forgetRates();
+    }
+  });
+
   it('fills every free slot on a regular tick', async () => {
     configure(3);
     await tick();
@@ -3643,6 +3675,83 @@ describe('sync progress', () => {
   });
 });
 
+describe('automatic start limit', () => {
+  const H = 3600_000;
+  let n = 0;
+  const past = (hours: number, over: Record<string, number | string | null> = {}) => {
+    const cols = { id: `past-${n++}`, ticket_id: 1, repo_id: 1, agent: 'implement', attempt: 1, model: 'm', model_connection_id: ids.model, billing: 'subscription', status: 'succeeded', started_at: Date.now() - 10 * H, ended_at: Date.now() - 10 * H + hours * H, ...over };
+    run(`INSERT INTO runs (${Object.keys(cols).join(', ')}) VALUES (${Object.keys(cols).map(() => '?').join(', ')})`, ...Object.values(cols));
+  };
+  const perAgent = () => {
+    forgetRates();
+    return allowanceOf(ids.model).autoStart!.perAgent;
+  };
+
+  beforeEach(() => {
+    run('DELETE FROM allowance_samples');
+    setLimits(ids.model, DEFAULT_LIMITS, true);
+    recordProbe(ids.model, { pct: 10, resetsAt: Date.now() + 5 * H }, null);
+  });
+  afterEach(() => {
+    setLimits(ids.model, DEFAULT_LIMITS);
+    run('DELETE FROM allowance_samples');
+    forgetRates();
+  });
+
+  it('learns how long agents run, leaving out the time they were paused', () => {
+    expect(perAgent()).toBe(4);
+    // (0.5 × 5 + 5² ÷ 2) ÷ (5 + 5) = 1.5 hours left, at 8 points an hour.
+    past(5);
+    expect(perAgent()).toBeCloseTo(12);
+    run('DELETE FROM runs');
+    past(9, { paused_ms: 4 * H, resumes: 1 });
+    expect(perAgent()).toBeCloseTo(12);
+    run('DELETE FROM runs');
+    past(9, { paused_at: Date.now() - 5 * H, status: 'cancelled' });
+    expect(perAgent()).toBeCloseTo(12);
+    // One that paused before pauses were timed, an API run and an old one say nothing.
+    run('DELETE FROM runs');
+    past(9, { resumes: 1 });
+    past(9, { billing: 'api' });
+    past(5, { started_at: Date.now() - 480 * H, ended_at: Date.now() - 475 * H });
+    expect(perAgent()).toBe(4);
+  });
+
+  it("counts this subscription's agents that are starting or running, not paused, publishing or API ones", () => {
+    const active = (status: string, over = {}) => {
+      run("INSERT INTO tickets (repo_id, number, title, body, url, author, state, labels, updated_at) VALUES (1, ?, 'x', '', 'u', 'me', 'closed', '[]', 'x')", 900 + n);
+      past(0, { ticket_id: one<{ id: number }>('SELECT MAX(id) AS id FROM tickets')!.id, status, ended_at: null, ...over });
+    };
+    try {
+      for (const status of ['starting', 'running', 'paused', 'publishing']) active(status);
+      active('running', { billing: 'api' });
+      active('running', { model_connection_id: null });
+      expect(allowanceOf(ids.model)).toMatchObject({ autoStart: { running: 2 }, limits: { fiveHour: 73 } });
+    } finally {
+      run('DELETE FROM runs');
+      run('DELETE FROM tickets WHERE number >= 900');
+    }
+  });
+
+  it('times a pause, and holds the paused run until usage is under the start limit', async () => {
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [line({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: Math.floor(Date.now() / 1000) + 3600 } }), line({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Usage limit reached'] })] });
+    setConnectionStatus(ids.env, 'ok');
+    const id = go();
+    expect(await settle(id)).toMatchObject({ status: 'paused', paused_ms: 0, paused_at: expect.any(Number) });
+    run("UPDATE runs SET pause_reason = 'threshold', paused_at = paused_at - ? WHERE id = ?", H, id);
+    run('DELETE FROM allowance_samples');
+    fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'done', summary: 'Done.', tests: 'ok' })], publish: [line({ before: '', after: 'def5678', ahead: 1 })] });
+    recordProbe(ids.model, { pct: 83, resetsAt: Date.now() + 5 * H }, null);
+    resumePaused(getSettings(), Date.now());
+    expect(getRun(id)!.status).toBe('paused');
+    recordProbe(ids.model, { pct: 80, resetsAt: Date.now() + 5 * H }, null);
+    resumePaused(getSettings(), Date.now());
+    const r = await settle(id);
+    expect(r).toMatchObject({ status: 'succeeded', paused_at: null });
+    expect(r.paused_ms).toBeGreaterThanOrEqual(H);
+  });
+});
+
 describe('subscription order', () => {
   const pick = () => buildQueue().find((c) => c.ticket.id === 1)!;
   const reading = (conn: number, pct: number) => recordProbe(conn, { pct, resetsAt: Date.now() + 3600_000 }, { pct: 10, resetsAt: Date.now() + 86400_000 });
@@ -3674,7 +3783,7 @@ describe('subscription order', () => {
   });
 
   it('starts a new subscription at the default limits', () => {
-    expect(allowanceOf(second).limits).toEqual({ fiveHour: 70, fiveHourStop: 85, weekly: 80 });
+    expect(allowanceOf(second)).toMatchObject({ limits: { fiveHour: 81, fiveHourStop: 85, weekly: 80 }, autoStart: { running: 0, fixed: 70 } });
   });
 
   it('uses the first subscription in your order, and the next when it is over your limits', () => {

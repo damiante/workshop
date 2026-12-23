@@ -1,18 +1,23 @@
 import { useEffect, type ReactNode } from 'react';
-import type { UsageWindow } from '../../../server/src/api-types.ts';
+import type { AutoStart, UsageWindow } from '../../../server/src/api-types.ts';
 import { clock, type Tone } from '../format.ts';
 
 export function Status({ tone, children }: { tone: Tone; children: ReactNode }) {
   return <span className={`status ${tone}`}>{children}</span>;
 }
 
-/** A usage bar with your limit as a solid line, a second one where running agents pause (`stop`) when that differs, and the weekly burndown's line dotted when it's on. */
-export function Meter({ label, window, threshold, stop = threshold, burndown = null, target }: { label: string; window: UsageWindow | null; threshold: number; stop?: number; burndown?: number | null; target?: number }) {
+/** Why the automatic 5-hour start limit is where it is: "with 3 agents running and about 6% for each of them and the next one". */
+export const startLimitReason = (a: AutoStart) =>
+  a.running === 0 ? `with no agents running and about ${points(a.perAgent)} for the next one` : `with ${a.running} ${a.running === 1 ? 'agent' : 'agents'} running and about ${points(a.perAgent)} for each of them and the next one`;
+const points = (n: number) => `${n < 10 ? Math.round(n * 10) / 10 : Math.round(n)}%`;
+
+/** A usage bar with your limit as a solid line, a second one where running agents pause (`stop`) when that differs, and the weekly burndown's line dotted when it's on. `auto` says how a start limit Workshop worked out came about. */
+export function Meter({ label, window, threshold, stop = threshold, burndown = null, target, auto = null }: { label: string; window: UsageWindow | null; threshold: number; stop?: number; burndown?: number | null; target?: number; auto?: AutoStart | null }) {
   const pct = window && (!window.resetsAt || window.resetsAt > Date.now()) ? window.pct : 0;
   const line = burndown === null ? threshold : Math.min(threshold, burndown);
   const title =
     stop > threshold
-      ? `No new agents start above ${threshold}%. Running agents carry on, and pause above ${stop}%.`
+      ? `No new agents start above ${threshold}%${auto ? ` for now, ${startLimitReason(auto)}` : ''}. Running agents carry on, and pause above ${stop}%.`
       : burndown === null
         ? `Workshop starts no new agents above ${threshold}%`
         : `Solid line: your limit, ${threshold}%. Dotted line: the burndown, ${Math.round(burndown)}% now${target === undefined ? '' : `, rising to ${target}% by the reset`}. No new agents start above the lower one.`;

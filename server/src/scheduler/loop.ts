@@ -236,8 +236,8 @@ async function allocateOnce() {
   const queue = allocate(s, now);
   probeStale(queue);
   const nextClock: ClockState = {
-    // The burndown's whole points: the meters move with the line.
-    blocks: JSON.stringify(allowanceViews().map((a) => [a.connectionId, a.blockedUntil, a.burndown.ceiling === null ? null : Math.floor(a.burndown.ceiling)])),
+    // The burndown's whole points and the start limit: the meters move with them.
+    blocks: JSON.stringify(allowanceViews().map((a) => [a.connectionId, a.blockedUntil, a.burndown.ceiling === null ? null : Math.floor(a.burndown.ceiling), a.limits.fiveHour])),
     queue: JSON.stringify(queue.map((c) => [c.ticket.id, c.blockedBy])),
     hosts: JSON.stringify(hostLoads(now, s.timezone).map((h) => [h.id, h.inSchedule])),
   };
@@ -517,8 +517,8 @@ const bypassesLimits = (r: RunRow) => Boolean(r.ticket_id !== null ? getTicket(r
  */
 function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number) {
   const a = allowanceOf(connectionId);
-  const limits = r.pause_reason === 'threshold' ? a.limits : stopLimits(a.limits);
-  return allowanceBlock({ ...a, limits, burndown: { ...a.burndown, enabled: false } }, s, now, bypassesLimits(r));
+  const at = r.pause_reason === 'threshold' ? a : { ...a, limits: stopLimits(a.limits), autoStart: null };
+  return allowanceBlock({ ...at, burndown: { ...a.burndown, enabled: false } }, s, now, bypassesLimits(r));
 }
 
 /** Subscription runs only: the connection the run is on is paused. */
@@ -1008,7 +1008,9 @@ export function probeAllowance(connectionId: number, force = false) {
 export async function checkAllowance(connectionId: number) {
   const since = Date.now();
   const usage = await probeAllowance(connectionId, true);
-  const limits = getConnection(connectionId)?.limits;
+  const c = getConnection(connectionId);
+  // An automatic start limit leaves `limits.fiveHour` unused, so the pause limit says whether there's room.
+  const limits = c?.fiveHourAuto ? stopLimits(c.limits) : c?.limits;
   const released = Boolean(usage && limits && hasRoom(usage, limits, getSettings(), Date.now()) && releaseLimit(connectionId, since));
   return { usage, released };
 }
