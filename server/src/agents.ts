@@ -4,6 +4,7 @@ import { config } from './config.ts';
 import { sha256 } from './crypto.ts';
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
+import { AGENT_PERMISSIONS } from './providers/github/index.ts';
 import { AGENT_INFO, AGENT_NAMES, agentDefaults, isShared, protocolText, publishes, shapesOf, taskProtocolText } from './workflow/prompts.ts';
 
 export interface AgentRow {
@@ -104,7 +105,7 @@ export function agentViews(): AgentClassView[] {
       billing: row.billing,
       protocol:
         name === 'task'
-          ? taskProtocolText({ branch: 'workshop/task-<id>-<title>', base: '<default branch>', publishes: true, api: Boolean(config.publicUrl), budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } })
+          ? taskProtocolText({ branch: 'workshop/task-<id>-<title>', base: '<default branch>', publishes: true, api: Boolean(config.publicUrl), github: { repo: '<owner>/<repository>', permissions: AGENT_PERMISSIONS }, budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } })
           : protocolText({ branch: 'workshop/<number>-<title>', base: '<default branch>', publishes: publishes(name), review: name === 'code-review' ? 'severe' : undefined, budget: { maxTurns: row.max_turns, deadline: `<run start + ${row.timeout_min} min>` } }),
       maxTurns: row.max_turns,
       timeoutMin: row.timeout_min,

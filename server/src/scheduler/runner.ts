@@ -13,7 +13,7 @@ import { untar } from '../providers/docker/tar.ts';
 import { environmentOf, getConnection, modelsOf } from '../providers/index.ts';
 import type { ContainerState, CreatedTicket, Environment, StepSpec } from '../providers/types.ts';
 import { collectAgentMedia, deleteMedia, fetchTicketImages, listMedia, mediaFiles, warn, type IssueImage } from '../media.ts';
-import { ACTIVE_STATUSES, OOM_ERROR, activity, appendLog, doing, getRun, linesFrom, readLog, saveBatch, taskResultOf, type RunRow } from '../runs.ts';
+import { ACTIVE_STATUSES, OOM_ERROR, activity, appendLog, doing, getRun, linesFrom, maskTokens, readLog, saveBatch, taskResultOf, type RunRow } from '../runs.ts';
 import { getSettings } from '../settings.ts';
 import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
@@ -50,7 +50,7 @@ import {
 } from '../tickets.ts';
 import { imageFor, label, moveTo, parseLabels, REPO_IMAGE_DIR, repoImageTag } from '../workflow/labels.ts';
 import { MAX_TICKET, replaceImageLinks, screenshotsLine } from '../workflow/media.ts';
-import type { Budget } from '../workflow/prompts.ts';
+import type { Budget, GitHubRule } from '../workflow/prompts.ts';
 import { AGENT_INFO, capabilitiesOf, continueText, ENVIRONMENT_LABEL, environmentText, INDEX_BODY, INDEX_PATH, protocolText, publishes, taskPrompt, taskProtocolText, taskRunPrompt } from '../workflow/prompts.ts';
 import { BLOCKING_AGENTS, isLarge, MAX_HARNESS_PROBLEMS, MAX_NOTICED, MAX_SPLIT_DEPTH, parseResult, schemaFor, taskSchemaFor, type AgentResult, type ClassifierResult, type FollowUps, type Handoff, type Noticed, type Part, type Rescue, type SplitRule, type WorkResult } from '../workflow/schemas.ts';
 import { BATCH_DIR, MAX_BATCH_BYTES, readBatch } from '../workflow/batch.ts';
@@ -97,6 +97,12 @@ export const RESULT_GRACE_MS = 5_000;
  * never finishes, and would otherwise hold the slot until the run's time limit.
  */
 export const RESULT_TASKS_GRACE_MS = 3 * 60_000;
+/** Where a task agent finds its GitHub token: in the container's own filesystem, so never on the run's volume. */
+export const GITHUB_TOKEN_FILE = '/opt/workshop-github-token';
+/** How often Workshop checks whether a running agent's GitHub token needs replacing, which is also how soon it tries again. */
+export const GITHUB_CHECK_MS = 5 * 60_000;
+/** How long before it expires the token is replaced: room for a few failed tries, and for a command that has just read it. */
+export const GITHUB_MARGIN_MS = 15 * 60_000;
 const driving = new Set<string>();
 export const isDriving = (id: string) => driving.has(id);
 /** Running agents' "a pause was just requested" callbacks, so a request acts at once when the agent is between turns. */
@@ -134,6 +140,8 @@ interface Ctx {
   labels: Record<string, string>;
   /** The limit message that ended the previous session, set only for the segment started right after it. */
   continued?: string;
+  /** When the GitHub token in a task agent's container expires. Null when it has none, or one Workshop can't replace. */
+  githubExpiresAt?: number | null;
 }
 
 function context(r: RunRow): Ctx {
@@ -221,7 +229,7 @@ async function chooseImage(ctx: Ctx): Promise<string> {
 async function runContainer(
   ctx: Ctx,
   step: StepName,
-  makeSpec: () => Promise<Pick<StepSpec, 'cmd' | 'env' | 'files'>>,
+  makeSpec: () => Promise<Pick<StepSpec, 'cmd' | 'env' | 'files' | 'privateFiles'>>,
   onStdout?: (text: string, replayed: boolean) => void,
   timeoutMs?: number,
 ): Promise<ContainerState & { timedOut: boolean }> {
@@ -262,8 +270,9 @@ async function runContainer(
     : undefined;
   try {
     await ctx.env.follow(containerId, reattached ? linesFrom(ctx.run.id, short) : 0, (line) => {
-      appendLog(ctx.run.id, { step, stream: line.stream, text: line.text, container: short });
-      if (line.stream === 'stdout') onStdout?.(line.text, false);
+      const text = maskTokens(line.text);
+      appendLog(ctx.run.id, { step, stream: line.stream, text, container: short });
+      if (line.stream === 'stdout') onStdout?.(text, false);
     });
     const state = await ctx.env.wait(containerId);
     await ctx.env.remove(containerId);
@@ -295,6 +304,53 @@ async function prepareSpec(ctx: Ctx) {
   };
 }
 
+/** A task agent's GitHub token, and what its instructions say about it. A failure leaves the agent without, rather than failing the run. */
+async function githubFor(ctx: Ctx): Promise<{ token: string | null; rule: GitHubRule }> {
+  ctx.githubExpiresAt = null;
+  try {
+    const access = await vcsFor(ctx.repo).agentAccess(repoRef(ctx.repo));
+    if (!access) return { token: null, rule: { problem: `Workshop signs in to GitHub with a personal access token, and its GitHub connection has no "Token for agents on tasks". The owner can add one on the Connections page.` } };
+    ctx.githubExpiresAt = access.expiresAt;
+    return { token: access.token, rule: { repo: ctx.repo.full_name, permissions: access.permissions } };
+  } catch (err) {
+    warn(ctx.run.id, `Workshop couldn't get a GitHub token for the agent, so it works without GitHub access: ${(err as Error).message}`);
+    return { token: null, rule: { problem: "Workshop couldn't get a GitHub token for this run (the run log says why)." } };
+  }
+}
+
+/** Replaces a task agent's GitHub token before it expires, for as long as the agent works. Returns what stops it. */
+function keepGitHubAccess(ctx: Ctx) {
+  if (!ctx.task) return () => {};
+  // Re-attached after a restart: how old the token is isn't known, so replace it now.
+  if (ctx.run.step === 'run' && ctx.run.container_id) ctx.githubExpiresAt = 0;
+  let stopped = false;
+  let busy = false;
+  let warned = false;
+  const refresh = async () => {
+    const id = ctx.run.step === 'run' ? ctx.run.container_id : null;
+    if (busy || !id || ctx.githubExpiresAt == null || ctx.githubExpiresAt - Date.now() > GITHUB_MARGIN_MS) return;
+    busy = true;
+    try {
+      const access = await vcsFor(ctx.repo).agentAccess(repoRef(ctx.repo));
+      if (stopped) return;
+      if (access?.expiresAt) await ctx.env.putFiles(id, { [GITHUB_TOKEN_FILE]: access.token });
+      ctx.githubExpiresAt = access?.expiresAt ?? null;
+      warned = false;
+    } catch (err) {
+      if (!stopped && !warned) warn(ctx.run.id, `Workshop couldn't renew the agent's GitHub token, and keeps trying: ${(err as Error).message}`);
+      warned = true;
+    } finally {
+      busy = false;
+    }
+  };
+  void refresh();
+  const timer = setInterval(() => void refresh(), GITHUB_CHECK_MS);
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}
+
 async function runSpec(ctx: Ctx, agent: AgentRow) {
   const r = ctx.run;
   const model = getConnection(r.model_connection_id);
@@ -322,6 +378,10 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     env.WORKSHOP_URL = config.publicUrl;
     env.WORKSHOP_TOKEN = issueRunToken(r.id, `Task ${ctx.task.id}: ${AGENT_INFO[r.agent].label} agent`);
   }
+  // Made at every container start, so a follow-up on an open task and a resumed run have it too. Agents on tickets get none.
+  const github = ctx.task ? await githubFor(ctx) : null;
+  if (github?.token) env.GITHUB_TOKEN_FILE = GITHUB_TOKEN_FILE;
+  const privateFiles = github?.token ? { [GITHUB_TOKEN_FILE]: github.token } : undefined;
   if (ctx.continued) {
     // A fresh time limit starts now, so the deadline moves with it.
     const deadline = isoSeconds(Date.now() + (r.timeout_min ?? agent.timeout_min) * 60_000);
@@ -338,7 +398,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const branch = branchFor(ctx);
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL], true);
-    files['.workshop/system.md'] = `${promptFor(agent, shapeOfRun(ctx))}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), api: Boolean(config.publicUrl), budget })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent, shapeOfRun(ctx))}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), api: Boolean(config.publicUrl), github: github?.rule, budget })}\n\n${environment}`;
     const earlier = all<RunRow>('SELECT * FROM runs WHERE task_id = ? AND id != ? AND ended_at IS NOT NULL ORDER BY started_at, rowid', task.id, r.id);
     files['.workshop/prompt.md'] = taskRunPrompt({
       agent: r.agent,
@@ -422,7 +482,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
   }
   // An agent that isn't Claude Code (Codex) runs through its provider's own command, on the same files.
   const own = modelsOf(model).step?.('run');
-  return own ? { ...own, env: { ...env, ...own.env }, files } : { cmd: ['run'], env, files };
+  return own ? { ...own, env: { ...env, ...own.env }, files, privateFiles } : { cmd: ['run'], env, files, privateFiles };
 }
 
 async function publishSpec(ctx: Ctx) {
@@ -683,8 +743,10 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     },
     timeoutMin * 60_000,
   );
+  const stopRenewing = keepGitHubAccess(ctx);
   // Record what the run reported even if the container failed.
   const state = await running.finally(() => {
+    stopRenewing();
     clearTimeout(grace);
     clearTimeout(lingering);
     pauseSignals.delete(r.id);

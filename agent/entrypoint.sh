@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Workshop runs each step of an agent run in its own container on the run's volume (/work).
-# Git credentials only ever exist in `prepare` and `publish`; the container running Claude has none.
+# Git credentials only ever exist in `prepare` and `publish`; the container running Claude has none. An agent
+# on a task gets a GitHub token for issues, pull requests and Actions, in $GITHUB_TOKEN_FILE (see the `gh` wrapper).
 set -euo pipefail
 cd "${WORKSHOP_DIR:-/work}"
 

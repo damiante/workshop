@@ -14,6 +14,18 @@ RUN apt-get update \
       python3 python3-venv python3-pip build-essential \
  && rm -rf /var/lib/apt/lists/*
 
+# The GitHub CLI, for agents on tasks: the only ones that get a GitHub token. Pinned from GitHub's own releases, as
+# Debian's package trails them. The wrapper comes first on the PATH and hands `gh` the token.
+ARG GH_VERSION=2.108.0
+RUN arch="$(dpkg --print-architecture)" \
+ && cd /tmp \
+ && curl -fsSLO "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.deb" \
+ && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" \
+    | grep " gh_${GH_VERSION}_linux_${arch}.deb$" | sha256sum -c - \
+ && dpkg -i "gh_${GH_VERSION}_linux_${arch}.deb" \
+ && rm "gh_${GH_VERSION}_linux_${arch}.deb"
+COPY --chmod=755 gh /usr/local/bin/gh
+
 # Claude Code refuses to skip permission prompts as root, so agents run as an unprivileged user.
 # /work is the run's volume; a new volume copies this directory's ownership.
 RUN usermod -l agent -d /home/agent -m node && groupmod -n agent node \

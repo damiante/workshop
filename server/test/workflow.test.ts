@@ -1250,6 +1250,31 @@ describe('tasks', () => {
     expect(without).not.toContain('WORKSHOP_TOKEN');
   });
 
+  it('says what the agent can do on GitHub, what the App is missing, and how to fix it', () => {
+    const p = { branch: 'workshop/task-3-x', base: 'main', publishes: true };
+    const all = { issues: 'write', pull_requests: 'write', actions: 'write', contents: 'read' } as const;
+    const text = taskProtocolText({ ...p, github: { repo: 'me/app', permissions: all } });
+    expect(text).toContain('You can work with GitHub on `me/app`');
+    expect(text).toContain('manage issues, labels and milestones; manage pull requests; run, re-run and cancel Actions workflows');
+    expect(text).toContain('"Authorization: Bearer $(cat "$GITHUB_TOKEN_FILE")"');
+    expect(text).toContain("You have no git credentials. Don't push or change remotes. Commit your work locally");
+    expect(text).not.toContain('no GitHub access');
+    expect(text).not.toContain("hasn't been granted");
+
+    const { actions: _, ...older } = all;
+    const partial = taskProtocolText({ ...p, github: { repo: 'me/app', permissions: older } });
+    expect(partial).toContain('hasn\'t been granted "Actions: read and write" here');
+    expect(partial).not.toContain('cancel Actions workflows');
+
+    const own = taskProtocolText({ ...p, github: { repo: 'me/app', permissions: null } });
+    expect(own).toContain('The owner made the token');
+    expect(own).not.toContain("hasn't been granted");
+
+    const none = taskProtocolText({ ...p, github: { problem: 'No token was added.' } });
+    expect(none).toContain("You have no GitHub access and no git credentials. Don't push, change remotes or call GitHub's API. No token was added.");
+    expect(none).not.toContain('GITHUB_TOKEN_FILE');
+  });
+
   it("carries the same rules about tests and background commands as a ticket's protocol", () => {
     const text = taskProtocolText({ branch: 'workshop/task-3-x', base: 'main', publishes: true });
     expect(text).toContain('`kill <pid>`');

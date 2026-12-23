@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { GitHubApp } from '../src/providers/github/index.ts';
+import { AGENT_PERMISSIONS, appManifest, GitHubApp } from '../src/providers/github/index.ts';
 
 const repo = { fullName: 'me/app' } as Parameters<GitHubApp['close']>[0];
 
@@ -123,6 +123,53 @@ describe('GitHub git access', () => {
     const { app, perms } = gh(true);
     await app.gitAccess(repo, false);
     expect(perms()).toEqual([{ contents: 'read' }]);
+  });
+});
+
+describe("GitHub access for a task's agent", () => {
+  const EXPIRES = '2026-12-23T02:00:00Z';
+  function gh(granted: Record<string, string>, installations = [1]) {
+    const app = new GitHubApp({ appId: 1, slug: 'workshop', owner: 'me', htmlUrl: '', installations }, { privateKey: 'unused' });
+    const request = vi.fn(async (route: string, _params: { repositories?: string[]; permissions?: Record<string, string> }) =>
+      route.startsWith('GET') ? { data: { id: 1, permissions: granted } } : { data: { token: 'ghs_agent', expires_at: EXPIRES } },
+    );
+    (app as unknown as { app: object }).app = { octokit: { request } };
+    return { app, granted, minted: () => request.mock.calls.filter(([route]) => route.startsWith('POST')).map(([, p]) => p) };
+  }
+  const older = { contents: 'write', issues: 'write', pull_requests: 'write', workflows: 'write', metadata: 'read', checks: 'read', statuses: 'read' };
+
+  it('is one repository, with issues, pull requests and Actions to write but contents only to read', async () => {
+    const { app, minted } = gh({ ...older, actions: 'write' });
+    const permissions = { issues: 'write', pull_requests: 'write', actions: 'write', contents: 'read', checks: 'read', statuses: 'read', metadata: 'read' };
+    await expect(app.agentAccess(repo)).resolves.toEqual({ token: 'ghs_agent', expiresAt: Date.parse(EXPIRES), permissions });
+    expect(minted()).toEqual([expect.objectContaining({ installation_id: 1, repositories: [repo.fullName.split('/')[1]], permissions })]);
+  });
+
+  it("asks only for what the installation has granted, and picks up Actions once it's accepted", async () => {
+    const { app, granted, minted } = gh({ ...older });
+    expect((await app.agentAccess(repo))!.permissions).not.toHaveProperty('actions');
+    granted.actions = 'read';
+    expect((await app.agentAccess(repo))!.permissions).toMatchObject({ actions: 'read' });
+    granted.actions = 'write';
+    expect((await app.agentAccess(repo))!.permissions).toMatchObject({ actions: 'write' });
+    expect(minted().map((p) => p.permissions!.actions)).toEqual([undefined, 'read', 'write']);
+  });
+
+  it("refuses an installation you haven't approved", async () => {
+    const { app, minted } = gh(older, []);
+    await expect(app.agentAccess(repo)).rejects.toThrow("haven't approved");
+    expect(minted()).toEqual([]);
+  });
+
+  it('is requested when Workshop creates its App', () => {
+    expect(appManifest('https://workshop.example.com').default_permissions).toMatchObject(Object.fromEntries(Object.keys(AGENT_PERMISSIONS).map((k) => [k, expect.stringMatching(/read|write/)])));
+    expect(appManifest('https://workshop.example.com').default_permissions.actions).toBe('write');
+  });
+
+  it("with a personal access token, is the separate token you made for it, never Workshop's own", async () => {
+    const cfg = { auth: 'token' as const, appId: 0, slug: 'me', owner: 'me', htmlUrl: '', installations: [] };
+    await expect(new GitHubApp(cfg, { token: 'ghp_secret' }).agentAccess(repo)).resolves.toBeNull();
+    await expect(new GitHubApp(cfg, { token: 'ghp_secret', taskToken: 'github_pat_agents' }).agentAccess(repo)).resolves.toEqual({ token: 'github_pat_agents', expiresAt: null, permissions: null });
   });
 });
 

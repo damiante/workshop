@@ -2,6 +2,7 @@ import { App, Octokit } from 'octokit';
 import type { Installation, ProviderInfo } from '../../api-types.ts';
 import { imageKey, isGitHubImageUrl } from '../../workflow/media.ts';
 import type {
+  AgentAccess,
   OutsidePull,
   BranchState,
   GitAccess,
@@ -35,6 +36,8 @@ export interface GitHubConfig {
 export interface GitHubSecret {
   privateKey?: string;
   token?: string;
+  /** With a personal access token, the separate one that agents on tasks get. */
+  taskToken?: string;
 }
 
 export const githubInfo: ProviderInfo = {
@@ -66,6 +69,14 @@ export const githubInfo: ProviderInfo = {
       showIf: { key: 'auth', equals: ['token'] },
       help: 'Fine-grained: contents, issues, pull requests and workflows (read and write) on the repositories Workshop should work on. Classic: the repo and workflow scopes. Commits, comments and pull requests are yours, and GitHub won\'t let you approve your own pull request: see the README.',
     },
+    {
+      key: 'taskToken',
+      label: 'Token for agents on tasks',
+      type: 'password',
+      secret: true,
+      showIf: { key: 'auth', equals: ['token'] },
+      help: 'Optional. Agents on tasks use it to manage issues, pull requests and Actions, and can do everything it allows, on every repository it reaches. Best is a second fine-grained token: issues, pull requests and Actions (read and write) and contents (read), on only the repositories you need. Without it, agents on tasks have no GitHub access. To take it away later, revoke it on GitHub.',
+    },
   ],
 };
 
@@ -75,6 +86,20 @@ export const githubIssuesInfo: ProviderInfo = {
   name: 'GitHub Issues',
   description: 'Reads tickets from the issues of each enabled repository, using your GitHub connection.',
   fields: [{ key: 'appConnectionId', label: 'GitHub connection', type: 'connection', connectionProvider: 'github', required: true }],
+};
+
+/**
+ * What an agent on a task may do on its repository. Contents stays read-only: Workshop pushes the task's branch
+ * itself, and GitHub needs write access to contents to push or merge.
+ */
+export const AGENT_PERMISSIONS: Record<string, 'read' | 'write'> = {
+  issues: 'write',
+  pull_requests: 'write',
+  actions: 'write',
+  contents: 'read',
+  checks: 'read',
+  statuses: 'read',
+  metadata: 'read',
 };
 
 /** The GitHub App manifest Workshop asks GitHub to create (see the App-manifest flow docs). */
@@ -94,6 +119,7 @@ export function appManifest(baseUrl: string) {
       issues: 'write',
       pull_requests: 'write',
       workflows: 'write',
+      actions: 'write',
       metadata: 'read',
       checks: 'read',
       statuses: 'read',
@@ -186,6 +212,7 @@ export class GitHubApp implements VcsHost, TicketSource {
   /** Signed in as you, with a personal access token. Unset for an App. */
   private user?: Octokit;
   private token?: string;
+  private taskToken?: string;
   private installationOf = new Map<string, number>();
   private identity?: { name: string; email: string };
   private cfg: GitHubConfig;
@@ -201,6 +228,7 @@ export class GitHubApp implements VcsHost, TicketSource {
     const Throttled = Octokit.defaults({ throttle: { onRateLimit: limited, onSecondaryRateLimit: limited } });
     if (cfg.auth === 'token') {
       this.token = secret.token ?? '';
+      this.taskToken = secret.taskToken;
       this.user = new Throttled({ auth: this.token });
     } else this.app = new App({ appId: cfg.appId, privateKey: secret.privateKey ?? '', Octokit: Throttled });
   }
@@ -447,6 +475,21 @@ export class GitHubApp implements VcsHost, TicketSource {
       cleanUrl: `https://github.com/${repo.fullName}.git`,
       ...(await this.commitIdentity(repo)),
     };
+  }
+
+  async agentAccess(repo: RepoRef): Promise<AgentAccess | null> {
+    // Workshop's own token can't be narrowed, so agents only ever get the one you made for them.
+    if (this.user) return this.taskToken ? { token: this.taskToken, expiresAt: null, permissions: null } : null;
+    const installation_id = await this.installationFor(repo);
+    // Asking for a permission the installation hasn't accepted fails the whole request. Read each time, so one accepted since counts.
+    const { data: installation } = await this.app.octokit.request('GET /repos/{owner}/{repo}/installation', split(repo));
+    const granted = installation.permissions as Record<string, string | undefined>;
+    const permissions: Record<string, 'read' | 'write'> = {};
+    for (const [name, wanted] of Object.entries(AGENT_PERMISSIONS)) {
+      if (granted[name]) permissions[name] = wanted === 'write' && granted[name] === 'read' ? 'read' : wanted;
+    }
+    const { data } = await this.app.octokit.request('POST /app/installations/{installation_id}/access_tokens', { installation_id, repositories: [split(repo).repo], permissions });
+    return { token: data.token, expiresAt: Date.parse(data.expires_at), permissions };
   }
 
   pullRequestPushBlock(pr: OutsidePull): string | null {
