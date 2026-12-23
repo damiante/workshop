@@ -13,6 +13,7 @@ The Workshop UI: React 19, React Router 8, Vite. Plain CSS with custom propertie
 | `src/transcript.ts` | Pure reducer: run log lines → steps, prose, tool calls with results attached, to-do list, outcome. Tested in `test/` |
 | `src/access.ts` | Pure: API token lifetimes and the brief the run view's Give Claude access button shows. Tested in `test/` |
 | `src/chart.ts`, `src/projections.ts`, `src/ticket-usage.ts` | Pure: chart ticks, series folding, the Usage page's URL filters, its projection sentences, and its cost per ticket search and sort. Tested in `test/` |
+| `src/agent-shapes.ts` | Pure: the Agents page's tabs, which instructions each shows, and keeping unsaved edits when agents refresh. Tested in `test/` |
 | `src/host-schedule.ts` | Pure: host schedule drafts and the summary line. Tested in `test/` |
 | `src/sync.ts` | Pure: `syncStatus()`, the text and bar the Sync now and Refresh buttons show for the server's sync progress. Tested in `test/` |
 | `src/batch.ts` | Pure: ticket batch waves, request count, load time and progress. Tested in `test/` |

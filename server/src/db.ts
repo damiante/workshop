@@ -531,6 +531,15 @@ export const MIGRATIONS = [
     WHERE five_hour_max > 0 AND five_hour_max < 100;
   `,
   `ALTER TABLE api_tokens ADD COLUMN run_id TEXT; -- the task run Workshop made the token for (#253); it's deleted when that run's agent stops`,
+  // #254: instructions per pipeline shape for the agents both shapes run. `prompt*` stay the staged ones (or the agent's only ones);
+  // `build_prompt*` are used in the build shape. A customised prompt is copied, so upgrading changes no agent's instructions.
+  `
+  ALTER TABLE agent_classes ADD COLUMN build_prompt TEXT;
+  ALTER TABLE agent_classes ADD COLUMN build_prompt_base TEXT;
+  ALTER TABLE agent_classes ADD COLUMN build_prompt_alerted TEXT;
+  UPDATE agent_classes SET build_prompt = prompt, build_prompt_base = prompt_base, build_prompt_alerted = prompt_alerted
+    WHERE name IN ('classifier', 'code-review', 'merge');
+  `,
   `
   -- The 5-hour start limit is worked out from the agents running (#257); five_hour_max is what it goes back to when that's off.
   -- 0 (nothing starts) and 100 (no limit) were set to mean exactly that, so they stay fixed.

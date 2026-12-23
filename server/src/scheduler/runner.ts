@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { AgentName, AgentSize, Billing } from '../api-types.ts';
+import type { AgentName, AgentSize, Billing, PipelineShape } from '../api-types.ts';
 import { checkDrift, getAgent, promptFor, type AgentRow } from '../agents.ts';
 import { clearAlert, raiseAlert } from '../alerts.ts';
 import { allowanceOf, DEFAULT_LIMITS, recordLimit, recordProbe } from '../allowance.ts';
@@ -163,6 +163,15 @@ function context(r: RunRow): Ctx {
 }
 
 /** The branch the run works on: the ticket's, or the one its task's runs share. */
+/**
+ * The pipeline shape whose instructions a run gets. A ticket keeps the shape it was classified for, so a new one takes the
+ * repository's, as do a task and an outside pull request, which have none of their own.
+ */
+function shapeOfRun({ run: r, ticket: t, repo }: Ctx): PipelineShape {
+  if (!t || t.kind === 'pr' || (r.agent === 'classifier' && r.mode === 'normal')) return repo.pipeline_shape;
+  return shapeOf(t);
+}
+
 const branchFor = (ctx: Ctx) => (ctx.ticket ? branchOf(ctx.ticket) : ctx.task!.branch);
 
 const builds = new Map<string, Promise<void>>();
@@ -329,7 +338,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const branch = branchFor(ctx);
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL], true);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), api: Boolean(config.publicUrl), budget })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent, shapeOfRun(ctx))}\n\n${taskProtocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), api: Boolean(config.publicUrl), budget })}\n\n${environment}`;
     const earlier = all<RunRow>('SELECT * FROM runs WHERE task_id = ? AND id != ? AND ended_at IS NOT NULL ORDER BY started_at, rowid', task.id, r.id);
     files['.workshop/prompt.md'] = taskRunPrompt({
       agent: r.agent,
@@ -386,7 +395,7 @@ async function runSpec(ctx: Ctx, agent: AgentRow) {
     const openTickets = r.agent === 'classifier' ? open : undefined;
     const imageLabels: Record<string, string> = await ctx.env.imageLabels(ctx.image).catch(() => ({}));
     const environment = environmentText(capabilitiesOf(imageLabels), imageLabels[ENVIRONMENT_LABEL]);
-    files['.workshop/system.md'] = `${promptFor(agent)}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined, budget })}\n\n${environment}`;
+    files['.workshop/system.md'] = `${promptFor(agent, shapeOfRun(ctx))}\n\n${protocolText({ branch, base: ctx.repo.default_branch, publishes: publishes(r.agent), noticed: mayRaise(ctx.repo, t, r.agent), blockers: blockers && BLOCKING_AGENTS.includes(r.agent), review: r.agent === 'code-review' ? ctx.repo.rework_on : undefined, budget })}\n\n${environment}`;
     files['.workshop/prompt.md'] = taskPrompt({
       agent: r.agent,
       mode: r.mode,

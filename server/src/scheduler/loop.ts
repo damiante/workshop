@@ -1,7 +1,7 @@
 import { getAgent } from '../agents.ts';
 import { resumeLoads } from '../batches.ts';
 import { clearAlert, raiseAlert, updateAlert } from '../alerts.ts';
-import { allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
+import { releaseLimit, allowanceOf, allowanceViews, apiSpendSince, closeWeeks, recordProbe, SAMPLE_RETENTION_MS } from '../allowance.ts';
 import { AGENT_SIZES, type AgentName, type AgentSize, type Billing, type HostSchedule, type HostView, type QueueItem, type Settings, type SyncProgress, type TicketOrder } from '../api-types.ts';
 import { config } from '../config.ts';
 import { all, one, run } from '../db.ts';
@@ -18,7 +18,7 @@ import { activeTaskRunId, createTask, deleteTask, getTask, type TaskRow } from '
 import { activeRunId, activeRunIds, blockersOf, vcsFor, getRepo, getTicket, isAllowedTicket, labelsOf, lazy, openTicketsSql, pendingShapeSwitch, priorityGraph, workedTickets, setBypassLimits, setPrioritised, setPush, ticketInScope, type RepoRow, type TicketRow } from '../tickets.ts';
 import { agentSize, nextStep, parseLabels } from '../workflow/labels.ts';
 import { AGENT_INFO, TASK_AGENTS } from '../workflow/prompts.ts';
-import { allowanceBlock, apiCapBlock, failingCheckBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, stopLimits, type ClockState, type HostLoad } from './gates.ts';
+import { hasRoom, allowanceBlock, apiCapBlock, failingCheckBlock, formatTime, pickSubscription, clockTopics, dependencyBlock, freeSlot, inScope, localTime, modeBlock, hostInSchedule, place, poolFor, priorityAhead, pushEnded, startOfDay, stepPriority, stopLimits, type ClockState, type HostLoad } from './gates.ts';
 import { advanceMerge } from './merge.ts';
 import { abortRun, cancelPause, checkRaiseRate, drive, isDriving, launch, onRunSettled, queueRun, resume, startQueued, switchConnection } from './runner.ts';
 import { checkingBlockers, syncRepo } from './sync.ts';
@@ -999,6 +999,20 @@ export function probeAllowance(connectionId: number, force = false) {
   const pending = readAllowance(connectionId).finally(() => probing.delete(connectionId));
   probing.set(connectionId, pending);
   return pending;
+}
+
+/**
+ * Check connection's usage check. Unlike the timer's and Refresh's, a reading with room also ends the wait for a
+ * reset time Claude gave earlier; if Claude still refuses, the next run just pauses again.
+ */
+export async function checkAllowance(connectionId: number) {
+  const since = Date.now();
+  const usage = await probeAllowance(connectionId, true);
+  const c = getConnection(connectionId);
+  // An automatic start limit leaves `limits.fiveHour` unused, so the pause limit says whether there's room.
+  const limits = c?.fiveHourAuto ? stopLimits(c.limits) : c?.limits;
+  const released = Boolean(usage && limits && hasRoom(usage, limits, getSettings(), Date.now()) && releaseLimit(connectionId, since));
+  return { usage, released };
 }
 
 /** What the alert says happens while the usage check keeps failing. */

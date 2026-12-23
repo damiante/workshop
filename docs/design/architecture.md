@@ -65,7 +65,7 @@ Claude Code reports both windows in every `rate_limit_event` of a headless run, 
 
 - Every agent run refreshes the reading for free.
 - When no reading is newer than 10 minutes and a launch is waiting, Workshop runs `usage-probe`. That's a one-turn `claude -p` with a replaced system prompt and no tools: about 700 input tokens on Haiku.
-- If Claude reports `rejected` or paid overage during a run, launches on that connection stop until the reset time.
+- If Claude reports `rejected` or paid overage during a run, launches on that connection stop until the reset time. **Check connection** ends that wait early, for launches and for the runs the limit paused, when its new reading reports the weekly window and is within your limits (with an automatic 5-hour start limit, the pause limit counts for the 5-hour window; launches are still held by the start limit): a usage reset you redeemed makes the old time wrong. The timer's checks and **Refresh** leave it alone.
 - The 5-hour window has two limits (#250). Launches stop at `limits.fiveHour`; agents already running carry on until `limits.fiveHourStop`. The gap lets most of them finish, because a pause usually outlasts the prompt cache and the agent then re-reads its whole conversation. The weekly window has one limit for both.
 - By default `limits.fiveHour` isn't a setting but `fiveHourStop` less what the agents running, and the next one, are expected to use (#257, `start-limit.ts`; the reasoning is in [its design](../workshop/257-feature-adjust-5-hour-start-limit-age-ba.md)). The count is read for each launch, so launches taper off as usage nears the pause limit. What an agent uses is learned from the stored readings and from how long recent runs took.
 - A subscription run that goes over its subscription's 5-hour pause limit or weekly limit is stopped at its next turn boundary, once every tool call it started has returned (or after 10 minutes, if a subagent keeps one open). It waits as `paused` and resumes in the same session when usage is back under the limits new agents start under: after the window resets, or as soon as you raise them. Resuming nearer the pause limit would soon pause it again. Runs paused for another reason (by you, or for a move) resume up to the pause limit.
@@ -145,7 +145,7 @@ SQLite at `DATA_DIR/workshop.db` (WAL mode). Migrations are an append-only list 
 | `settings` | Operating settings (one JSON row), TOTP state, setup state |
 | `sessions` | Hashed session tokens |
 | `connections` | Every enrolled tool: kind, provider, config JSON, encrypted secrets, status |
-| `agent_classes` | Model, billing, effort, prompt override, limits per agent |
+| `agent_classes` | Model, billing, effort, prompt override, limits per agent; `build_prompt*` is the override in the build shape for the agents both shapes run |
 | `repos` | Repositories from the code host; which are enabled; per-repo image |
 | `tickets` | Cached ticket state (labels are the source of truth on GitHub), branch, PR, failure count |
 | `runs` | One row per agent run: status, step, container, volume, result, usage; a run belongs to a ticket or a task, and a task run holds its instructions |

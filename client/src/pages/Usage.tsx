@@ -5,7 +5,7 @@ import { bucketLabel, foldSeries, GROUPINGS, METRICS, RANGES, readFilters, share
 import { useApi, useNow } from '../api.ts';
 import { Bars, Legend, LineChart, StackedColumns } from '../components/Chart.tsx';
 import { ErrorNote, Panel } from '../components/ui.tsx';
-import { duration, money, tokens, when } from '../format.ts';
+import { duration, money, SHAPE_LABEL, tokens, when } from '../format.ts';
 import { burndownSummary, projectionSections, type Cell } from '../projections.ts';
 import { DEFAULT_TICKET_SORT, filterTickets, nextSort, sortTickets, TICKETS_SHOWN, type TicketSortKey } from '../ticket-usage.ts';
 
@@ -479,8 +479,6 @@ function SubscriptionUsage({ allowance, now }: { allowance: AllowanceHistory[]; 
   );
 }
 
-const SHAPE_NAMES = { staged: 'Staged', build: 'Build' };
-
 const Unavailable = () => <span className="muted">Not enough data</span>;
 
 /** A figure with the sample it comes from, so a small sample isn't over-read. */
@@ -498,7 +496,7 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 function ShapeRow({ s }: { s: ShapeStats }) {
   return (
     <tr>
-      <td>{SHAPE_NAMES[s.shape]}</td>
+      <td>{SHAPE_LABEL[s.shape]}</td>
       <td className="num">{s.tickets}</td>
       <td className="num">{s.mergedPrs}</td>
       <td className="num">

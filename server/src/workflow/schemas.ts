@@ -139,7 +139,7 @@ const CLASSIFIER_SCHEMA = {
     size: { type: 'string', enum: SIZES, description: 'Required when decision is accept.' },
     reason: { type: 'string', description: 'One or two sentences explaining the decision and size.' },
     questions,
-    capabilities: { type: 'array', items: { type: 'string', enum: CAPABILITIES }, description: "What the Implementation agent's container needs to test the change (accept only): browser for a web UI change that needs a screenshot or a browser test. Empty when nothing extra is needed." },
+    capabilities: { type: 'array', items: { type: 'string', enum: CAPABILITIES }, description: "What the container of the agent that makes the change needs to test the change (accept only): browser for a web UI change that needs a screenshot or a browser test. Empty when nothing extra is needed." },
     ui: { type: 'boolean', description: 'Accept only: true when the ticket changes what a user sees, or is a bug best looked into by running the app (layout, rendering).' },
     blocked_by: { type: 'array', items: { type: 'integer', minimum: 1 }, description: 'Numbers of the open tickets listed in the task that must be finished first (blocked only).' },
     parts: {

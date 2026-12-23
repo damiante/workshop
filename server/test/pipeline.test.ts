@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { tar } from '../src/providers/docker/tar.ts';
@@ -35,6 +35,7 @@ const { sweepMedia } = await import('../src/media.ts');
 const { checkRaiseRate, connectionPaused, drive, isDriving, launch, onRunSettled, PAUSE_GRACE_MS, requestPause, RESULT_GRACE_MS, RESULT_TASKS_GRACE_MS, resume, stopRun } = await import('../src/scheduler/runner.ts');
 const { advanceMerge } = await import('../src/scheduler/merge.ts');
 const { forgetNetwork, NETWORK_FAIL_RECHECK_MS } = await import('../src/scheduler/host-network.ts');
+const { testConnection } = await import('../src/http/connections.ts');
 const { allocate, allocatePass, buildQueue, cancelKicks, cleanup, forgetProbe, PROBE_TIMEOUT_MS, hostLoads, hostViews, kick, launchNow, mergeApproved, newTask, probeAllowance, probeIdle, queueView, reattachRuns, refreshNow, resetSyncProgress, resumeNow, resumePaused, settleManual, startTaskRun, syncProgress, syncSoon, tick } = await import('../src/scheduler/loop.ts');
 const { setBypassLimits, setPrioritised, setPush, getTicket, ticketView, getRepo, partsOf, priorityGraph } = await import('../src/tickets.ts');
 const { checkingBlockers, closeFinishedSplits, seenPulls, syncRepo, HELD_CHECKS_PER_SYNC, LINK_BACKFILL_PER_SYNC, SHAPE_SWITCHES_PER_SYNC, SHAPE_SWITCHES_PER_HOUR, resetShapeSwitches } = await import('../src/scheduler/sync.ts');
@@ -810,6 +811,91 @@ describe('runner', () => {
       low();
       resumePaused(getSettings(), Date.now());
       expect(getRun(limited)!.status).toBe('paused');
+    });
+
+    // Regression: after a usage reset was redeemed, Check connection read the new usage, but the paused runs kept
+    // waiting for the reset time Claude gave before it.
+    describe('Check connection on a subscription Claude reported a limit for', () => {
+      const WEEK_AWAY = () => Math.floor(Date.now() / 1000) + 4 * 86400;
+      const usageOf = (fiveHour: number, sevenDay: number | null) => [
+        line({
+          type: 'rate_limit_event',
+          rate_limit_info: {
+            status: 'allowed',
+            unifiedWindows: { five_hour: { utilization: fiveHour, resetsAt: resetsAt() }, ...(sevenDay === null ? {} : { seven_day: { utilization: sevenDay, resetsAt: WEEK_AWAY() } }) },
+          },
+        }),
+        line({ type: 'result', subtype: 'success', is_error: false, result: 'ok', usage: {} }),
+      ];
+      const limitedRun = async () => {
+        fake.env = new FakeEnv({
+          prepare: ['ok'],
+          run: [line({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: WEEK_AWAY() } }), line({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['Usage limit reached'] })],
+        });
+        const id = go();
+        expect(await settle(id)).toMatchObject({ status: 'paused', pause_reason: 'limit' });
+        return id;
+      };
+      const checkWith = (usage: string[]) => {
+        fake.env = new FakeEnv({ prepare: ['ok'], run: [DONE], publish: [line({ before: '', after: 'def5678', ahead: 1 })], usage });
+        return testConnection(getConnection(ids.model)!);
+      };
+
+      it('resumes its paused runs when the new reading has room', async () => {
+        const id = await limitedRun();
+        const res = await checkWith(usageOf(0.02, 0.03));
+        expect(res).toMatchObject({ ok: true, message: expect.stringContaining('the usage limit reported earlier no longer holds your agents') });
+        expect(allowanceOf(ids.model).blockedUntil).toBeNull();
+        resumePaused(getSettings(), Date.now());
+        await vi.waitFor(() => expect(getRun(id)?.status).toBe('succeeded'), { timeout: 2000 });
+      });
+
+      it.each([
+        ['the weekly window is still used up', 0.02, 1],
+        ['the 5-hour window is over your limit', 0.75, 0.03],
+        ["the weekly usage isn't reported", 0.02, null],
+      ])('keeps waiting for the reset when %s', async (_, fiveHour, sevenDay) => {
+        const id = await limitedRun();
+        expect((await checkWith(usageOf(fiveHour, sevenDay))).message).not.toContain('no longer holds');
+        expect(allowanceOf(ids.model).blockedUntil).not.toBeNull();
+        resumePaused(getSettings(), Date.now());
+        expect(getRun(id)).toMatchObject({ status: 'paused', resets_at: expect.any(Number) });
+      });
+
+      // The fixed start limit (70) isn't in force then, so the pause limit (85) says whether there's room.
+      it.each([
+        [0.75, true],
+        [0.9, false],
+      ])('judges a 5-hour reading of %s by the pause limit when the start limit is automatic', async (fiveHour, released) => {
+        setLimits(ids.model, DEFAULT_LIMITS, true);
+        onTestFinished(() => setLimits(ids.model, DEFAULT_LIMITS));
+        await limitedRun();
+        await checkWith(usageOf(fiveHour, 0.03));
+        expect(allowanceOf(ids.model).blockedUntil === null).toBe(released);
+      });
+
+      it('leaves a run you paused, and another subscription, waiting', async () => {
+        const id = await limitedRun();
+        run("UPDATE runs SET pause_reason = 'manual' WHERE id = ?", id);
+        const other = createConnection('model', 'anthropic', 'Other', {}, { oauthToken: 'sk-ant-oat01-other' });
+        onTestFinished(() => {
+          run('DELETE FROM allowance_samples WHERE connection_id = ?', other);
+          run('DELETE FROM connections WHERE id = ?', other);
+        });
+        recordLimit(other, Date.now() + 86400_000);
+        await checkWith(usageOf(0.02, 0.03));
+        resumePaused(getSettings(), Date.now());
+        expect(getRun(id)).toMatchObject({ status: 'paused', pause_reason: 'manual' });
+        expect(allowanceOf(other).blockedUntil).not.toBeNull();
+      });
+
+      it('keeps a limit reported while the check was running', async () => {
+        await limitedRun();
+        const checking = checkWith(usageOf(0.02, 0.03));
+        run("INSERT INTO allowance_samples (connection_id, ts, source, blocked_until) VALUES (?, ?, 'limit', ?)", ids.model, Date.now() + 1, Date.now() + 86400_000);
+        await checking;
+        expect(allowanceOf(ids.model).blockedUntil).not.toBeNull();
+      });
     });
 
     it("resumes only when its own subscription's limit is raised", async () => {
@@ -1793,6 +1879,60 @@ describe('runner', () => {
       await classify({ decision: 'accept', size: 'm', reason: 'Bigger than it looked.' }, 'delta');
       expect(ticketLabels()).toContain(label.stage('design'));
       expect(shape()).toBe('staged');
+    });
+
+    describe('instructions (#254)', () => {
+      const system = () => fake.env.spec('run')!.files!['.workshop/system.md'] as string;
+      const repoShape = (s: 'staged' | 'build') => run('UPDATE repos SET pipeline_shape = ?', s);
+      beforeEach(() => {
+        for (const name of ['code-review', 'merge'] as const) {
+          updateAgent(name, { prompt: `Staged ${name}.` });
+          updateAgent(name, { prompt: `Build ${name}.` }, 'build');
+        }
+      });
+      afterEach(() => {
+        for (const name of ['code-review', 'merge'] as const) {
+          updateAgent(name, { prompt: '' });
+          updateAgent(name, { prompt: '' }, 'build');
+        }
+        run("UPDATE tickets SET kind = 'issue', labels = '[]' WHERE id = 1");
+      });
+
+      it("sizes a new ticket by the repository's shape", async () => {
+        run("UPDATE tickets SET labels = '[]' WHERE id = 1");
+        await classify({ decision: 'accept', size: 'm', reason: 'One area.' });
+        expect(system()).toContain('deserves a short design first');
+        run("UPDATE tickets SET labels = '[]' WHERE id = 1"); // still staged from the run above
+        repoShape('build');
+        await classify({ decision: 'accept', size: 'm', reason: 'One area.' });
+        expect(system()).toContain('Every size goes to the same Build agent');
+        expect(system()).not.toContain('deserves a short design first');
+      });
+
+      it("follows the ticket's own shape after that, whatever the repository says now", async () => {
+        repoShape('staged');
+        run("UPDATE tickets SET pipeline_shape = 'build', labels = ? WHERE id = 1", JSON.stringify([label.size('m'), label.stage('code-review')]));
+        await review([]);
+        expect(system()).toMatch(/^Build code-review\./);
+        run('UPDATE tickets SET pr_number = 7, labels = ? WHERE id = 1', JSON.stringify([label.size('s'), label.stage('reclassify')]));
+        await classify({ decision: 'accept', size: 's', reason: 'Small.' }, 'delta');
+        expect(system()).toContain('Every size goes to the same Build agent');
+
+        repoShape('build');
+        run("UPDATE tickets SET pipeline_shape = 'staged', pr_number = NULL, labels = ? WHERE id = 1", JSON.stringify([label.size('m'), label.stage('code-review')]));
+        await review([]);
+        expect(system()).toMatch(/^Staged code-review\./);
+      });
+
+      it("follows the repository's shape on an outside pull request, which has none", async () => {
+        run("UPDATE tickets SET kind = 'pr', pr_number = 7, labels = ? WHERE id = 1", JSON.stringify([label.stage('merge')]));
+        for (const s of ['build', 'staged'] as const) {
+          repoShape(s);
+          fake.env = new FakeEnv({ prepare: ['ok'], run: [result({ outcome: 'failed', summary: 'Stopped.' })] });
+          await settle(go('merge'));
+          expect(system()).toMatch(s === 'build' ? /^Build merge\./ : /^Staged merge\./);
+        }
+      });
     });
 
     // Regression: switching a repository to the build shape left every classified ticket on staged, even those no
@@ -6918,6 +7058,23 @@ describe('tasks', () => {
     expect(taskViews().find((t) => t.id === taskId)).toMatchObject({ runs: 2, latest: { id: second, agent: 'implement' } });
   });
 
+  it("gives an agent on a task its instructions for the repository's pipeline shape (#254)", async () => {
+    const before = one<{ pipeline_shape: string }>('SELECT pipeline_shape FROM repos WHERE id = 1')!.pipeline_shape;
+    updateAgent('code-review', { prompt: 'Build reviewer.' }, 'build');
+    run("UPDATE repos SET pipeline_shape = 'build' WHERE id = 1");
+    try {
+      fake.env = new FakeEnv(pushed({ ahead: 0 }));
+      const taskId = await create();
+      await settle(runsOf(taskId)[0]);
+      fake.env = new FakeEnv({ prepare: ['ok'], run: [RATE, result({ outcome: 'done', summary: 'Fine.', findings: [] })] });
+      expect((await settle(await follow(taskId, 'code-review'))).status).toBe('succeeded');
+      expect(fake.env.spec('run')!.files!['.workshop/system.md']).toMatch(/^Build reviewer\./);
+    } finally {
+      updateAgent('code-review', { prompt: '' }, 'build');
+      run('UPDATE repos SET pipeline_shape = ? WHERE id = 1', before);
+    }
+  });
+
   it("runs the Code reviewer with no publish container and keeps its findings", async () => {
     fake.env = new FakeEnv(pushed({ ahead: 0 }));
     const taskId = await create();
@@ -6930,6 +7087,7 @@ describe('tasks', () => {
     expect(JSON.parse(agent.files!['.workshop/schema.json'] as string).required).toContain('findings');
     expect(agent.files!['.workshop/system.md']).toContain('Nothing you change or commit here is pushed');
     expect(agent.files!['.workshop/prompt.md']).toContain(`## Your task\nReview the work on \`${getTask(taskId)!.branch}\``);
+    expect(agent.files!['.workshop/system.md']).toContain('You are the Code reviewer');
     expect(runView(id)!.result!.findings).toEqual([expect.objectContaining({ severity: 'severe', title: 'Toggle crashes', fix: 'Guard the null.', file: 'src/a.ts', line: 3 })]);
     expect(fake.tickets.setLabels).not.toHaveBeenCalled();
   });

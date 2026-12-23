@@ -7,6 +7,8 @@ const agent: AgentClassView = {
   name: 'implement',
   label: 'Implementation',
   description: '',
+  shapes: ['staged'],
+  build: null,
   model: 'claude-sonnet-5-5',
   effort: null,
   billing: 'subscription',

@@ -6,7 +6,7 @@ import { Router, type Request } from 'express';
 import { acceptDefault, agentViews, markReviewed, updateAgent } from '../agents.ts';
 import { startLoad } from '../batches.ts';
 import { allowanceOf, allowanceViews, apiCapViews, apiSpendSince, forgetBurndown } from '../allowance.ts';
-import type { AgentClassView, OutsidePullView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
+import type { AgentClassView, OutsidePullView, AgentName, AlertView, HostSchedule, LogEntry, ModelOption, PipelineShape, TaskRepo, TasksView, TicketLifecycle, TicketMedia, Overview, Settings, StatusSummary, TicketStatePatch, Usage, UsageRange } from '../api-types.ts';
 import { all, one, run } from '../db.ts';
 import { bus, openSse, publish } from '../events.ts';
 import { listMedia, mediaDir, mediaView } from '../media.ts';
@@ -23,7 +23,7 @@ import { getTask, needsYouTaskViews, setTaskBypassLimits, setTaskClosed, setTask
 import { activeRunId, dependencyGraphs, dropOutsidePull, editLabels, getRepo, getTicket, isAllowedTicket, isOutsidePull, labelsOf, listTicketViews, needsYouViews, outsidePullView, repoRef, setBypassLimits, setDismissed, setPrioritised, setPush, storeOutsidePull, ticketInScope, ticketView, vcsFor, type TicketRow } from '../tickets.ts';
 import { label, SIZES, STAGES, stateEdits } from '../workflow/labels.ts';
 import { CONTENT_TYPES, extType, validName } from '../workflow/media.ts';
-import { AGENT_NAMES, TASK_AGENTS } from '../workflow/prompts.ts';
+import { AGENT_NAMES, shapesOf, TASK_AGENTS } from '../workflow/prompts.ts';
 import { OPENAPI } from './openapi.ts';
 import { check, HttpError, int, num } from './util.ts';
 
@@ -228,6 +228,14 @@ apiRouter.get('/agents', (_req, res) => {
   res.json(agentViews());
 });
 
+/** The pipeline shape whose instructions a request is about; left out, they're the agent's own `prompt` in `AgentClassView`. */
+function agentShape(name: AgentName, shape: unknown): PipelineShape | undefined {
+  if (shape === undefined) return undefined;
+  const shapes = shapesOf(name);
+  check(shapes.includes(shape as PipelineShape), shapes.length ? `Shape must be ${shapes.join(' or ')} for this agent.` : "This agent isn't part of a pipeline shape, so leave shape out.");
+  return shape as PipelineShape;
+}
+
 apiRouter.put('/agents/:name', (req, res) => {
   const name = req.params.name as AgentName;
   check(AGENT_NAMES.includes(name), 'Unknown agent.', 404);
@@ -251,7 +259,7 @@ apiRouter.put('/agents/:name', (req, res) => {
   }
   if ('maxTurns' in b) patch.maxTurns = int(b.maxTurns, 'Max turns', 1, 2000);
   if ('timeoutMin' in b) patch.timeoutMin = int(b.timeoutMin, 'Time limit', 5, 1440);
-  updateAgent(name, patch);
+  updateAgent(name, patch, agentShape(name, b.shape));
   kick();
   res.json(agentViews().find((a) => a.name === name));
 });
@@ -259,7 +267,7 @@ apiRouter.put('/agents/:name', (req, res) => {
 apiRouter.post('/agents/:name/accept-default', (req, res) => {
   const name = req.params.name as AgentName;
   check(AGENT_NAMES.includes(name), 'Unknown agent.', 404);
-  acceptDefault(name);
+  acceptDefault(name, agentShape(name, req.body?.shape));
   res.json(agentViews().find((a) => a.name === name));
 });
 

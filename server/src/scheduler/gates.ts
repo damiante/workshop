@@ -121,6 +121,14 @@ export function thresholdBlock(
   return null;
 }
 
+/**
+ * Whether a fresh reading shows room, so a limit Claude reported before it is out of date (you used a usage reset, or
+ * changed plan). It must report the weekly window, or a weekly limit could be lifted on no evidence.
+ */
+export function hasRoom(w: { fiveHour: UsageWindow | null; sevenDay: UsageWindow | null }, limits: Limits, s: Pick<Settings, 'timezone'>, now: number): boolean {
+  return w.sevenDay !== null && used(w.sevenDay, now) < 100 && used(w.fiveHour, now) < 100 && !thresholdBlock(w, limits, s, now);
+}
+
 /** Why a subscription waits while its usage check is failing and an agent already runs on it. */
 export const ONE_AT_A_TIME = 'The usage check is failing, so one agent runs at a time until a reading comes in';
 

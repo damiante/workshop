@@ -224,3 +224,20 @@ describe('the Build agent migration (#231)', () => {
     expect(build.model).toBe('claude-sonnet-5-5');
   });
 });
+
+describe('the per-shape instructions migration (#254)', () => {
+  it("copies customised instructions to the build shape for the agents both shapes run, and no one else's", () => {
+    const db = new DatabaseSync(':memory:');
+    const last = MIGRATIONS.findIndex((m) => m.includes('ADD COLUMN build_prompt '));
+    for (const m of MIGRATIONS.slice(0, last)) db.exec(m);
+    db.exec(`INSERT INTO agent_classes (name, max_turns, timeout_min, prompt, prompt_base, prompt_alerted) VALUES
+      ('classifier', 40, 20, 'Mine.', 'Old default.', 'hash'), ('code-review', 150, 60, 'Legacy.', NULL, NULL), ('merge', 100, 60, NULL, NULL, NULL), ('implement', 300, 180, 'Also mine.', 'Base.', NULL)`);
+    db.exec(MIGRATIONS[last]);
+    expect(db.prepare('SELECT name, prompt, build_prompt, build_prompt_base, build_prompt_alerted FROM agent_classes ORDER BY name').all()).toEqual([
+      { name: 'classifier', prompt: 'Mine.', build_prompt: 'Mine.', build_prompt_base: 'Old default.', build_prompt_alerted: 'hash' },
+      { name: 'code-review', prompt: 'Legacy.', build_prompt: 'Legacy.', build_prompt_base: null, build_prompt_alerted: null },
+      { name: 'implement', prompt: 'Also mine.', build_prompt: null, build_prompt_base: null, build_prompt_alerted: null },
+      { name: 'merge', prompt: null, build_prompt: null, build_prompt_base: null, build_prompt_alerted: null },
+    ]);
+  });
+});
