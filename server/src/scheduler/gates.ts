@@ -88,7 +88,8 @@ function launchBlock(a: AllowanceView, s: Settings, now: number): string | null 
   const over = thresholdBlock(a, a.limits, s, now, burndown)?.reason ?? null;
   const auto = a.autoStart;
   if (!auto || !a.fiveHour || used(a.fiveHour, now) <= auto.limit) return over;
-  const agents = `${auto.running} ${auto.running === 1 ? 'agent' : 'agents'} running`;
+  const n = auto.running + auto.throttled;
+  const agents = `${n} ${n === 1 ? 'agent' : 'agents'} ${auto.throttled ? 'under way' : 'running'}`;
   const why = auto.limit < 0 ? `and the ${agents} may need the rest` : `over the ${a.limits.fiveHour}% start limit with ${agents}`;
   return `5-hour allowance at ${Math.round(used(a.fiveHour, now))}%, ${why}${resets(a.fiveHour, s, now)}`;
 }

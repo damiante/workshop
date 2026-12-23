@@ -549,6 +549,7 @@ export const MIGRATIONS = [
   ALTER TABLE runs ADD COLUMN paused_at INTEGER;
   ALTER TABLE runs ADD COLUMN paused_ms INTEGER NOT NULL DEFAULT 0;
   `,
+  `ALTER TABLE runs ADD COLUMN held_start_limit INTEGER; -- while paused to let older agents finish (#260): the automatic 5-hour start limit when it paused`,
 ];
 
 export let db: DatabaseSync;

@@ -8,7 +8,7 @@ export function Status({ tone, children }: { tone: Tone; children: ReactNode }) 
 
 /** Why the automatic 5-hour start limit is where it is: "with 3 agents running and about 6% for each of them and the next one". */
 export const startLimitReason = (a: AutoStart) =>
-  a.running === 0 ? `with no agents running and about ${points(a.perAgent)} for the next one` : `with ${a.running} ${a.running === 1 ? 'agent' : 'agents'} running and about ${points(a.perAgent)} for each of them and the next one`;
+  a.throttled > 0 ? `held there while ${a.throttled} paused ${a.throttled === 1 ? 'agent waits' : 'agents wait'} for older ones to finish` : a.running === 0 ? `with no agents running and about ${points(a.perAgent)} for the next one` : `with ${a.running} ${a.running === 1 ? 'agent' : 'agents'} running and about ${points(a.perAgent)} for each of them and the next one`;
 const points = (n: number) => `${n < 10 ? Math.round(n * 10) / 10 : Math.round(n)}%`;
 
 /** A usage bar with your limit as a solid line, a second one where running agents pause (`stop`) when that differs, and the weekly burndown's line dotted when it's on. `auto` says how a start limit Workshop worked out came about. */
@@ -17,7 +17,7 @@ export function Meter({ label, window, threshold, stop = threshold, burndown = n
   const line = burndown === null ? threshold : Math.min(threshold, burndown);
   const title =
     stop > threshold
-      ? `No new agents start above ${threshold}%${auto ? ` for now, ${startLimitReason(auto)}` : ''}. Running agents carry on, and pause above ${stop}%.`
+      ? `No new agents start above ${threshold}%${auto ? ` for now, ${startLimitReason(auto)}` : ''}. ${auto ? `Closer to ${stop}%, the newest agents pause so the older ones can finish. All pause above it.` : `Running agents carry on, and pause above ${stop}%.`}`
       : burndown === null
         ? `Workshop starts no new agents above ${threshold}%`
         : `Solid line: your limit, ${threshold}%. Dotted line: the burndown, ${Math.round(burndown)}% now${target === undefined ? '' : `, rising to ${target}% by the reset`}. No new agents start above the lower one.`;

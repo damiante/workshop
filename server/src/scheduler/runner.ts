@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
-import type { AgentName, AgentSize, Billing, PipelineShape } from '../api-types.ts';
+import type { AgentName, AgentSize, Billing, Limits, PipelineShape } from '../api-types.ts';
 import { checkDrift, getAgent, promptFor, type AgentRow } from '../agents.ts';
 import { clearAlert, raiseAlert } from '../alerts.ts';
-import { allowanceOf, DEFAULT_LIMITS, recordLimit, recordProbe } from '../allowance.ts';
+import { agentsAhead, allowanceOf, DEFAULT_LIMITS, recordLimit, recordProbe } from '../allowance.ts';
 import { config } from '../config.ts';
 import { all, run } from '../db.ts';
 import { publish } from '../events.ts';
@@ -17,6 +17,7 @@ import { ACTIVE_STATUSES, OOM_ERROR, activity, appendLog, doing, getRun, linesFr
 import { getSettings } from '../settings.ts';
 import { addTurns, setDiff } from '../run-stats.ts';
 import { estimateCost, recordSpend } from '../spend.ts';
+import { giveWayLimit } from '../start-limit.ts';
 import { getTask, taskDocPath, taskPrBody, taskSkills, touchTask, type TaskRow } from '../tasks.ts';
 import {
   addLinks,
@@ -586,32 +587,39 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
     recordedAt = Date.now();
     recordProbe(r.model_connection_id, claude.usage.fiveHour, claude.usage.sevenDay);
   };
+  type PauseFor = { kind: 'manual' | 'connection' | 'threshold' | 'throttle'; reason: string; resetsAt: number | null; heldLimit?: number };
   // Over its subscription's limits: judged on this run's own reading and the account's latest fresh one,
-  // which other runs and probes keep current.
-  const overThreshold = () => {
+  // which other runs and probes keep current. Below the pause limit, the newest agents give way first (#260).
+  const overThreshold = (): PauseFor | null => {
     if (r.billing !== 'subscription' || claude.result) return null;
     if (ctx.ticket?.bypass_limits) return null; // you let this ticket past your limits
     if (ctx.task && getTask(ctx.task.id)?.bypass_limits) return null; // or this task, maybe after it started
     const s = getSettings();
     const now = Date.now();
     const stored = r.model_connection_id ? allowanceOf(r.model_connection_id) : null;
+    const over = (limits: Limits) => {
+      const own = claude.usage ? thresholdBlock(claude.usage, limits, s, now) : null;
+      if (own || !stored) return own;
+      return stored.sampledAt && now - stored.sampledAt <= ALLOWANCE_MAX_AGE_MS ? thresholdBlock(stored, limits, s, now) : null;
+    };
     const limits = stopLimits(stored?.limits ?? DEFAULT_LIMITS);
     // The weekly burndown line only holds launches: pausing a running agent for it would rebuild its prompt cache
     // each time the line catches up. The 5-hour pause limit and the weekly limit you set still pause it.
-    const own = claude.usage ? thresholdBlock(claude.usage, limits, s, now) : null;
-    if (own || !stored) return own;
-    return stored.sampledAt && now - stored.sampledAt <= ALLOWANCE_MAX_AGE_MS ? thresholdBlock(stored, limits, s, now) : null;
+    const full = over(limits);
+    if (full) return { kind: 'threshold', ...full };
+    const auto = stored?.autoStart;
+    if (!auto) return null;
+    const crowded = over({ ...limits, fiveHour: giveWayLimit(limits.fiveHour, agentsAhead(r), auto.perAgent) });
+    return crowded && { kind: 'throttle', reason: `${crowded.reason}, and older agents finish first`, resetsAt: crowded.resetsAt, heldLimit: auto.limit };
   };
   // Why the agent should stop at the next turn boundary, if it should. A pause you asked for wins, then a
   // paused subscription (the tick moves the run to another one).
-  type PauseFor = { kind: 'manual' | 'connection' | 'threshold'; reason: string; resetsAt: number | null };
   const wantPause = (): PauseFor | null => {
     if (claude.result) return null;
     if (getRun(r.id)?.pause_requested_at) return { kind: 'manual', reason: 'you paused it', resetsAt: null };
     const conn = r.billing === 'subscription' ? getConnection(r.model_connection_id) : undefined;
     if (conn?.paused) return { kind: 'connection', reason: `${conn.name} was paused`, resetsAt: null };
-    const over = overThreshold();
-    return over && { kind: 'threshold', ...over };
+    return overThreshold();
   };
   // Set once Workshop stops the agent; the run then pauses instead of failing.
   let pausedFor = null as PauseFor | null;
@@ -768,7 +776,7 @@ async function runAgent(ctx: Ctx): Promise<boolean> {
   if (pausedFor && res?.structured === undefined) {
     // Killed between turns, so the session resumes cleanly. A killed segment prints no result; its usage was
     // recorded above from the responses counted on the way (output and cost as estimates).
-    setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: pausedFor.resetsAt, pause_reason: pausedFor.kind, pause_requested_at: null, paused_at: Date.now() });
+    setRun(r.id, { status: 'paused', step: 'run', container_id: null, resets_at: pausedFor.resetsAt, pause_reason: pausedFor.kind, held_start_limit: pausedFor.heldLimit ?? null, pause_requested_at: null, paused_at: Date.now() });
     if (ctx.ticket) await markRunning(ctx.ticket, false);
     return false;
   }
@@ -1582,14 +1590,14 @@ export function startQueued(runId: string, p: { environmentId: number; size: Age
 }
 
 /**
- * Continues a paused run (usage limit, its subscription's limits, by hand or a paused subscription) in the same Claude session
+ * Continues a paused run (usage limit, its subscription's limits, older agents going first, by hand or a paused subscription) in the same Claude session
  * on the same host, with the credentials of the connection it's on now (another subscription, after a move).
  */
 export function resume(runId: string, slot?: AgentSize) {
   const r = getRun(runId);
   if (r?.status !== 'paused') return;
   const pausedMs = r.paused_ms + (r.paused_at === null ? 0 : Date.now() - r.paused_at);
-  setRun(runId, { status: 'running', step: 'run', container_id: null, resets_at: null, pause_reason: null, pause_requested_at: null, paused_at: null, paused_ms: pausedMs, resumes: r.resumes + 1, ...(slot && { slot }) });
+  setRun(runId, { status: 'running', step: 'run', container_id: null, resets_at: null, pause_reason: null, held_start_limit: null, pause_requested_at: null, paused_at: null, paused_ms: pausedMs, resumes: r.resumes + 1, ...(slot && { slot }) });
   void drive(runId);
 }
 

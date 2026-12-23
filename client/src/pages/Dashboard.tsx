@@ -25,6 +25,7 @@ function RunLine({ run, now }: { run: RunView; now: number }) {
         <span>on {run.environment ?? 'a removed host'}</span>
         <span>for {duration(run.startedAt, now)}</span>
         {run.status === 'paused' && run.pauseReason === 'threshold' && <span>resumes when usage is under your limit{run.resetsAt ? `, by ${clock(run.resetsAt)}` : ''}</span>}
+        {run.status === 'paused' && run.pauseReason === 'throttle' && <span>resumes when older agents finish{run.resetsAt ? `, or after ${clock(run.resetsAt)}` : ''}</span>}
         {run.status === 'paused' && (run.pauseReason ?? 'limit') === 'limit' && run.resetsAt && <span>resumes after {clock(run.resetsAt)}</span>}
         {run.status === 'paused' && run.pauseReason === 'manual' && <span>waits for you to resume it</span>}
         {run.status === 'paused' && run.pauseReason === 'connection' && <span>moving to another Claude subscription</span>}

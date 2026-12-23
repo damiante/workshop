@@ -3,6 +3,7 @@ import { burndownCeiling, heldHours, learnRates, nextMargin, SAME_WINDOW_MS, WEE
 import { all, one, run } from './db.ts';
 import { publish } from './events.ts';
 import { getConnection, hasApiKey, hasSubscription, listConnections, setBurndownMargin } from './providers/index.ts';
+import type { RunRow } from './runs.ts';
 import { getSettings } from './settings.ts';
 import { hoursLeft, pointsPerAgentHour, startLimit, type AgentUse } from './start-limit.ts';
 
@@ -48,11 +49,36 @@ export function allowanceOf(connectionId: number, name = ''): AllowanceView {
   };
 }
 
-/** The 5-hour start limit for the agents running now. The count is live, so each launch lowers it for the next. */
+/**
+ * The 5-hour start limit for the agents under way. The count is live, so each launch lowers it for the next. Agents
+ * paused to let older ones finish still count, and while any waits the limit stays at or below where it was when they
+ * paused: otherwise each agent that finishes would make room for a new one ahead of them.
+ */
 function autoStartOf(connectionId: number, set: Limits, fiveHour: UsageWindow | null): AutoStart {
   const now = Date.now();
   const running = one<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE model_connection_id = ? AND billing = 'subscription' AND status IN ('starting', 'running')", connectionId)!.n;
-  return { ...startLimit({ stop: set.fiveHourStop, running, use: agentUseOf(connectionId, now), resetsAt: fiveHour?.resetsAt ?? null, now }), fixed: set.fiveHour };
+  const waiting = one<{ n: number; held: number | null }>(
+    "SELECT COUNT(*) AS n, MIN(held_start_limit) AS held FROM runs WHERE model_connection_id = ? AND status = 'paused' AND pause_reason = 'throttle'",
+    connectionId,
+  )!;
+  const { limit, perAgent } = startLimit({ stop: set.fiveHourStop, running: running + waiting.n, use: agentUseOf(connectionId, now), resetsAt: fiveHour?.resetsAt ?? null, now });
+  return { limit: Math.min(limit, waiting.held ?? limit), running, throttled: waiting.n, perAgent, fixed: set.fiveHour };
+}
+
+/**
+ * How many of its subscription's running agents finish before this one: those that started earlier, and those you let
+ * past your limits, which never pause for them.
+ */
+export function agentsAhead(r: Pick<RunRow, 'id' | 'model_connection_id' | 'started_at'>): number {
+  return one<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM runs LEFT JOIN tickets ON tickets.id = runs.ticket_id LEFT JOIN tasks ON tasks.id = runs.task_id
+     WHERE runs.model_connection_id = ? AND runs.billing = 'subscription' AND runs.status IN ('starting', 'running') AND runs.id != ?
+       AND ((runs.started_at, runs.id) < (?, ?) OR COALESCE(tickets.bypass_limits, tasks.bypass_limits, 0) = 1)`,
+    r.model_connection_id,
+    r.id,
+    r.started_at,
+    r.id,
+  )!.n;
 }
 
 const HOUR = 3600_000;
