@@ -3848,6 +3848,18 @@ describe('automatic start limit', () => {
       expect(statusOf(c)).toEqual(['running']);
     });
 
+    it('resumes one when any agent finishes, not only the last', () => {
+      const [a, b, c, d] = agents('running', 'running', 'paused', 'paused');
+      run("UPDATE runs SET paused_at = paused_at - 1000 WHERE status = 'paused'");
+      at(80);
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(c, d)).toEqual(['paused', 'paused']);
+      finish(a);
+      resumePaused(getSettings(), Date.now());
+      expect(statusOf(b, c, d)).toEqual(['running', 'running', 'paused']);
+      expect(allowanceOf(ids.model).limits.fiveHour).toBe(69);
+    });
+
     it('resumes as many as there is room for', () => {
       const runs = agents('paused', 'paused', 'paused');
       at(76); // 9 points left, 4 each

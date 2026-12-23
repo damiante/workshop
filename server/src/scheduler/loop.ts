@@ -525,8 +525,8 @@ function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number
   if (!a.autoStart || !a.fiveHour) return under(r.pause_reason === 'threshold' ? a.limits : stop);
   const { running, perAgent } = a.autoStart;
   if (r.pause_reason === 'threshold' || r.pause_reason === 'throttle') {
-    const alone = r.pause_reason === 'throttle' && running === 0 && !pausedAtLimit(connectionId);
-    return under({ ...stop, fiveHour: resumeLimit(stop.fiveHour, running, perAgent, alone) });
+    const place = r.pause_reason === 'throttle' && (running === 0 || finishedSince(connectionId, r.paused_at)) && !pausedAtLimit(connectionId);
+    return under({ ...stop, fiveHour: resumeLimit(stop.fiveHour, running, perAgent, place) });
   }
   const full = under(stop);
   if (full) return full;
@@ -537,6 +537,10 @@ function continueBlock(r: RunRow, connectionId: number, s: Settings, now: number
 
 /** The 5-hour or weekly limit you set has paused an agent on this subscription: its burn-down is over until there's room again. */
 const pausedAtLimit = (connectionId: number) => Boolean(one("SELECT 1 FROM runs WHERE model_connection_id = ? AND status = 'paused' AND pause_reason = 'threshold'", connectionId));
+
+/** An agent on this subscription has ended since `ts`. Without that, a paused one waits for more room, so it doesn't pause and resume in turn. */
+const finishedSince = (connectionId: number, ts: number | null) =>
+  Boolean(one("SELECT 1 FROM runs WHERE model_connection_id = ? AND billing = 'subscription' AND ended_at > ?", connectionId, ts));
 
 /** Subscription runs only: the connection the run is on is paused. */
 const onPausedSubscription = (r: RunRow) => r.billing === 'subscription' && Boolean(getConnection(r.model_connection_id)?.paused);

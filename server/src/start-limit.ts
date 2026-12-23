@@ -72,10 +72,11 @@ export function startLimit(o: { stop: number; running: number; use: AgentUse; re
 export const giveWayLimit = (stop: number, ahead: number, perAgent: number): number => Math.max(0, stop - ahead * perAgent);
 
 /**
- * The 5-hour limit an agent paused for its usage resumes under: room for the `running` agents and for it. With
- * `alone` (nothing is running and the window isn't used up) it carries on to the pause limit, so there's always one to finish.
+ * The 5-hour limit an agent paused for its usage resumes under: room for the `running` agents and for it. When it
+ * takes the `place` of one that finished, it's enough that it wouldn't give way at once, so each agent that finishes
+ * brings one back.
  */
-export const resumeLimit = (stop: number, running: number, perAgent: number, alone: boolean): number => (alone ? stop : stop - (running + 1) * perAgent);
+export const resumeLimit = (stop: number, running: number, perAgent: number, place: boolean): number => (place ? giveWayLimit(stop, running, perAgent) : stop - (running + 1) * perAgent);
 
 /** The 5-hour limit to size and project a whole window against: a fixed start limit, or the pause limit when the start limit moves with the agents running. */
 export const fiveHourTarget = (a: Pick<AllowanceView, 'limits' | 'autoStart'>): number => (a.autoStart ? a.limits.fiveHourStop : a.limits.fiveHour);

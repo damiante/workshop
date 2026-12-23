@@ -19,7 +19,7 @@ With `S` = 85% and `p` = 4, three agents hold new launches above 69%. The third 
 
 **Why not pause as soon as usage passes the start limit?** The start limit leaves room for one more agent than is running, so there the running ones still fit. Pausing there would also stop an agent that had just started at its limit. The gap of `p` between starting and pausing keeps agents from pausing and resuming in turn, which would cost the very tokens this is meant to save.
 
-**Resuming.** Paused agents resume oldest first, each when the running agents and it all have room (`S − (running + 1) × p`, the rule a new agent starts under). When none is left running, the oldest paused one resumes anywhere up to the pause limit, so there's always one working. The exception is once the pause limit itself has stopped an agent: the window is then used up, and everything waits for real room, normally the reset.
+**Resuming.** Paused agents resume oldest first. When an agent finishes, the others move up a place, so the oldest paused one takes the last place as long as usage is within that place's pause level (`S − running × p`). Each agent that finishes therefore brings one back, and with none left running that level is the pause limit itself, so there's always one working. If nothing has finished since it paused, an agent waits until the running agents and it all have room (`S − (running + 1) × p`, the rule a new agent starts under), so small changes in `p` don't pause and resume it in turn. The exception to both is once the pause limit itself has stopped an agent: the window is then used up, and everything waits for real room, normally the reset.
 
 **The start limit is held.** Agents paused this way still count as running, and while any waits, the start limit can't rise above where it was when they paused (`runs.held_start_limit`). So an agent finishing makes room for a paused one, never for a new ticket. The hold ends when none waits; the normal limit then counts the agents running.
 
@@ -36,4 +36,4 @@ With `S` = 85% and `p` = 4, three agents hold new launches above 69%. The third 
 
 - **Hold launches completely while an agent waits**, instead of holding the limit. Nearly the same, but the limit shown would be wrong, and it would keep holding after a reset if the agent's host were offline.
 - **Order by progress** (turns or tokens) rather than start time. Turns say little about what's left, and the ticket asks for newest first.
-- **Replace each agent that finishes at once**, to keep the number up. The replacement would soon pause again, and pay for its conversation twice.
+- **Wait for the full room of a new start before replacing an agent that finished.** It would save some repeat pauses, but the ticket asks for one to resume whenever one finishes below the pause limit.

@@ -69,11 +69,12 @@ describe('giving way to older agents', () => {
     expect(giveWayLimit(85, 30, 4)).toBe(0);
   });
 
-  it('resumes an agent when everything running and it have room, or up to the pause limit when nothing runs', () => {
+  it('resumes an agent when everything running and it have room, or in the place of one that finished while it fits there', () => {
     expect(resumeLimit(85, 2, 4, false)).toBe(73);
     expect(resumeLimit(85, 0, 4, false)).toBe(81);
+    expect(resumeLimit(85, 2, 4, true)).toBe(77);
     expect(resumeLimit(85, 0, 4, true)).toBe(85);
-    // Always below where it would give way again.
+    // Without a place to take, always below where it would give way again.
     for (let ahead = 0; ahead < 10; ahead++) expect(resumeLimit(85, ahead, 4, false)).toBeLessThan(giveWayLimit(85, ahead, 4));
   });
 });
